@@ -1,0 +1,1847 @@
+{
+  "matches": [
+    {
+      "id": "1796347812528-1505-Shuffle",
+      "date": "12/3/2026 17:30:12.528-8",
+      "bracket": "Shuffle",
+      "map": "Nagrand Arena",
+      "own": {
+        "id": 254,
+        "class": "Hunter",
+        "name": "Marksmanship"
+      },
+      "duration_ms": 210970,
+      "complete": false,
+      "result": "Unknown",
+      "reason": "1 of 6 rounds recorded, 1 won.",
+      "rounds": [
+        {
+          "id": "1796347812528-1505-Shuffle",
+          "date": "12/3/2026 17:30:12.528-8",
+          "bracket": "Shuffle",
+          "map": "Nagrand Arena",
+          "map_id": 1505,
+          "duration_ms": 210970,
+          "active_ms": 200555,
+          "complete": true,
+          "has_end": false,
+          "result": "Win",
+          "reason": "First conscious player death.",
+          "own": {
+            "id": 254,
+            "class": "Hunter",
+            "name": "Marksmanship"
+          },
+          "allies": [
+            {
+              "id": 254,
+              "class": "Hunter",
+              "name": "Marksmanship"
+            },
+            {
+              "id": 260,
+              "class": "Rogue",
+              "name": "Outlaw"
+            },
+            {
+              "id": 264,
+              "class": "Shaman",
+              "name": "Restoration"
+            }
+          ],
+          "enemies": [
+            {
+              "id": 264,
+              "class": "Shaman",
+              "name": "Restoration"
+            },
+            {
+              "id": 103,
+              "class": "Druid",
+              "name": "Feral"
+            },
+            {
+              "id": 267,
+              "class": "Warlock",
+              "name": "Destruction"
+            }
+          ],
+          "team_mmr": null,
+          "replay": {
+            "file": "D:\\Blizzard\\World of Warcraft\\_retail_\\Logs\\warcraftlogsarchive\\Archive-WoWCombatLog-120326_172911.txt",
+            "start": 12818,
+            "end": 5345060,
+            "build": "12.1.7"
+          },
+          "kicks": [
+            {
+              "at_ms": 66867,
+              "spell": "Counter Shot",
+              "target": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "landed": true,
+              "reason": "Interrupted Chaos Bolt.",
+              "precognition": false
+            },
+            {
+              "at_ms": 100431,
+              "spell": "Counter Shot",
+              "target": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "landed": false,
+              "reason": "The kick was late by 63 ms after Chaos Bolt completed. The target gained Precognition.",
+              "precognition": true
+            },
+            {
+              "at_ms": 130582,
+              "spell": "Counter Shot",
+              "target": {
+                "id": 264,
+                "class": "Shaman",
+                "name": "Restoration"
+              },
+              "landed": true,
+              "reason": "Interrupted Healing Wave.",
+              "precognition": false
+            },
+            {
+              "at_ms": 158032,
+              "spell": "Counter Shot",
+              "target": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "landed": true,
+              "reason": "Interrupted Shadowfury.",
+              "precognition": false
+            },
+            {
+              "at_ms": 184272,
+              "spell": "Counter Shot",
+              "target": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "landed": true,
+              "reason": "Interrupted Fear.",
+              "precognition": false
+            }
+          ],
+          "possible": [
+            {
+              "at_ms": 40061,
+              "enemy": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "spell": "Fear",
+              "distance_yd": 32.961216,
+              "confidence": "Low",
+              "note": "Possible kick. Line of sight is unknown. Check intent and range."
+            },
+            {
+              "at_ms": 48943,
+              "enemy": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "spell": "Fear",
+              "distance_yd": 22.662323,
+              "confidence": "Low",
+              "note": "Possible kick. Line of sight is unknown. Check intent and range."
+            },
+            {
+              "at_ms": 98057,
+              "enemy": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "spell": "Chaos Bolt",
+              "distance_yd": 39.254738,
+              "confidence": "Low",
+              "note": "Possible kick. Line of sight is unknown. Check intent and range."
+            },
+            {
+              "at_ms": 129882,
+              "enemy": {
+                "id": 267,
+                "class": "Warlock",
+                "name": "Destruction"
+              },
+              "spell": "Chaos Bolt",
+              "distance_yd": 38.288418,
+              "confidence": "Low",
+              "note": "Possible kick. Line of sight is unknown. Check intent and range."
+            }
+          ],
+          "cooldowns": [
+            {
+              "id": 288613,
+              "spell": "Trueshot",
+              "category": "offense",
+              "uses": 3,
+              "first_ms": 10854,
+              "longest_unused_ms": 96338,
+              "ready_unused_ms": 439,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 19434,
+              "spell": "Aimed Shot",
+              "category": "offense",
+              "uses": 15,
+              "first_ms": 10855,
+              "longest_unused_ms": 21409,
+              "ready_unused_ms": 58945,
+              "confidence": "Low",
+              "cd_ms": 15000,
+              "charges": 2
+            },
+            {
+              "id": 257044,
+              "spell": "Rapid Fire",
+              "category": "offense",
+              "uses": 10,
+              "first_ms": 19701,
+              "longest_unused_ms": 36825,
+              "ready_unused_ms": 57100,
+              "confidence": "Low",
+              "cd_ms": 16000,
+              "charges": 1
+            },
+            {
+              "id": 260243,
+              "spell": "Volley",
+              "category": "offense",
+              "uses": 4,
+              "first_ms": 27308,
+              "longest_unused_ms": 52460,
+              "ready_unused_ms": 30660,
+              "confidence": "Low",
+              "cd_ms": 45000,
+              "charges": 1
+            },
+            {
+              "id": 212431,
+              "spell": "Explosive Shot",
+              "category": "offense",
+              "uses": 4,
+              "first_ms": 41239,
+              "longest_unused_ms": 56454,
+              "ready_unused_ms": 91025,
+              "confidence": "Low",
+              "cd_ms": 30000,
+              "charges": 1
+            },
+            {
+              "id": 466930,
+              "spell": "Black Arrow",
+              "category": "offense",
+              "uses": 17,
+              "first_ms": 11645,
+              "longest_unused_ms": 36808,
+              "ready_unused_ms": null,
+              "confidence": "Low",
+              "cd_ms": 10000,
+              "charges": 1
+            },
+            {
+              "id": 392060,
+              "spell": "Wailing Arrow",
+              "category": "offense",
+              "uses": 3,
+              "first_ms": 23549,
+              "longest_unused_ms": 98533,
+              "ready_unused_ms": null,
+              "confidence": "Low",
+              "cd_ms": 0,
+              "charges": 1
+            },
+            {
+              "id": 1543,
+              "spell": "Flare",
+              "category": "control",
+              "uses": 1,
+              "first_ms": 2987,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 187983,
+              "confidence": "Low",
+              "cd_ms": 20000,
+              "charges": 1
+            },
+            {
+              "id": 474421,
+              "spell": "Intimidation",
+              "category": "control",
+              "uses": 3,
+              "first_ms": 50088,
+              "longest_unused_ms": 65819,
+              "ready_unused_ms": 80555,
+              "confidence": "Low",
+              "cd_ms": 40000,
+              "charges": 1
+            },
+            {
+              "id": 109248,
+              "spell": "Binding Shot",
+              "category": "control",
+              "uses": 2,
+              "first_ms": 62683,
+              "longest_unused_ms": 82708,
+              "ready_unused_ms": 110555,
+              "confidence": "Low",
+              "cd_ms": 45000,
+              "charges": 1
+            },
+            {
+              "id": 187650,
+              "spell": "Freezing Trap",
+              "category": "control",
+              "uses": 4,
+              "first_ms": 64248,
+              "longest_unused_ms": 53833,
+              "ready_unused_ms": 94066,
+              "confidence": "Low",
+              "cd_ms": 30000,
+              "charges": 1
+            },
+            {
+              "id": 213691,
+              "spell": "Scatter Shot",
+              "category": "control",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 200555,
+              "confidence": "Low",
+              "cd_ms": 30000,
+              "charges": 1
+            },
+            {
+              "id": 199483,
+              "spell": "Camouflage",
+              "category": "defense",
+              "uses": 1,
+              "first_ms": 567,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 150403,
+              "confidence": "Low",
+              "cd_ms": 60000,
+              "charges": 1
+            },
+            {
+              "id": 53480,
+              "spell": "Roar of Sacrifice",
+              "category": "defense",
+              "uses": 2,
+              "first_ms": 31842,
+              "longest_unused_ms": 146759,
+              "ready_unused_ms": 48186,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 264735,
+              "spell": "Survival of the Fittest",
+              "category": "defense",
+              "uses": 3,
+              "first_ms": 57355,
+              "longest_unused_ms": 68270,
+              "ready_unused_ms": 110856,
+              "confidence": "Low",
+              "cd_ms": 90000,
+              "charges": 2
+            },
+            {
+              "id": 109304,
+              "spell": "Exhilaration",
+              "category": "defense",
+              "uses": 1,
+              "first_ms": 126376,
+              "longest_unused_ms": 115961,
+              "ready_unused_ms": 115961,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 186265,
+              "spell": "Aspect of the Turtle",
+              "category": "defense",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 200555,
+              "confidence": "Low",
+              "cd_ms": 150000,
+              "charges": 1
+            },
+            {
+              "id": 5384,
+              "spell": "Feign Death",
+              "category": "defense",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 200555,
+              "confidence": "Low",
+              "cd_ms": 25000,
+              "charges": 1
+            },
+            {
+              "id": 186257,
+              "spell": "Aspect of the Cheetah",
+              "category": "mobility",
+              "uses": 1,
+              "first_ms": 1406,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 59564,
+              "confidence": "Low",
+              "cd_ms": 150000,
+              "charges": 1
+            },
+            {
+              "id": 781,
+              "spell": "Disengage",
+              "category": "mobility",
+              "uses": 3,
+              "first_ms": 24859,
+              "longest_unused_ms": 76490,
+              "ready_unused_ms": 140555,
+              "confidence": "Low",
+              "cd_ms": 20000,
+              "charges": 1
+            },
+            {
+              "id": 1241871,
+              "spell": "Master's Call",
+              "category": "mobility",
+              "uses": 2,
+              "first_ms": 30887,
+              "longest_unused_ms": 108072,
+              "ready_unused_ms": 110555,
+              "confidence": "Low",
+              "cd_ms": 45000,
+              "charges": 1
+            },
+            {
+              "id": 147362,
+              "spell": "Counter Shot",
+              "category": "kick",
+              "uses": 5,
+              "first_ms": 66867,
+              "longest_unused_ms": 56452,
+              "ready_unused_ms": 80555,
+              "confidence": "Low",
+              "cd_ms": 24000,
+              "charges": 1
+            },
+            {
+              "id": 58984,
+              "spell": "Shadowmeld",
+              "category": "defense",
+              "uses": 1,
+              "first_ms": 187397,
+              "longest_unused_ms": 176982,
+              "ready_unused_ms": 176982,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 336126,
+              "spell": "Gladiator's Medallion",
+              "category": "trinket",
+              "uses": 1,
+              "first_ms": 198424,
+              "longest_unused_ms": 188009,
+              "ready_unused_ms": 188009,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 5116,
+              "spell": "Concussive Shot",
+              "category": "control",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 200555,
+              "confidence": "Low",
+              "cd_ms": 5000,
+              "charges": 1
+            },
+            {
+              "id": 19801,
+              "spell": "Tranquilizing Shot",
+              "category": "control",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 200555,
+              "ready_unused_ms": 200555,
+              "confidence": "Low",
+              "cd_ms": 10000,
+              "charges": 1
+            }
+          ],
+          "control": [
+            {
+              "spell": "Maim",
+              "caster_class": "Druid",
+              "at_ms": 15623,
+              "duration_ms": 4001,
+              "share_pct": 1.896478172251979,
+              "clipped": false
+            },
+            {
+              "spell": "Rake",
+              "caster_class": "Druid",
+              "at_ms": 25107,
+              "duration_ms": 2006,
+              "share_pct": 0.950846091861402,
+              "clipped": false
+            },
+            {
+              "spell": "Entangling Roots",
+              "caster_class": "Druid",
+              "at_ms": 29410,
+              "duration_ms": 1333,
+              "share_pct": 0.6318433900554581,
+              "clipped": false
+            },
+            {
+              "spell": "Mortal Coil",
+              "caster_class": "Warlock",
+              "at_ms": 31497,
+              "duration_ms": 2997,
+              "share_pct": 1.4205811252784757,
+              "clipped": false
+            },
+            {
+              "spell": "Infernal Awakening",
+              "caster_class": "Warlock",
+              "at_ms": 36895,
+              "duration_ms": 1996,
+              "share_pct": 0.9461060814333792,
+              "clipped": false
+            },
+            {
+              "spell": "Maim",
+              "caster_class": "Druid",
+              "at_ms": 51046,
+              "duration_ms": 5013,
+              "share_pct": 2.3761672275679007,
+              "clipped": false
+            },
+            {
+              "spell": "Earthgrab",
+              "caster_class": "Shaman",
+              "at_ms": 56207,
+              "duration_ms": 651,
+              "share_pct": 0.3085746788642935,
+              "clipped": false
+            },
+            {
+              "spell": "Capacitor Totem",
+              "caster_class": "Shaman",
+              "at_ms": 69346,
+              "duration_ms": 1499,
+              "share_pct": 0.7105275631606389,
+              "clipped": false
+            },
+            {
+              "spell": "Entangling Roots",
+              "caster_class": "Druid",
+              "at_ms": 70701,
+              "duration_ms": 2411,
+              "share_pct": 1.1428165141963311,
+              "clipped": false
+            },
+            {
+              "spell": "Mortal Coil",
+              "caster_class": "Warlock",
+              "at_ms": 91689,
+              "duration_ms": 3006,
+              "share_pct": 1.4248471346636962,
+              "clipped": false
+            },
+            {
+              "spell": "Mighty Bash",
+              "caster_class": "Druid",
+              "at_ms": 100733,
+              "duration_ms": 4005,
+              "share_pct": 1.898374176423188,
+              "clipped": false
+            },
+            {
+              "spell": "Earthgrab",
+              "caster_class": "Shaman",
+              "at_ms": 102323,
+              "duration_ms": 1491,
+              "share_pct": 0.7067355548182206,
+              "clipped": false
+            },
+            {
+              "spell": "Shadowfury",
+              "caster_class": "Warlock",
+              "at_ms": 107403,
+              "duration_ms": 1502,
+              "share_pct": 0.7119495662890458,
+              "clipped": false
+            },
+            {
+              "spell": "Infernal Awakening",
+              "caster_class": "Warlock",
+              "at_ms": 131320,
+              "duration_ms": 2000,
+              "share_pct": 0.9480020856045884,
+              "clipped": false
+            },
+            {
+              "spell": "Earthgrab",
+              "caster_class": "Shaman",
+              "at_ms": 138116,
+              "duration_ms": 607,
+              "share_pct": 0.28771863298099254,
+              "clipped": false
+            },
+            {
+              "spell": "Mortal Coil",
+              "caster_class": "Warlock",
+              "at_ms": 141232,
+              "duration_ms": 3003,
+              "share_pct": 1.4234251315352893,
+              "clipped": false
+            },
+            {
+              "spell": "Maim",
+              "caster_class": "Druid",
+              "at_ms": 163059,
+              "duration_ms": 5000,
+              "share_pct": 2.3700052140114707,
+              "clipped": false
+            },
+            {
+              "spell": "Shadowfury",
+              "caster_class": "Warlock",
+              "at_ms": 165983,
+              "duration_ms": 1505,
+              "share_pct": 0.7133715694174527,
+              "clipped": false
+            },
+            {
+              "spell": "Earthgrab",
+              "caster_class": "Shaman",
+              "at_ms": 167139,
+              "duration_ms": 523,
+              "share_pct": 0.24790254538559983,
+              "clipped": false
+            },
+            {
+              "spell": "Maim",
+              "caster_class": "Druid",
+              "at_ms": 197640,
+              "duration_ms": 783,
+              "share_pct": 0.37114281651419634,
+              "clipped": false
+            },
+            {
+              "spell": "Mortal Coil",
+              "caster_class": "Warlock",
+              "at_ms": 198526,
+              "duration_ms": 3028,
+              "share_pct": 1.4352751576053466,
+              "clipped": false
+            },
+            {
+              "spell": "Fear",
+              "caster_class": "Warlock",
+              "at_ms": 203091,
+              "duration_ms": 532,
+              "share_pct": 0.2521685547708205,
+              "clipped": false
+            }
+          ],
+          "control_ms": 45229,
+          "trinkets": [
+            {
+              "at_ms": 198424,
+              "removed": [
+                "Maim"
+              ]
+            }
+          ],
+          "death": null,
+          "findings": [
+            {
+              "round": 1,
+              "at_ms": 100431,
+              "fact": "You used Counter Shot on Destruction Warlock. The kick was late by 63 ms after Chaos Bolt completed. The target gained Precognition.",
+              "confidence": "Medium",
+              "tip": "Press Counter Shot earlier on Chaos Bolt. This one came 63 ms after the cast finished."
+            },
+            {
+              "round": 1,
+              "at_ms": 210970,
+              "fact": "No Scatter Shot cast was logged in 201 s of combat.",
+              "confidence": "High",
+              "tip": "Cast Scatter Shot at least once next match. You had it talented and did not press it in 201 s."
+            },
+            {
+              "round": 1,
+              "at_ms": 66867,
+              "fact": "4 of 5 kicks interrupted a cast.",
+              "confidence": "High",
+              "tip": "Rewatch the kick at 1:40 first. It was the only one that logged no interrupt."
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "round": 1,
+          "at_ms": 100431,
+          "fact": "You used Counter Shot on Destruction Warlock. The kick was late by 63 ms after Chaos Bolt completed. The target gained Precognition.",
+          "confidence": "Medium",
+          "tip": "Press Counter Shot earlier on Chaos Bolt. This one came 63 ms after the cast finished."
+        },
+        {
+          "round": 1,
+          "at_ms": 210970,
+          "fact": "No Scatter Shot cast was logged in 201 s of combat.",
+          "confidence": "High",
+          "tip": "Cast Scatter Shot at least once next match. You had it talented and did not press it in 201 s."
+        },
+        {
+          "round": 1,
+          "at_ms": 66867,
+          "fact": "4 of 5 kicks interrupted a cast.",
+          "confidence": "High",
+          "tip": "Rewatch the kick at 1:40 first. It was the only one that logged no interrupt."
+        }
+      ]
+    },
+    {
+      "id": "1796482293581-2373-3v3",
+      "date": "12/5/2026 06:51:33.581-8",
+      "bracket": "3v3",
+      "map": "Empyrean Domain",
+      "own": {
+        "id": 261,
+        "class": "Rogue",
+        "name": "Subtlety"
+      },
+      "duration_ms": 160000,
+      "complete": true,
+      "result": "Loss",
+      "reason": "Arena match end.",
+      "rounds": [
+        {
+          "id": "1796482293581-2373-3v3",
+          "date": "12/5/2026 06:51:33.581-8",
+          "bracket": "3v3",
+          "map": "Empyrean Domain",
+          "map_id": 2373,
+          "duration_ms": 160000,
+          "active_ms": 138266,
+          "complete": true,
+          "has_end": true,
+          "result": "Loss",
+          "reason": "Arena match end.",
+          "own": {
+            "id": 261,
+            "class": "Rogue",
+            "name": "Subtlety"
+          },
+          "allies": [
+            {
+              "id": 261,
+              "class": "Rogue",
+              "name": "Subtlety"
+            },
+            {
+              "id": 63,
+              "class": "Mage",
+              "name": "Fire"
+            },
+            {
+              "id": 105,
+              "class": "Druid",
+              "name": "Restoration"
+            }
+          ],
+          "enemies": [
+            {
+              "id": 105,
+              "class": "Druid",
+              "name": "Restoration"
+            },
+            {
+              "id": 254,
+              "class": "Hunter",
+              "name": "Marksmanship"
+            },
+            {
+              "id": 269,
+              "class": "Monk",
+              "name": "Windwalker"
+            }
+          ],
+          "team_mmr": [
+            2141,
+            2118
+          ],
+          "replay": {
+            "file": "D:\\Blizzard\\World of Warcraft\\_retail_\\Logs\\warcraftlogsarchive\\Archive-WoWCombatLog-120526_065035.txt",
+            "start": 10067,
+            "end": 3623243,
+            "build": "12.1.7"
+          },
+          "kicks": [],
+          "possible": [],
+          "cooldowns": [
+            {
+              "id": 2094,
+              "spell": "Blind",
+              "category": "control",
+              "uses": 1,
+              "first_ms": 57685,
+              "longest_unused_ms": 89814,
+              "ready_unused_ms": 48452,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 408,
+              "spell": "Kidney Shot",
+              "category": "control",
+              "uses": 3,
+              "first_ms": 19137,
+              "longest_unused_ms": 58975,
+              "ready_unused_ms": 48266,
+              "confidence": "Low",
+              "cd_ms": 30000,
+              "charges": 1
+            },
+            {
+              "id": 207777,
+              "spell": "Dismantle",
+              "category": "control",
+              "uses": 1,
+              "first_ms": 49721,
+              "longest_unused_ms": 97778,
+              "ready_unused_ms": 93266,
+              "confidence": "Low",
+              "cd_ms": 45000,
+              "charges": 1
+            },
+            {
+              "id": 1776,
+              "spell": "Gouge",
+              "category": "control",
+              "uses": 1,
+              "first_ms": 119976,
+              "longest_unused_ms": 110743,
+              "ready_unused_ms": 113266,
+              "confidence": "Low",
+              "cd_ms": 25000,
+              "charges": 1
+            },
+            {
+              "id": 212182,
+              "spell": "Smoke Bomb",
+              "category": "control",
+              "uses": 1,
+              "first_ms": 134815,
+              "longest_unused_ms": 125582,
+              "ready_unused_ms": 125582,
+              "confidence": "Low",
+              "cd_ms": 180000,
+              "charges": 1
+            },
+            {
+              "id": 6770,
+              "spell": "Sap",
+              "category": "control",
+              "uses": 1,
+              "first_ms": 8639,
+              "longest_unused_ms": 138266,
+              "ready_unused_ms": null,
+              "confidence": "Low",
+              "cd_ms": 0,
+              "charges": 1
+            },
+            {
+              "id": 1833,
+              "spell": "Cheap Shot",
+              "category": "control",
+              "uses": 9,
+              "first_ms": 24130,
+              "longest_unused_ms": 25813,
+              "ready_unused_ms": null,
+              "confidence": "Low",
+              "cd_ms": 12000,
+              "charges": 1
+            },
+            {
+              "id": 5277,
+              "spell": "Evasion",
+              "category": "defense",
+              "uses": 1,
+              "first_ms": 44094,
+              "longest_unused_ms": 103405,
+              "ready_unused_ms": 34861,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 1856,
+              "spell": "Vanish",
+              "category": "defense",
+              "uses": 2,
+              "first_ms": 40501,
+              "longest_unused_ms": 54610,
+              "ready_unused_ms": 85878,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 2
+            },
+            {
+              "id": 31224,
+              "spell": "Cloak of Shadows",
+              "category": "defense",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 138266,
+              "ready_unused_ms": 138266,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 1966,
+              "spell": "Feint",
+              "category": "defense",
+              "uses": 5,
+              "first_ms": 55377,
+              "longest_unused_ms": 59190,
+              "ready_unused_ms": 120158,
+              "confidence": "Low",
+              "cd_ms": 15000,
+              "charges": 2
+            },
+            {
+              "id": 185311,
+              "spell": "Crimson Vial",
+              "category": "defense",
+              "uses": 1,
+              "first_ms": 56252,
+              "longest_unused_ms": 91247,
+              "ready_unused_ms": 108266,
+              "confidence": "Low",
+              "cd_ms": 30000,
+              "charges": 1
+            },
+            {
+              "id": 2983,
+              "spell": "Sprint",
+              "category": "mobility",
+              "uses": 2,
+              "first_ms": 4608,
+              "longest_unused_ms": 89328,
+              "ready_unused_ms": 33953,
+              "confidence": "Low",
+              "cd_ms": 60000,
+              "charges": 1
+            },
+            {
+              "id": 36554,
+              "spell": "Shadowstep",
+              "category": "mobility",
+              "uses": 7,
+              "first_ms": 11850,
+              "longest_unused_ms": 27497,
+              "ready_unused_ms": 37883,
+              "confidence": "Low",
+              "cd_ms": 24000,
+              "charges": 2
+            },
+            {
+              "id": 1766,
+              "spell": "Kick",
+              "category": "kick",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 138266,
+              "ready_unused_ms": 138266,
+              "confidence": "Low",
+              "cd_ms": 15000,
+              "charges": 1
+            },
+            {
+              "id": 5938,
+              "spell": "Shiv",
+              "category": "offense",
+              "uses": 0,
+              "first_ms": null,
+              "longest_unused_ms": 138266,
+              "ready_unused_ms": 138266,
+              "confidence": "Low",
+              "cd_ms": 30000,
+              "charges": 1
+            },
+            {
+              "id": 121471,
+              "spell": "Shadow Blades",
+              "category": "offense",
+              "uses": 2,
+              "first_ms": 20004,
+              "longest_unused_ms": 119703,
+              "ready_unused_ms": 40474,
+              "confidence": "Low",
+              "cd_ms": 90000,
+              "charges": 1
+            },
+            {
+              "id": 185313,
+              "spell": "Shadow Dance",
+              "category": "offense",
+              "uses": 7,
+              "first_ms": 20010,
+              "longest_unused_ms": 33881,
+              "ready_unused_ms": 62516,
+              "confidence": "Low",
+              "cd_ms": 20000,
+              "charges": 2
+            },
+            {
+              "id": 426591,
+              "spell": "Goremaw's Bite",
+              "category": "offense",
+              "uses": 3,
+              "first_ms": 20120,
+              "longest_unused_ms": 60697,
+              "ready_unused_ms": 40576,
+              "confidence": "Low",
+              "cd_ms": 45000,
+              "charges": 1
+            },
+            {
+              "id": 280719,
+              "spell": "Secret Technique",
+              "category": "offense",
+              "uses": 2,
+              "first_ms": 21128,
+              "longest_unused_ms": 119688,
+              "ready_unused_ms": 106583,
+              "confidence": "Low",
+              "cd_ms": 25000,
+              "charges": 1
+            },
+            {
+              "id": 441776,
+              "spell": "Coup de Grace",
+              "category": "offense",
+              "uses": 2,
+              "first_ms": 43299,
+              "longest_unused_ms": 62386,
+              "ready_unused_ms": null,
+              "confidence": "Low",
+              "cd_ms": 0,
+              "charges": 1
+            },
+            {
+              "id": 58984,
+              "spell": "Shadowmeld",
+              "category": "defense",
+              "uses": 1,
+              "first_ms": 122073,
+              "longest_unused_ms": 112840,
+              "ready_unused_ms": 112840,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            },
+            {
+              "id": 336126,
+              "spell": "Gladiator's Medallion",
+              "category": "trinket",
+              "uses": 1,
+              "first_ms": 18567,
+              "longest_unused_ms": 128932,
+              "ready_unused_ms": 18266,
+              "confidence": "Low",
+              "cd_ms": 120000,
+              "charges": 1
+            }
+          ],
+          "control": [
+            {
+              "spell": "Grapple Weapon",
+              "caster_class": "Monk",
+              "at_ms": 12158,
+              "duration_ms": 4996,
+              "share_pct": 3.1225,
+              "clipped": false
+            },
+            {
+              "spell": "Intimidation",
+              "caster_class": "Hunter",
+              "at_ms": 17466,
+              "duration_ms": 1100,
+              "share_pct": 0.6875,
+              "clipped": false
+            },
+            {
+              "spell": "Cyclone",
+              "caster_class": "Druid",
+              "at_ms": 27078,
+              "duration_ms": 5005,
+              "share_pct": 3.128125,
+              "clipped": false
+            },
+            {
+              "spell": "Binding Shot",
+              "caster_class": "Hunter",
+              "at_ms": 46468,
+              "duration_ms": 3011,
+              "share_pct": 1.881875,
+              "clipped": false
+            },
+            {
+              "spell": "Grapple Weapon",
+              "caster_class": "Monk",
+              "at_ms": 65510,
+              "duration_ms": 5003,
+              "share_pct": 3.126875,
+              "clipped": false
+            },
+            {
+              "spell": "Leg Sweep",
+              "caster_class": "Monk",
+              "at_ms": 89966,
+              "duration_ms": 4002,
+              "share_pct": 2.50125,
+              "clipped": false
+            },
+            {
+              "spell": "Cyclone",
+              "caster_class": "Druid",
+              "at_ms": 102377,
+              "duration_ms": 4999,
+              "share_pct": 3.124375,
+              "clipped": false
+            },
+            {
+              "spell": "Grapple Weapon",
+              "caster_class": "Monk",
+              "at_ms": 113048,
+              "duration_ms": 5007,
+              "share_pct": 3.129375,
+              "clipped": false
+            },
+            {
+              "spell": "Disable",
+              "caster_class": "Monk",
+              "at_ms": 113759,
+              "duration_ms": 2995,
+              "share_pct": 1.871875,
+              "clipped": false
+            },
+            {
+              "spell": "Disable",
+              "caster_class": "Monk",
+              "at_ms": 139594,
+              "duration_ms": 1004,
+              "share_pct": 0.6275,
+              "clipped": false
+            },
+            {
+              "spell": "Leg Sweep",
+              "caster_class": "Monk",
+              "at_ms": 141585,
+              "duration_ms": 4002,
+              "share_pct": 2.50125,
+              "clipped": false
+            }
+          ],
+          "control_ms": 38129,
+          "trinkets": [
+            {
+              "at_ms": 18567,
+              "removed": [
+                "Intimidation"
+              ]
+            }
+          ],
+          "death": {
+            "at_ms": 147499,
+            "damage": {
+              "Marksmanship Hunter · Bite": 2202,
+              "Marksmanship Hunter · Black Arrow": 268751,
+              "Marksmanship Hunter · Bleak Arrows": 15571,
+              "Marksmanship Hunter · Explosive Shot": 22879,
+              "Marksmanship Hunter · Master Marksman": 19248,
+              "Marksmanship Hunter · Melee": 2469,
+              "Marksmanship Hunter · Rune of Critical Mass": 23557,
+              "Marksmanship Hunter · Shoot": 4991,
+              "Marksmanship Hunter · Wailing Arrow": 163585,
+              "Windwalker Monk · Blackout Kick": 104257,
+              "Windwalker Monk · Dual Threat": 51928,
+              "Windwalker Monk · Flurry Strike": 16425,
+              "Windwalker Monk · Melee": 11455,
+              "Windwalker Monk · Rising Sun Kick": 150670,
+              "Windwalker Monk · Rune of Unleashed Fire": 2471,
+              "Windwalker Monk · Touch of Death": 734894
+            },
+            "overkill": {
+              "Windwalker Monk · Touch of Death": 645679
+            },
+            "control": [
+              "Leg Sweep"
+            ],
+            "estimated_ready": [
+              "Cloak of Shadows",
+              "Feint",
+              "Crimson Vial"
+            ]
+          },
+          "findings": [
+            {
+              "round": 1,
+              "at_ms": 147499,
+              "fact": "Marksmanship Hunter · Black Arrow dealt 268751 effective damage in the last five seconds. Absorbed damage and overkill are excluded.",
+              "confidence": "Medium",
+              "tip": "Press Cloak of Shadows when Black Arrow starts hitting. It was estimated ready when you died."
+            },
+            {
+              "round": 1,
+              "at_ms": 18567,
+              "fact": "Intimidation ended at Medallion use.",
+              "confidence": "High",
+              "tip": "Before pressing Medallion, check for their next control. Cyclone hit you 8.5 s after you broke Intimidation."
+            }
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "round": 1,
+          "at_ms": 147499,
+          "fact": "Marksmanship Hunter · Black Arrow dealt 268751 effective damage in the last five seconds. Absorbed damage and overkill are excluded.",
+          "confidence": "Medium",
+          "tip": "Press Cloak of Shadows when Black Arrow starts hitting. It was estimated ready when you died."
+        },
+        {
+          "round": 1,
+          "at_ms": 18567,
+          "fact": "Intimidation ended at Medallion use.",
+          "confidence": "High",
+          "tip": "Before pressing Medallion, check for their next control. Cyclone hit you 8.5 s after you broke Intimidation."
+        }
+      ]
+    }
+  ],
+  "records": {
+    "overall": {
+      "wins": 7,
+      "losses": 9,
+      "draws": 0,
+      "unknown": 0,
+      "n": 16,
+      "win_pct": 43.75,
+      "small_sample": false
+    },
+    "bracket": {
+      "3v3": {
+        "wins": 3,
+        "losses": 6,
+        "draws": 0,
+        "unknown": 0,
+        "n": 9,
+        "win_pct": null,
+        "small_sample": false
+      },
+      "Shuffle": {
+        "wins": 4,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 7,
+        "win_pct": null,
+        "small_sample": false
+      }
+    },
+    "map": {
+      "Black Rook Hold Arena": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Empyrean Domain": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Enigma Crucible": {
+        "wins": 1,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 3,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Hook Point": {
+        "wins": 0,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Maldraxxus Coliseum": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Nagrand Arena": {
+        "wins": 4,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Nokhudon Proving Grounds": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "The Robodrome": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "The Tiger's Peak": {
+        "wins": 1,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      }
+    },
+    "own_spec": {
+      "Assassination Rogue": {
+        "wins": 1,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Marksmanship Hunter": {
+        "wins": 3,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 5,
+        "win_pct": null,
+        "small_sample": false
+      },
+      "Subtlety Rogue": {
+        "wins": 3,
+        "losses": 4,
+        "draws": 0,
+        "unknown": 0,
+        "n": 7,
+        "win_pct": null,
+        "small_sample": false
+      }
+    },
+    "enemy_class": {
+      "Death Knight": {
+        "wins": 2,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Demon Hunter": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Druid": {
+        "wins": 2,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Hunter": {
+        "wins": 1,
+        "losses": 4,
+        "draws": 0,
+        "unknown": 0,
+        "n": 5,
+        "win_pct": null,
+        "small_sample": false
+      },
+      "Mage": {
+        "wins": 1,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Monk": {
+        "wins": 2,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 3,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Paladin": {
+        "wins": 2,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 5,
+        "win_pct": null,
+        "small_sample": false
+      },
+      "Priest": {
+        "wins": 5,
+        "losses": 4,
+        "draws": 0,
+        "unknown": 0,
+        "n": 9,
+        "win_pct": null,
+        "small_sample": false
+      },
+      "Rogue": {
+        "wins": 0,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 3,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Shaman": {
+        "wins": 1,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Warlock": {
+        "wins": 1,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Warrior": {
+        "wins": 2,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 3,
+        "win_pct": null,
+        "small_sample": true
+      }
+    },
+    "enemy_spec": {
+      "Affliction Warlock": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Arms Warrior": {
+        "wins": 2,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 3,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Assassination Rogue": {
+        "wins": 0,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Balance Druid": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Beast Mastery Hunter": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Destruction Warlock": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Devourer Demon Hunter": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Discipline Priest": {
+        "wins": 2,
+        "losses": 4,
+        "draws": 0,
+        "unknown": 0,
+        "n": 6,
+        "win_pct": null,
+        "small_sample": false
+      },
+      "Feral Druid": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Fire Mage": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Frost Mage": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Holy Priest": {
+        "wins": 3,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 3,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Marksmanship Hunter": {
+        "wins": 1,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Mistweaver Monk": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Protection Paladin": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Restoration Druid": {
+        "wins": 0,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Restoration Shaman": {
+        "wins": 1,
+        "losses": 3,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Retribution Paladin": {
+        "wins": 2,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Shadow Priest": {
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Subtlety Rogue": {
+        "wins": 0,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 1,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Unholy Death Knight": {
+        "wins": 2,
+        "losses": 2,
+        "draws": 0,
+        "unknown": 0,
+        "n": 4,
+        "win_pct": null,
+        "small_sample": true
+      },
+      "Windwalker Monk": {
+        "wins": 1,
+        "losses": 1,
+        "draws": 0,
+        "unknown": 0,
+        "n": 2,
+        "win_pct": null,
+        "small_sample": true
+      }
+    },
+    "progress": [
+      {
+        "id": "1796347812528-1505-Shuffle",
+        "landed": 4,
+        "attempts": 5,
+        "ready_unused_ms": 2895729,
+        "control_ms": 45229,
+        "duration_ms": 210970
+      },
+      {
+        "id": "1796432182194-1134-Shuffle",
+        "landed": 0,
+        "attempts": 1,
+        "ready_unused_ms": 974449,
+        "control_ms": 11406,
+        "duration_ms": 138699
+      },
+      {
+        "id": "1796475264143-2563-Shuffle",
+        "landed": 1,
+        "attempts": 4,
+        "ready_unused_ms": 1356014,
+        "control_ms": 13471,
+        "duration_ms": 160737
+      },
+      {
+        "id": "1796478118824-1505-Shuffle",
+        "landed": 1,
+        "attempts": 1,
+        "ready_unused_ms": 992953,
+        "control_ms": 11408,
+        "duration_ms": 86936
+      },
+      {
+        "id": "1796482293581-2373-3v3",
+        "landed": 0,
+        "attempts": 0,
+        "ready_unused_ms": 1645884,
+        "control_ms": 38129,
+        "duration_ms": 160000
+      },
+      {
+        "id": "1796483168074-2167-3v3",
+        "landed": 5,
+        "attempts": 7,
+        "ready_unused_ms": 2809112,
+        "control_ms": 96799,
+        "duration_ms": 325000
+      },
+      {
+        "id": "1796485523458-1134-3v3",
+        "landed": 0,
+        "attempts": 2,
+        "ready_unused_ms": 3050735,
+        "control_ms": 44366,
+        "duration_ms": 307000
+      },
+      {
+        "id": "1796570697645-1505-3v3",
+        "landed": 1,
+        "attempts": 1,
+        "ready_unused_ms": 3322166,
+        "control_ms": 28676,
+        "duration_ms": 372000
+      },
+      {
+        "id": "1796572788093-1504-3v3",
+        "landed": 0,
+        "attempts": 0,
+        "ready_unused_ms": 1200559,
+        "control_ms": 25588,
+        "duration_ms": 106000
+      },
+      {
+        "id": "1796574746661-1825-3v3",
+        "landed": 0,
+        "attempts": 0,
+        "ready_unused_ms": 620306,
+        "control_ms": 6882,
+        "duration_ms": 42000
+      },
+      {
+        "id": "1796576031543-1825-3v3",
+        "landed": 0,
+        "attempts": 1,
+        "ready_unused_ms": 1076798,
+        "control_ms": 22383,
+        "duration_ms": 136000
+      },
+      {
+        "id": "1796578057872-1505-3v3",
+        "landed": 1,
+        "attempts": 7,
+        "ready_unused_ms": 2476061,
+        "control_ms": 21844,
+        "duration_ms": 265000
+      },
+      {
+        "id": "1796579997308-2509-3v3",
+        "landed": 0,
+        "attempts": 0,
+        "ready_unused_ms": 817789,
+        "control_ms": 17058,
+        "duration_ms": 92000
+      },
+      {
+        "id": "1796763406393-2547-Shuffle",
+        "landed": 1,
+        "attempts": 1,
+        "ready_unused_ms": 1044637,
+        "control_ms": 0,
+        "duration_ms": 81512
+      },
+      {
+        "id": "1796775063546-2547-Shuffle",
+        "landed": 0,
+        "attempts": 0,
+        "ready_unused_ms": 1168801,
+        "control_ms": 18948,
+        "duration_ms": 102508
+      },
+      {
+        "id": "1796865369842-2547-Shuffle",
+        "landed": 3,
+        "attempts": 3,
+        "ready_unused_ms": 2688233,
+        "control_ms": 19843,
+        "duration_ms": 206851
+      }
+    ]
+  },
+  "files": 0,
+  "warnings": []
+}

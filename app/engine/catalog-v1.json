@@ -1,0 +1,292 @@
+{
+  "specs": {
+    "71": [
+      "Warrior",
+      "Arms"
+    ],
+    "72": [
+      "Warrior",
+      "Fury"
+    ],
+    "73": [
+      "Warrior",
+      "Protection"
+    ],
+    "65": [
+      "Paladin",
+      "Holy"
+    ],
+    "66": [
+      "Paladin",
+      "Protection"
+    ],
+    "70": [
+      "Paladin",
+      "Retribution"
+    ],
+    "253": [
+      "Hunter",
+      "Beast Mastery"
+    ],
+    "254": [
+      "Hunter",
+      "Marksmanship"
+    ],
+    "255": [
+      "Hunter",
+      "Survival"
+    ],
+    "259": [
+      "Rogue",
+      "Assassination"
+    ],
+    "260": [
+      "Rogue",
+      "Outlaw"
+    ],
+    "261": [
+      "Rogue",
+      "Subtlety"
+    ],
+    "256": [
+      "Priest",
+      "Discipline"
+    ],
+    "257": [
+      "Priest",
+      "Holy"
+    ],
+    "258": [
+      "Priest",
+      "Shadow"
+    ],
+    "250": [
+      "Death Knight",
+      "Blood"
+    ],
+    "251": [
+      "Death Knight",
+      "Frost"
+    ],
+    "252": [
+      "Death Knight",
+      "Unholy"
+    ],
+    "262": [
+      "Shaman",
+      "Elemental"
+    ],
+    "263": [
+      "Shaman",
+      "Enhancement"
+    ],
+    "264": [
+      "Shaman",
+      "Restoration"
+    ],
+    "62": [
+      "Mage",
+      "Arcane"
+    ],
+    "63": [
+      "Mage",
+      "Fire"
+    ],
+    "64": [
+      "Mage",
+      "Frost"
+    ],
+    "265": [
+      "Warlock",
+      "Affliction"
+    ],
+    "266": [
+      "Warlock",
+      "Demonology"
+    ],
+    "267": [
+      "Warlock",
+      "Destruction"
+    ],
+    "268": [
+      "Monk",
+      "Brewmaster"
+    ],
+    "269": [
+      "Monk",
+      "Windwalker"
+    ],
+    "270": [
+      "Monk",
+      "Mistweaver"
+    ],
+    "102": [
+      "Druid",
+      "Balance"
+    ],
+    "103": [
+      "Druid",
+      "Feral"
+    ],
+    "104": [
+      "Druid",
+      "Guardian"
+    ],
+    "105": [
+      "Druid",
+      "Restoration"
+    ],
+    "577": [
+      "Demon Hunter",
+      "Havoc"
+    ],
+    "581": [
+      "Demon Hunter",
+      "Vengeance"
+    ],
+    "1480": [
+      "Demon Hunter",
+      "Devourer"
+    ],
+    "1467": [
+      "Evoker",
+      "Devastation"
+    ],
+    "1468": [
+      "Evoker",
+      "Preservation"
+    ],
+    "1473": [
+      "Evoker",
+      "Augmentation"
+    ]
+  },
+  "maps": {
+    "572": "Ruins of Lordaeron",
+    "617": "Dalaran Sewers",
+    "618": "The Ring of Valor",
+    "980": "Tol'Viron Arena",
+    "1134": "The Tiger's Peak",
+    "1504": "Black Rook Hold Arena",
+    "1505": "Nagrand Arena",
+    "1552": "Ashamane's Fall",
+    "1672": "Blade's Edge Arena",
+    "1825": "Hook Point",
+    "1911": "Mugambala",
+    "2167": "The Robodrome",
+    "2373": "Empyrean Domain",
+    "2509": "Maldraxxus Coliseum",
+    "2547": "Enigma Crucible",
+    "2563": "Nokhudon Proving Grounds",
+    "2759": "Cage of Carnage"
+  },
+  "control": [
+    203123,
+    163505,
+    339,
+    6789,
+    22703,
+    64695,
+    118905,
+    5211,
+    30283,
+    118699,
+    117526,
+    3355,
+    119381,
+    213691,
+    8122,
+    31661,
+    122,
+    157997,
+    82691,
+    853,
+    233759,
+    24394,
+    33786,
+    116706,
+    1833,
+    207777,
+    408,
+    5484,
+    305485,
+    2094,
+    105421,
+    255723,
+    200200,
+    132169,
+    236077,
+    132168,
+    207167,
+    5246,
+    105771,
+    1330,
+    1776,
+    51514,
+    91800,
+    102359,
+    118,
+    6770,
+    15487,
+    64044,
+    605,
+    200196,
+    221562,
+    179057,
+    217832,
+    115078,
+    10326,
+    710,
+    107079,
+    47476,
+    108194,
+    20549,
+    108199,
+    211881,
+    287254,
+    360806,
+    207685,
+    99,
+    1234195,
+    203337,
+    81261,
+    61305,
+    28271,
+    161354,
+    161353,
+    126819,
+    277787,
+    61721,
+    28272,
+    277792,
+    391622,
+    460392,
+    210873,
+    211004,
+    211010,
+    211015,
+    269352,
+    277778,
+    277784,
+    309328,
+    383121,
+    61780,
+    161355,
+    161372
+  ],
+  "immune": [
+    377362,
+    642,
+    45438,
+    186265,
+    1022,
+    212295,
+    31224,
+    104773,
+    196762
+  ],
+  "important": [
+    5782,
+    116858
+  ]
+}

@@ -1,0 +1,1131 @@
+//! The Review tab: a slim match strip, the mistake feed on the left, and on the right
+//! the timeline, the selected moment's verdict and what the log says about that second.
+use crate::{
+    app::{App, Page, ReviewTab},
+    draw::*,
+    model::{self, Mistake},
+    snapshot::{Readiness, Row, Timelines, Verb},
+    theme::*,
+    util::*,
+};
+use eframe::egui::{
+    self, Align2, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+use engine::{Match, Outcome, Round};
+use std::rc::Rc;
+
+const STRIP_H: f32 = 50.0;
+
+/// The second being inspected: the clicked one, else the first mistake, else the end.
+pub fn moment(app: &App, r: &Round, mistakes: &[Mistake]) -> u32 {
+    app.focus
+        .as_ref()
+        .filter(|f| f.round == app.round)
+        .map(|f| f.at_ms)
+        .or_else(|| mistakes.first().map(|m| m.at_ms))
+        .unwrap_or(r.duration_ms)
+}
+
+pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
+    let full = ui.available_rect_before_wrap();
+    let Some(m) = app.current().cloned() else {
+        return;
+    };
+    app.round = app.round.min(m.rounds.len() - 1);
+    let r = m.rounds[app.round].clone();
+    let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP_H));
+    context_strip(app, ui, strip, &m, &r);
+    let mut top = strip.bottom();
+    if is_shuffle(&m) && !m.complete && app.strip_closed.as_ref() != Some(&m.id) {
+        let info = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), 28.0));
+        partial_strip(app, ui, info, &m);
+        top = info.bottom();
+    }
+    let left_w = if full.width() < 1300.0 { 304.0 } else { 356.0 };
+    let left = Rect::from_min_max(
+        pos2(full.left(), top),
+        pos2(full.left() + left_w, full.bottom()),
+    );
+    let main = Rect::from_min_max(
+        pos2(left.right() + 22.0, top + 16.0),
+        pos2(full.right() - 22.0, full.bottom() - 16.0),
+    );
+    let mistakes = model::mistakes(&r, app.lobby);
+    let at_ms = moment(app, &r, &mistakes);
+    let pick = app
+        .focus
+        .as_ref()
+        .filter(|f| f.round == app.round)
+        .and_then(|f| f.pick.as_deref());
+    let on = model::selected(&mistakes, pick, at_ms).map(Mistake::key);
+    feed(app, ui, left, &r, &mistakes, on.as_deref(), now);
+    stage(app, ui, main, &r, &mistakes, on.as_deref(), at_ms, now);
+}
+
+fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
+    let p = ui.painter().clone();
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, BORDER),
+    );
+    let y = rect.center().y;
+    let back = Rect::from_min_size(pos2(rect.left() + 24.0, y - 14.0), vec2(92.0, 28.0));
+    let resp = ui
+        .interact(back, ui.scope_id().with("back"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    p.rect_filled(back, 5.0, if resp.hovered() { SURFACE2 } else { SURFACE });
+    p.rect_stroke(back, 5.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.text(
+        back.center(),
+        Align2::CENTER_CENTER,
+        "← Matches",
+        body(13.0),
+        INK,
+    );
+    if resp.clicked() {
+        app.page = Page::Matches;
+    }
+    let shuffle = is_shuffle(m);
+    let o = round_outcome(r);
+    let (fg, bg, _) = outcome_colors(o);
+    let text = if shuffle {
+        format!("RD {} {}", app.round + 1, outcome_word(o))
+    } else {
+        outcome_word(o).into()
+    };
+    let w = p.layout_no_wrap(text.clone(), monob(12.5), fg).size().x + 20.0;
+    let pill_r = Rect::from_min_size(pos2(back.right() + 14.0, y - 12.0), vec2(w, 24.0));
+    pill(&p, pill_r, &text, monob(12.5), fg, bg, bg);
+
+    // Round switcher on the right: six slots for a Shuffle.
+    let mut right = rect.right() - 24.0;
+    if shuffle {
+        let narrow = rect.width() < 1300.0;
+        let (w, gap) = if narrow { (58.0, 4.0) } else { (66.0, 9.0) };
+        right -= 6.0 * w + 5.0 * gap;
+        for i in 0..6 {
+            let slot =
+                Rect::from_min_size(pos2(right + i as f32 * (w + gap), y - 13.0), vec2(w, 26.0));
+            let Some(round) = m.rounds.get(i) else {
+                p.rect_stroke(slot, 5.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                p.text(
+                    slot.center(),
+                    Align2::CENTER_CENTER,
+                    format!("R{} –", i + 1),
+                    mono(11.5),
+                    MUTED,
+                );
+                ui.interact(slot, ui.scope_id().with(("round", i)), Sense::hover())
+                    .on_hover_text("Not recorded");
+                continue;
+            };
+            let o = round_outcome(round);
+            let (fg, bg, edge) = outcome_colors(o);
+            let word = match o {
+                Outcome::Win => "WIN",
+                Outcome::Loss => "LOSS",
+                Outcome::Draw => "DRAW",
+                Outcome::Unknown => "?",
+            };
+            let on = app.round == i;
+            pill(
+                &p,
+                slot,
+                &format!("R{} {word}", i + 1),
+                monob(12.0),
+                fg,
+                if on { ORANGE_BG } else { bg },
+                if on { ORANGE_HI } else { edge },
+            );
+            if ui
+                .interact(slot, ui.scope_id().with(("round", i)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                app.set_round(i);
+            }
+        }
+    }
+
+    // Lobby score, then the map and when it was.
+    let mut x = pill_r.right() + 14.0;
+    if shuffle {
+        let (w, l) = round_counts(m);
+        let color = match m.result {
+            Outcome::Win if m.complete => WIN,
+            Outcome::Loss if m.complete => LOSS,
+            _ => INK,
+        };
+        let g = text_fit(
+            &p,
+            pos2(x, y),
+            Align2::LEFT_CENTER,
+            &format!("{w}–{l}"),
+            monob(16.0),
+            color,
+            80.0,
+        );
+        ui.interact(g, ui.scope_id().with("lobby"), Sense::hover())
+            .on_hover_text(if m.complete {
+                "Lobby result: rounds won and lost"
+            } else {
+                "Lobby so far: rounds won and lost in the rounds logged"
+            });
+        x = g.right() + 14.0;
+    }
+    let name = text_fit(
+        &p,
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        &m.map,
+        semi(15.0),
+        INK,
+        right - x - 12.0,
+    );
+    let (day, _, time) = date_parts(&r.date);
+    let meta = format!(
+        "{} · {day} {time} · {}",
+        bracket_name(&m.bracket),
+        clock(r.duration_ms)
+    );
+    let room = right - name.right() - 26.0;
+    if room > 80.0 {
+        text_fit(
+            &p,
+            pos2(name.right() + 14.0, y),
+            Align2::LEFT_CENTER,
+            &meta,
+            mono(12.0),
+            INK2,
+            room,
+        );
+    }
+}
+
+fn partial_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match) {
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 0.0, SURFACE);
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, BORDER),
+    );
+    let close = Rect::from_min_size(
+        pos2(rect.right() - 86.0, rect.top() + 3.0),
+        vec2(62.0, 22.0),
+    );
+    text_fit(
+        &p,
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        &format!(
+            "{} of 6 rounds logged, so there is no lobby result. In game: /eqol, Gameplay, Combat logging, check PvP.",
+            m.rounds.len()
+        ),
+        body(12.5),
+        GOLD,
+        close.left() - rect.left() - 36.0,
+    );
+    let resp = ui.interact(close, ui.scope_id().with("dismiss"), Sense::click());
+    p.text(
+        close.center(),
+        Align2::CENTER_CENTER,
+        "Dismiss",
+        body(12.0),
+        if resp.hovered() { INK } else { INK2 },
+    );
+    if resp.clicked() {
+        app.strip_closed = Some(m.id.clone());
+    }
+}
+
+// ---------------------------------------------------------------- left feed
+
+fn feed(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    r: &Round,
+    mistakes: &[Mistake],
+    on: Option<&str>,
+    now: f64,
+) {
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 0.0, RAIL);
+    p.vline(rect.right(), rect.y_range(), Stroke::new(1.0, BORDER));
+    let own = mistakes.iter().filter(|m| m.who.is_none()).count();
+    let deaths = usize::from(r.death.is_some());
+    let tabs = [
+        (ReviewTab::Mistakes, "Mistakes", Some(own)),
+        (ReviewTab::Deaths, "Deaths", Some(deaths)),
+        (ReviewTab::Cooldowns, "Cooldowns", None),
+        (ReviewTab::Events, "Events", None),
+    ];
+    let mut x = rect.left() + 12.0;
+    let gap = if rect.width() < 330.0 { 8.0 } else { 14.0 };
+    for (i, (tab, name, n)) in tabs.into_iter().enumerate() {
+        let on = app.tab == tab;
+        let g = p.layout_no_wrap(name.into(), semi(13.0), if on { INK } else { MUTED });
+        let badge = n.map(|n| {
+            let color = match (tab, n) {
+                (ReviewTab::Deaths, 1..) => LOSS,
+                (ReviewTab::Mistakes, 1..) => ORANGE_HI,
+                _ => MUTED,
+            };
+            p.layout_no_wrap(n.to_string(), monob(12.0), color)
+        });
+        let w = g.size().x + badge.as_ref().map_or(0.0, |b| b.size().x + 6.0) + 8.0;
+        let r_tab = Rect::from_min_size(pos2(x, rect.top()), vec2(w, 42.0));
+        let y = r_tab.center().y;
+        let gw = g.size().x;
+        p.galley(pos2(x + 4.0, y - g.size().y / 2.0), g, INK);
+        if let Some(b) = badge {
+            p.galley(pos2(x + gw + 10.0, y - b.size().y / 2.0), b, INK);
+        }
+        if on {
+            p.rect_filled(
+                Rect::from_min_size(pos2(x, r_tab.bottom() - 2.0), vec2(w, 2.0)),
+                0.0,
+                ORANGE,
+            );
+        }
+        if ui
+            .interact(r_tab, ui.scope_id().with(("feed-tab", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            app.tab = tab;
+        }
+        x += w + gap;
+    }
+    p.hline(rect.x_range(), rect.top() + 42.0, Stroke::new(1.0, BORDER));
+
+    // The note takes a third line in the narrow feed.
+    let footer_h = if rect.width() < 330.0 { 74.0 } else { 58.0 };
+    let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - footer_h), rect.max);
+    p.hline(rect.x_range(), foot.top(), Stroke::new(1.0, BORDER));
+    at(ui, foot.shrink2(vec2(16.0, 9.0)), |ui| {
+        wrapped(
+            ui,
+            "From your local combat log. Click a finding or marker to inspect that second. Cooldown times are estimates.",
+            body(12.0),
+            MUTED,
+        );
+    });
+
+    let area = Rect::from_min_max(
+        pos2(rect.left() + 14.0, rect.top() + 52.0),
+        pos2(rect.right() - 8.0, foot.top() - 4.0),
+    );
+    at(ui, area, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("feed", &r.id, app.tab as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(area.width() - 8.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                match app.tab {
+                    ReviewTab::Mistakes => {
+                        lobby_toggle(app, ui, r);
+                        if mistakes.is_empty() {
+                            wrapped(ui, "Clean round. No mistakes flagged.", body(14.0), WIN);
+                        }
+                        for m in mistakes {
+                            card_for(app, ui, m, on, now);
+                        }
+                    }
+                    ReviewTab::Deaths => deaths_tab(app, ui, r, mistakes, on, now),
+                    ReviewTab::Cooldowns => cooldowns_tab(app, ui, r),
+                    ReviewTab::Events => events_tab(app, ui, r, now),
+                }
+            });
+    });
+}
+
+/// Only offered when someone else in the lobby has a death finding.
+fn lobby_toggle(app: &mut App, ui: &mut Ui, r: &Round) {
+    let others = r
+        .death_findings
+        .iter()
+        .filter(|d| d.actor.side != engine::Side::Owner)
+        .count();
+    if others > 0 && chip(ui, &format!("Whole lobby ({others} more)"), app.lobby) {
+        app.lobby = !app.lobby;
+    }
+}
+
+fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: f64) {
+    let on = on_key == Some(m.key().as_str());
+    let resp = egui::Frame::new()
+        .fill(if on { SURFACE2 } else { SURFACE })
+        .stroke(Stroke::new(1.0, if on { ORANGE } else { BORDER }))
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(m.cat.label())
+                        .font(semi(12.0))
+                        .color(m.cat.color()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(clock(m.at_ms)).font(monob(12.0)).color(INK2));
+                });
+            });
+            ui.vertical(|ui| {
+                if let Some(who) = &m.who {
+                    ui.label(RichText::new(who).font(body(12.0)).color(MUTED));
+                }
+                wrapped(ui, &m.text, semi(13.5), INK);
+            });
+            let c = m.impact.color();
+            label_pill(
+                ui,
+                m.impact.label(),
+                c,
+                c.gamma_multiply(0.14),
+                c.gamma_multiply(0.14),
+            );
+        })
+        .response;
+    let bar = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
+    ui.painter().rect_filled(
+        bar,
+        2.0,
+        if on {
+            ORANGE
+        } else {
+            m.cat.color().gamma_multiply(0.5)
+        },
+    );
+    let click = ui.interact(
+        resp.rect,
+        ui.scope_id().with(("card", m.at_ms, &m.text)),
+        Sense::click(),
+    );
+    if click
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        app.pick_finding(app.round, m, now);
+    }
+}
+
+fn section(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(semi(12.0)).color(MUTED));
+}
+
+fn deaths_tab(
+    app: &mut App,
+    ui: &mut Ui,
+    r: &Round,
+    mistakes: &[Mistake],
+    on: Option<&str>,
+    now: f64,
+) {
+    lobby_toggle(app, ui, r);
+    for m in mistakes.iter().filter(|m| m.cat == model::Cat::Survival) {
+        card_for(app, ui, m, on, now);
+    }
+    let Some(d) = &r.death else {
+        wrapped(ui, "You did not die in this round.", body(14.0), INK2);
+        return;
+    };
+    card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        if ui
+            .link(
+                RichText::new(format!("You died at {}", clock(d.at_ms)))
+                    .font(semi(14.0))
+                    .color(LOSS),
+            )
+            .clicked()
+        {
+            app.set_focus(app.round, d.at_ms, now);
+        }
+        ui.label(
+            RichText::new("Damage in the last 5 s, overkill removed, absorbs excluded")
+                .font(body(12.0))
+                .color(MUTED),
+        );
+        let mut rows: Vec<(&String, u64)> = d
+            .damage
+            .iter()
+            .map(|(k, v)| (k, v.saturating_sub(*d.overkill.get(k).unwrap_or(&0))))
+            .collect();
+        rows.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (k, v) in rows.iter().take(8) {
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            let p = ui.painter();
+            let n = p.text(
+                pos2(rect.right(), rect.center().y),
+                Align2::RIGHT_CENTER,
+                fmt_k(*v),
+                monob(12.5),
+                INK,
+            );
+            text_fit(
+                p,
+                pos2(rect.left(), rect.center().y),
+                Align2::LEFT_CENTER,
+                k,
+                body(12.5),
+                class_color(&class_of_source(k)),
+                n.left() - rect.left() - 8.0,
+            );
+            resp.on_hover_text(k.as_str());
+        }
+        if !d.control.is_empty() {
+            wrapped(
+                ui,
+                &format!("Controlled by: {}", d.control.join(", ")),
+                body(12.5),
+                INK2,
+            );
+        }
+        if !d.estimated_ready.is_empty() {
+            wrapped(
+                ui,
+                &format!(
+                    "Estimated ready and not used: {}. An estimate, not a counted mistake.",
+                    d.estimated_ready.join(", ")
+                ),
+                body(12.5),
+                GOLD,
+            );
+        }
+    });
+}
+
+fn cooldowns_tab(app: &mut App, ui: &mut Ui, r: &Round) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (key, name) in [
+            ("all", "All"),
+            ("offense", "Offense"),
+            ("control", "Control"),
+            ("defense", "Defense"),
+        ] {
+            let n = r
+                .cooldowns
+                .iter()
+                .filter(|c| key == "all" || c.category == key)
+                .count();
+            if chip(ui, &format!("{name} {n}"), app.cd_filter == key) {
+                app.cd_filter = key;
+            }
+        }
+    });
+    let flagged = |spell: &str| {
+        r.findings
+            .iter()
+            .any(|f| model::unused(&f.fact).is_some_and(|u| u.0 == spell))
+    };
+    let mut rows: Vec<_> = r
+        .cooldowns
+        .iter()
+        .filter(|c| app.cd_filter == "all" || c.category == app.cd_filter)
+        .collect();
+    let late = |c: &str| matches!(c, "defense" | "mobility" | "trinket");
+    // Abilities that are normally fine to leave unused form their own group at the end.
+    rows.sort_by_key(|c| {
+        (
+            c.situational,
+            !flagged(&c.spell),
+            late(&c.category),
+            std::cmp::Reverse(c.ready_unused_ms.unwrap_or(0)),
+            c.spell.clone(),
+        )
+    });
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let line = |ui: &mut Ui, name: &str, uses: &str, ready: &str, color, tip: Option<String>| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let p = ui.painter();
+        let y = rect.center().y;
+        p.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0, ROW_LINE),
+        );
+        text_fit(
+            p,
+            pos2(rect.left() + 2.0, y),
+            Align2::LEFT_CENTER,
+            name,
+            semi(13.0),
+            color,
+            rect.width() - 120.0,
+        );
+        p.text(
+            pos2(rect.right() - 80.0, y),
+            Align2::RIGHT_CENTER,
+            uses,
+            mono(12.0),
+            color,
+        );
+        p.text(
+            pos2(rect.right() - 4.0, y),
+            Align2::RIGHT_CENTER,
+            ready,
+            mono(12.0),
+            color,
+        );
+        if let Some(t) = tip {
+            resp.on_hover_text(t);
+        }
+    };
+    line(ui, "ABILITY", "USES", "UNUSED", MUTED, None);
+    let first_situational = rows.iter().position(|c| c.situational);
+    for (i, c) in rows.iter().enumerate() {
+        if first_situational == Some(i) {
+            ui.add_space(10.0);
+            section(ui, "SITUATIONAL · fine to leave unused");
+        }
+        let color = if c.situational {
+            INK2
+        } else if flagged(&c.spell) {
+            ORANGE_HI
+        } else {
+            INK
+        };
+        let ready = c.ready_unused_ms.map_or("–".into(), secs);
+        let tip = format!(
+            "{} · {}\nUses {}. Longest stretch without it {}.\nEstimated ready but unused: {ready} of {} ({} confidence).",
+            c.spell,
+            c.category,
+            c.uses,
+            secs(c.longest_unused_ms),
+            secs(r.active_ms),
+            c.confidence.to_lowercase()
+        );
+        line(ui, &c.spell, &c.uses.to_string(), &ready, color, Some(tip));
+    }
+    if rows.is_empty() {
+        wrapped(
+            ui,
+            "No cooldowns of this kind for this spec.",
+            body(13.5),
+            INK2,
+        );
+    }
+}
+
+fn event_line(ui: &mut Ui, at_ms: u32, text: &str, color: egui::Color32, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, 3.0, SURFACE2);
+    }
+    let y = rect.center().y;
+    p.text(
+        pos2(rect.left() + 4.0, y),
+        Align2::LEFT_CENTER,
+        clock(at_ms),
+        monob(12.0),
+        color,
+    );
+    text_fit(
+        p,
+        pos2(rect.left() + 46.0, y),
+        Align2::LEFT_CENTER,
+        text,
+        body(12.5),
+        INK,
+        rect.width() - 50.0,
+    );
+    resp.on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let mut go = None;
+    let landed = r.kicks.iter().filter(|k| k.landed).count();
+    section(ui, &format!("KICKS · {landed} of {} landed", r.kicks.len()));
+    for k in &r.kicks {
+        let (text, color) = if k.landed {
+            (format!("Interrupted {}", kicked_spell(&k.reason)), WIN)
+        } else {
+            (kick_short(&k.reason, k.precognition), ORANGE_HI)
+        };
+        let tip = format!("{} on {}\n{}", k.spell, short_label(&k.target), k.reason);
+        if event_line(ui, k.at_ms, &text, color, &tip) {
+            go = Some(k.at_ms);
+        }
+    }
+    ui.add_space(8.0);
+    section(
+        ui,
+        &format!("CROWD CONTROL TAKEN · {}", secs1(r.control_ms)),
+    );
+    for c in &r.control {
+        let text = format!(
+            "{} · {} · {}",
+            c.spell,
+            c.caster_class,
+            secs1(c.duration_ms)
+        );
+        if event_line(ui, c.at_ms, &text, class_color(&c.caster_class), &text) {
+            go = Some(c.at_ms);
+        }
+    }
+    ui.add_space(8.0);
+    section(ui, "MEDALLION");
+    if r.trinkets.is_empty() {
+        wrapped(ui, "Not used.", body(12.5), INK2);
+    }
+    for t in &r.trinkets {
+        let text = if t.removed.is_empty() {
+            "Used".to_string()
+        } else {
+            format!("Cleared {}", t.removed.join(", "))
+        };
+        if event_line(ui, t.at_ms, &text, GOLD, &text) {
+            go = Some(t.at_ms);
+        }
+    }
+    if !r.possible.is_empty() {
+        ui.add_space(8.0);
+        section(ui, "POSSIBLE KICKS · line of sight unknown");
+        for k in &r.possible {
+            let text = format!("{} from {}", k.spell, short_label(&k.enemy));
+            let tip = format!(
+                "{} confidence, {:.0} yd. {}",
+                k.confidence, k.distance_yd, k.note
+            );
+            if event_line(ui, k.at_ms, &text, MUTED, &tip) {
+                go = Some(k.at_ms);
+            }
+        }
+    }
+    if let Some(at) = go {
+        app.set_focus(app.round, at, now);
+    }
+}
+
+// ---------------------------------------------------------------- right stage
+
+#[allow(clippy::too_many_arguments)]
+fn stage(
+    app: &mut App,
+    ui: &mut Ui,
+    main: Rect,
+    r: &Round,
+    mistakes: &[Mistake],
+    on: Option<&str>,
+    at_ms: u32,
+    now: f64,
+) {
+    let timeline_h = (main.height() * 0.32).clamp(172.0, 228.0);
+    let timeline = Rect::from_min_size(main.min, vec2(main.width(), timeline_h));
+    let ri = app.round;
+    card_in(ui, timeline, true, |ui| {
+        crate::timeline::show(app, ui, r, ri, mistakes, on, at_ms, now);
+    });
+    let selected = mistakes.iter().find(|m| on == Some(m.key().as_str()));
+    let verdict_h = if main.height() < 600.0 { 66.0 } else { 80.0 };
+    let verdict = Rect::from_min_size(
+        pos2(main.left(), timeline.bottom() + 12.0),
+        vec2(main.width(), verdict_h),
+    );
+    verdict_strip(ui, verdict, selected, at_ms);
+    let top = verdict.bottom() + 12.0;
+    let half = (main.width() - 16.0) / 2.0;
+    let left = Rect::from_min_max(
+        pos2(main.left(), top),
+        pos2(main.left() + half, main.bottom()),
+    );
+    let right = Rect::from_min_max(pos2(left.right() + 16.0, top), main.max);
+    let t = app.timelines(r);
+    card_in(ui, left, false, |ui| arena_card(ui, &t, at_ms));
+    card_in(ui, right, false, |ui| {
+        casts_card(ui, &t, r, selected, at_ms)
+    });
+}
+
+fn verdict_strip(ui: &mut Ui, rect: Rect, selected: Option<&Mistake>, at_ms: u32) {
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 7.0, SURFACE);
+    p.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.rect_filled(
+        Rect::from_min_size(rect.min, vec2(4.0, rect.height())),
+        2.0,
+        ORANGE,
+    );
+    let clock_box = Rect::from_min_size(
+        pos2(rect.right() - 100.0, rect.center().y - 22.0),
+        vec2(80.0, 44.0),
+    );
+    p.rect_filled(clock_box, 6.0, WELL);
+    p.rect_stroke(
+        clock_box,
+        6.0,
+        Stroke::new(1.0, BORDER_HI),
+        StrokeKind::Inside,
+    );
+    p.text(
+        clock_box.center(),
+        Align2::CENTER_CENTER,
+        clock(at_ms),
+        monob(20.0),
+        INK,
+    );
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 24.0, rect.top() + 4.0),
+        pos2(clock_box.left() - 16.0, rect.bottom() - 4.0),
+    );
+    let text = selected.map_or("No mistake at this second.".to_string(), |m| m.text.clone());
+    let tip = selected.map(|m| m.tip.clone()).filter(|t| !t.is_empty());
+    let mut head = egui::text::LayoutJob::simple(text.clone(), display(16.0), INK, inner.width());
+    head.wrap.max_rows = 2;
+    let head = p.layout_job(head);
+    let next = tip.as_ref().map(|t| {
+        let mut j = egui::text::LayoutJob::default();
+        j.append(
+            "NEXT MATCH  ",
+            0.0,
+            egui::TextFormat::simple(semi(12.5), ORANGE_HI),
+        );
+        j.append(t, 0.0, egui::TextFormat::simple(body(13.0), INK2));
+        j.wrap.max_width = inner.width();
+        j.wrap.max_rows = 2;
+        p.layout_job(j)
+    });
+    let h = head.size().y + next.as_ref().map_or(0.0, |n| n.size().y + 5.0);
+    let y = (rect.center().y - h / 2.0).max(rect.top() + 2.0);
+    let clip = p.with_clip_rect(rect);
+    let second = y + head.size().y + 5.0;
+    clip.galley(pos2(inner.left(), y), head, INK);
+    if let Some(n) = next {
+        clip.galley(pos2(inner.left(), second), n, INK2);
+    }
+    let all = match &tip {
+        Some(t) => format!("{text}\n\nNext match: {t}"),
+        None => text,
+    };
+    ui.interact(inner, ui.scope_id().with("verdict"), Sense::hover())
+        .on_hover_text(all);
+}
+
+fn card_title(ui: &mut Ui, title: &str, note: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let p = ui.painter();
+    let t = p.text(r.left_center(), Align2::LEFT_CENTER, title, semi(13.0), INK);
+    if r.right() - t.right() > 90.0 {
+        text_fit(
+            p,
+            r.right_center(),
+            Align2::RIGHT_CENTER,
+            note,
+            body(12.0),
+            MUTED,
+            r.right() - t.right() - 12.0,
+        );
+    }
+    p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, BORDER));
+    ui.add_space(5.0);
+}
+
+fn arena_card(ui: &mut Ui, t: &Result<Rc<Timelines>, String>, at_ms: u32) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    card_title(
+        ui,
+        &format!("ARENA STATE AT {}", clock(at_ms)),
+        "Health and control from the log",
+    );
+    let units = match t {
+        Ok(t) if !t.is_empty() => t.units(at_ms),
+        Ok(_) => {
+            wrapped(
+                ui,
+                "This round has no player details in the log. Turn on Advanced Combat Logging.",
+                body(13.0),
+                INK2,
+            );
+            return;
+        }
+        Err(e) => {
+            wrapped(ui, e, body(13.0), INK2);
+            return;
+        }
+    };
+    let allies = units.iter().filter(|u| u.ally).count();
+    let row_h = ((ui.available_height() - 44.0) / units.len().max(1) as f32).clamp(19.0, 27.0);
+    for (i, u) in units.iter().enumerate() {
+        if i == 0 || i == allies {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            ui.painter().text(
+                r.left_center(),
+                Align2::LEFT_CENTER,
+                if u.ally { "ALLY TEAM" } else { "ENEMY TEAM" },
+                semi(11.5),
+                MUTED,
+            );
+        }
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+        let p = ui.painter();
+        let y = r.center().y;
+        let color = class_color(&u.spec.class);
+        let name_w = (r.width() * 0.34).clamp(104.0, 150.0);
+        let you = if u.you { " (You)" } else { "" };
+        text_fit(
+            p,
+            pos2(r.left(), y),
+            Align2::LEFT_CENTER,
+            &format!("{}{you}", short_label(&u.spec)),
+            semi(12.5),
+            color,
+            name_w - 6.0,
+        );
+        let aura_w = (r.width() * 0.27).clamp(84.0, 112.0);
+        let pct_x = r.right() - aura_w - 10.0;
+        let bar = Rect::from_min_max(
+            pos2(r.left() + name_w, y - 3.5),
+            pos2((pct_x - 40.0).max(r.left() + name_w + 20.0), y + 3.5),
+        );
+        p.rect_filled(bar, 3.5, WELL);
+        p.rect_stroke(bar, 3.5, Stroke::new(1.0, BORDER), StrokeKind::Outside);
+        if let Some(h) = u.health.filter(|h| *h > 0.0) {
+            p.rect_filled(
+                Rect::from_min_size(bar.min, vec2(bar.width() * h, bar.height())),
+                3.5,
+                color,
+            );
+        }
+        let pct = u
+            .health
+            .map_or("–".to_string(), |h| format!("{:.0}%", h * 100.0));
+        p.text(pos2(pct_x, y), Align2::RIGHT_CENTER, pct, monob(12.0), INK2);
+        let box_r = Rect::from_min_max(pos2(r.right() - aura_w, y - 9.5), pos2(r.right(), y + 9.5));
+        let mut tip = None;
+        if u.dead {
+            pill(p, box_r, "Dead", semi(11.5), LOSS, LOSS_BG, LOSS_BORDER);
+        } else if let Some((name, left)) = &u.aura {
+            let text = match left {
+                Some(ms) => format!("{name} · {}", secs1(*ms)),
+                None => name.clone(),
+            };
+            p.rect_filled(box_r, 3.0, ORANGE_BG);
+            p.rect_stroke(
+                box_r,
+                3.0,
+                Stroke::new(1.0, ORANGE.gamma_multiply(0.5)),
+                StrokeKind::Inside,
+            );
+            text_fit(
+                p,
+                box_r.center(),
+                Align2::CENTER_CENTER,
+                &text,
+                semi(11.5),
+                ORANGE_HI,
+                box_r.width() - 6.0,
+            );
+            tip = Some(text);
+        } else {
+            p.text(
+                box_r.center(),
+                Align2::CENTER_CENTER,
+                "Free",
+                body(11.5),
+                MUTED,
+            );
+        }
+        if let Some(t) = tip {
+            resp.on_hover_text(t);
+        }
+    }
+}
+
+/// `+0.06s`, `−1.9s`, `0.00s`.
+pub fn offset_text(ms: i64) -> String {
+    let sign = match ms.signum() {
+        1 => "+",
+        -1 => "−",
+        _ => "",
+    };
+    format!("{sign}{:.2}s", ms.unsigned_abs() as f64 / 1000.0)
+}
+
+fn row_job(row: &Row, own_buff: bool) -> egui::text::LayoutJob {
+    let mut j = egui::text::LayoutJob::default();
+    let mut add = |text: &str, font, color| {
+        j.append(text, 0.0, egui::TextFormat::simple(font, color));
+    };
+    if row.you {
+        add("You", semi(12.5), class_color(&row.who.class));
+    } else {
+        add(
+            &short_label(&row.who),
+            semi(12.5),
+            class_color(&row.who.class),
+        );
+    }
+    let verb = match row.verb {
+        Verb::Started => " started ",
+        Verb::Finished => " finished ",
+        Verb::Cast => " cast ",
+        Verb::Kicked => " interrupted ",
+        Verb::Landed => " landed ",
+    };
+    add(verb, body(12.5), INK2);
+    add(&row.spell, semi(12.5), INK);
+    if let Some((spec, ally)) = row.target.as_ref().filter(|_| !own_buff) {
+        let who = format!(
+            " on {} {}",
+            if *ally { "ally" } else { "enemy" },
+            short_label(spec)
+        );
+        add(&who, body(12.5), INK2);
+    }
+    j
+}
+
+fn casts_card(
+    ui: &mut Ui,
+    t: &Result<Rc<Timelines>, String>,
+    r: &Round,
+    selected: Option<&Mistake>,
+    at_ms: u32,
+) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    card_title(
+        ui,
+        &format!("CASTS AROUND {}", clock(at_ms)),
+        "3 seconds either side",
+    );
+    let t = match t {
+        Ok(t) if !t.is_empty() => t,
+        _ => {
+            wrapped(
+                ui,
+                "Casts and cooldowns need the round's log lines.",
+                body(13.0),
+                INK2,
+            );
+            return;
+        }
+    };
+    let area = ui.available_rect_before_wrap();
+    let grid_h = 82.0_f32.min(area.height() * 0.45);
+    let fit = (((area.height() - grid_h - 4.0) / 29.0) as usize).max(1);
+    let rows = t.around(at_ms, fit.min(8));
+    if rows.is_empty() {
+        wrapped(ui, "No casts logged in these seconds.", body(13.0), INK2);
+    }
+    let spell = selected
+        .filter(|m| m.who.is_none())
+        .and_then(|m| m.spell.as_deref());
+    for row in &rows {
+        let (rect, resp) = ui.allocate_exact_size(vec2(area.width(), 26.0), Sense::hover());
+        ui.add_space(3.0);
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let hot = row.you && spell == Some(row.spell.as_str());
+        p.rect_filled(rect, 4.0, if hot { ORANGE_BG } else { WELL });
+        if hot {
+            p.rect_stroke(rect, 4.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
+        }
+        let y = rect.center().y;
+        p.text(
+            pos2(rect.left() + 9.0, y),
+            Align2::LEFT_CENTER,
+            offset_text(row.offset),
+            monob(11.5),
+            if hot { ORANGE_HI } else { MUTED },
+        );
+        // The log names your current target on a self-cast defensive. That is noise.
+        let own_buff = row.you
+            && r.cooldowns
+                .iter()
+                .any(|c| c.id == row.id && matches!(c.category.as_str(), "defense" | "trinket"));
+        let mut job = row_job(row, own_buff);
+        job.wrap.max_width = rect.width() - 76.0;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let text = job.text.clone();
+        let g = p.layout_job(job);
+        p.galley(pos2(rect.left() + 68.0, y - g.size().y / 2.0), g, INK);
+        resp.on_hover_text(format!("{text} (spell {})", row.id));
+    }
+
+    // Key cooldowns, pinned to the bottom of the card.
+    let grid = Rect::from_min_max(pos2(area.left(), area.bottom() - grid_h), area.max);
+    let p = ui.painter().clone();
+    p.hline(grid.x_range(), grid.top(), Stroke::new(1.0, BORDER));
+    p.text(
+        pos2(grid.left(), grid.top() + 12.0),
+        Align2::LEFT_CENTER,
+        format!("YOUR KEY COOLDOWNS AT {}", clock(at_ms)),
+        semi(11.5),
+        MUTED,
+    );
+    let cell_w = (grid.width() - 8.0) / 2.0;
+    let cell_h = ((grid_h - 26.0) / 2.0 - 3.0).clamp(15.0, 26.0);
+    for (i, c) in key_cooldowns(r, spell).iter().enumerate() {
+        let cell = Rect::from_min_size(
+            pos2(
+                grid.left() + (i % 2) as f32 * (cell_w + 8.0),
+                grid.top() + 24.0 + (i / 2) as f32 * (cell_h + 5.0),
+            ),
+            vec2(cell_w, cell_h),
+        );
+        p.rect_filled(cell, 4.0, WELL);
+        p.rect_stroke(cell, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let (state, color) = match t.readiness(at_ms, c.id, c.cd_ms, c.charges) {
+            Readiness::Ready if spell == Some(c.spell.as_str()) => {
+                ("READY (HELD)".to_string(), ORANGE_HI)
+            }
+            Readiness::Ready => ("READY".to_string(), WIN),
+            Readiness::Wait(ms) => (format!("{} CD", secs(ms)), MUTED),
+        };
+        let s = p.text(
+            pos2(cell.right() - 8.0, cell.center().y),
+            Align2::RIGHT_CENTER,
+            state,
+            monob(11.0),
+            color,
+        );
+        text_fit(
+            &p,
+            pos2(cell.left() + 8.0, cell.center().y),
+            Align2::LEFT_CENTER,
+            &c.spell,
+            semi(12.0),
+            INK,
+            s.left() - cell.left() - 14.0,
+        );
+    }
+}
+
+/// Four abilities worth knowing at a moment: the one at issue, the kick, the longest
+/// defensive, the Medallion, then the longest control.
+pub fn key_cooldowns<'a>(r: &'a Round, spell: Option<&str>) -> Vec<&'a engine::Cooldown> {
+    let longest = |cat: &str| {
+        r.cooldowns
+            .iter()
+            .filter(|c| c.category == cat && c.cd_ms > 0 && !c.situational)
+            .max_by_key(|c| c.cd_ms)
+    };
+    let mut out: Vec<&engine::Cooldown> = vec![];
+    let picks = [
+        r.cooldowns
+            .iter()
+            .find(|c| Some(c.spell.as_str()) == spell && c.cd_ms > 0),
+        longest("kick"),
+        longest("defense"),
+        longest("trinket"),
+        longest("control"),
+        longest("offense"),
+    ];
+    for c in picks.into_iter().flatten() {
+        if out.len() < 4 && !out.iter().any(|o| o.id == c.id) {
+            out.push(c);
+        }
+    }
+    out
+}

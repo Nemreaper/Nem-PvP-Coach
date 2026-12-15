@@ -1,0 +1,496 @@
+//! App state: the four tabs, what is selected on each, and start-up.
+use crate::{
+    Args,
+    paths::{self, Settings},
+    snapshot::Timelines,
+    theme::install,
+    util::{is_shuffle, round_counts},
+    worker::{self, Worker},
+};
+use engine::{Match, Outcome, Report};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Page {
+    Matches,
+    Review,
+    Trends,
+    Settings,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum ReviewTab {
+    Mistakes,
+    Deaths,
+    Cooldowns,
+    Events,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub enum TrendTab {
+    Repeats,
+    Matchups,
+    Maps,
+    Charts,
+}
+
+/// The left rail of the Matches tab.
+#[derive(PartialEq, Clone)]
+pub enum Shelf {
+    All,
+    Bracket(String),
+    Starred,
+}
+
+#[derive(PartialEq)]
+pub enum Folder {
+    Unknown,
+    Missing,
+    Ok,
+}
+
+/// The moment being inspected on the Review tab.
+#[derive(Clone)]
+pub struct Focus {
+    pub round: usize,
+    pub at_ms: u32,
+    /// The finding clicked, when it was one. Several can share a second.
+    pub pick: Option<String>,
+    pub since: f64,
+}
+
+/// A result that arrived while the window was open.
+pub struct News {
+    pub match_id: String,
+    pub round: usize,
+    pub text: String,
+    /// The window switched to it by itself.
+    pub opened: bool,
+    pub since: f64,
+}
+
+pub struct Filters {
+    pub shelf: Shelf,
+    pub spec: Option<String>,
+    pub map: Option<String>,
+    pub result: Option<Outcome>,
+    pub mistakes_only: bool,
+    pub oldest_first: bool,
+}
+
+pub struct App {
+    pub data: PathBuf,
+    pub report: Report,
+    pub sel: Option<usize>,
+    pub round: usize,
+    pub page: Page,
+    pub tab: ReviewTab,
+    pub cd_filter: &'static str,
+    /// Show other players' death findings too.
+    pub lobby: bool,
+    pub focus: Option<Focus>,
+    pub filters: Filters,
+    pub starred: Vec<String>,
+    pub rec_spec: Option<String>,
+    pub rec_bracket: Option<String>,
+    pub rec_window: engine::TimeWindow,
+    pub trend_tab: TrendTab,
+    pub matchup_by_spec: bool,
+    pub show_low: bool,
+    pub logs: Option<PathBuf>,
+    pub folder: Folder,
+    pub log_files: usize,
+    pub importing: Option<(usize, usize)>,
+    pub status: String,
+    pub error: Option<String>,
+    pub confirm_reset: bool,
+    /// Match whose "not every round logged" strip was closed.
+    pub(crate) strip_closed: Option<String>,
+    /// The log lines of the round on screen, read once.
+    pub(crate) snapshot: Option<(String, Result<Rc<Timelines>, String>)>,
+    pub(crate) zoom: Option<f32>,
+    pub(crate) worker: Worker,
+    pub(crate) scroll_list: bool,
+    pub(crate) started: Instant,
+    pub(crate) first_frame: bool,
+    pub(crate) load_ms: f64,
+    pub(crate) worker_seen: bool,
+    pub(crate) shot: Option<Shot>,
+    pub(crate) frames: u32,
+    pub(crate) toast: Option<(String, f64)>,
+    pub(crate) pending_args: Option<Args>,
+    pub(crate) manual_refresh: bool,
+    /// When the owner last clicked or pressed a key.
+    pub(crate) last_input: f64,
+    pub(crate) news: Option<News>,
+}
+
+pub(crate) struct Shot {
+    pub(crate) path: PathBuf,
+    pub(crate) requested: bool,
+    pub(crate) done: Arc<Mutex<bool>>,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        args: Args,
+        data: PathBuf,
+        started: Instant,
+    ) -> Self {
+        install(&cc.egui_ctx);
+        let mut settings = Settings::load(&data);
+        let logs = args
+            .logs
+            .clone()
+            .or_else(|| settings.logs_dir.clone())
+            .or_else(|| {
+                if args.no_detect {
+                    None
+                } else {
+                    paths::detect_logs()
+                }
+            });
+        if args.logs.is_none() && settings.logs_dir.is_none() && logs.is_some() {
+            settings.logs_dir = logs.clone();
+            settings.save(&data);
+        }
+        let t = Instant::now();
+        let db = data.join("coach.sqlite");
+        let (report, error) = match engine::load(&db) {
+            Ok(r) => (r, None),
+            Err(e) => (
+                Report::default(),
+                Some(format!("Saved results could not be read: {e}")),
+            ),
+        };
+        let load_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let known = report
+            .matches
+            .iter()
+            .flat_map(|m| &m.rounds)
+            .map(|r| (r.id.clone(), worker::signature(r)))
+            .collect();
+        let worker = worker::spawn(
+            cc.egui_ctx.clone(),
+            &data,
+            logs.clone(),
+            known,
+            args.shot.is_none(),
+        );
+        let mut app = Self {
+            data,
+            sel: None,
+            round: 0,
+            page: Page::Matches,
+            tab: ReviewTab::Mistakes,
+            cd_filter: "all",
+            lobby: args.lobby,
+            focus: None,
+            filters: Filters {
+                shelf: Shelf::All,
+                spec: None,
+                map: None,
+                result: None,
+                mistakes_only: false,
+                oldest_first: false,
+            },
+            starred: settings.starred,
+            rec_spec: None,
+            rec_bracket: None,
+            rec_window: engine::TimeWindow::All,
+            trend_tab: TrendTab::Repeats,
+            matchup_by_spec: true,
+            show_low: false,
+            folder: if logs.is_some() {
+                Folder::Unknown
+            } else {
+                Folder::Missing
+            },
+            logs,
+            log_files: 0,
+            importing: None,
+            status: String::new(),
+            error,
+            confirm_reset: false,
+            strip_closed: None,
+            snapshot: None,
+            zoom: args.zoom,
+            worker,
+            scroll_list: true,
+            started,
+            first_frame: true,
+            load_ms,
+            worker_seen: false,
+            shot: args.shot.clone().map(|path| Shot {
+                path,
+                requested: false,
+                done: Arc::new(Mutex::new(false)),
+            }),
+            frames: 0,
+            toast: None,
+            pending_args: None,
+            manual_refresh: false,
+            last_input: f64::NEG_INFINITY,
+            news: None,
+            report,
+        };
+        app.sel = app.report.matches.len().checked_sub(1);
+        app.reset_specs();
+        if let Some(s) = &args.spec {
+            let s = (s != "all").then(|| s.clone());
+            app.filters.spec = s.clone();
+            app.rec_spec = s;
+        }
+        app.pending_args = Some(args);
+        app.apply_args();
+        app
+    }
+
+    /// Both spec selectors open on Marksmanship Hunter when it has been played.
+    pub(crate) fn reset_specs(&mut self) {
+        self.filters.spec = self.default_spec();
+        self.rec_spec = self.default_spec();
+    }
+
+    pub fn current(&self) -> Option<&Match> {
+        self.sel.and_then(|i| self.report.matches.get(i))
+    }
+
+    pub fn select(&mut self, i: usize) {
+        if self.sel != Some(i) {
+            self.sel = Some(i);
+            self.round = 0;
+            self.focus = None;
+            self.tab = ReviewTab::Mistakes;
+            self.scroll_list = true;
+        }
+    }
+
+    /// Select a match and show it on the Review tab.
+    pub fn open(&mut self, i: usize) {
+        self.select(i);
+        self.page = Page::Review;
+    }
+
+    /// Select a match and exact round on the Review tab.
+    pub fn open_round(&mut self, i: usize, round: usize) {
+        self.select(i);
+        self.set_round(round);
+        self.page = Page::Review;
+    }
+
+    /// Jump directly to a round reference (from an insight card or repeat mistake).
+    pub fn open_ref(&mut self, r: &engine::RoundRef, tab: ReviewTab) {
+        let Some(idx) = self.report.matches.iter().position(|m| m.id == r.match_id) else {
+            return;
+        };
+        self.select(idx);
+        self.set_round(r.round);
+        self.tab = tab;
+        if let Some(at_ms) = r.at_ms {
+            self.set_focus(r.round, at_ms, 0.0);
+        }
+        self.page = Page::Review;
+    }
+
+    pub fn default_spec(&self) -> Option<String> {
+        self.report
+            .records
+            .own_spec
+            .contains_key("Marksmanship Hunter")
+            .then(|| "Marksmanship Hunter".to_string())
+    }
+
+    pub fn set_round(&mut self, round: usize) {
+        if self.round != round {
+            self.round = round;
+            self.focus = None;
+        }
+    }
+
+    pub fn set_focus(&mut self, round: usize, at_ms: u32, now: f64) {
+        self.round = round;
+        self.focus = Some(Focus {
+            round,
+            at_ms,
+            pick: None,
+            since: now,
+        });
+    }
+
+    /// Saved rounds from an older rule version whose logs have not been read again.
+    /// Zero while the logs are still being read.
+    pub fn stale_rounds(&self) -> usize {
+        if !self.worker_seen || self.importing.is_some() {
+            return 0;
+        }
+        self.report
+            .warnings
+            .iter()
+            .find_map(|w| w.strip_suffix(" older rounds need source logs to recompute."))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// What to do about them.
+    pub fn stale_text(&self, n: usize) -> String {
+        let into = self
+            .logs
+            .as_ref()
+            .map_or("your WoW Logs folder".into(), |l| l.display().to_string());
+        let (rounds, need) = if n == 1 {
+            ("round", "needs its")
+        } else {
+            ("rounds", "need their")
+        };
+        format!(
+            "{n} saved {rounds} from an older version {need} original combat logs before they can be shown. Nothing was deleted. Find the WoWCombatLog files from those matches (look in archive or backup folders), copy them into {into}, then press Refresh. Subfolders are searched."
+        )
+    }
+
+    /// Look at one finding, not just its second.
+    pub fn pick_finding(&mut self, round: usize, m: &crate::model::Mistake, now: f64) {
+        self.set_focus(round, m.at_ms, now);
+        if let Some(f) = &mut self.focus {
+            f.pick = Some(m.key());
+        }
+    }
+
+    /// Whether a match passes the Matches tab's rail and filter row.
+    pub fn passes(&self, m: &Match) -> bool {
+        let f = &self.filters;
+        let shelf = match &f.shelf {
+            Shelf::All => true,
+            Shelf::Bracket(b) => &m.bracket == b,
+            Shelf::Starred => self.starred.contains(&m.id),
+        };
+        let result = f.result.is_none_or(|want| outcome(m) == want);
+        shelf
+            && result
+            && f.spec.as_ref().is_none_or(|s| &m.own.label() == s)
+            && f.map.as_ref().is_none_or(|x| &m.map == x)
+            && (!f.mistakes_only || crate::model::count(m) > 0)
+    }
+
+    /// Indexes of the listed matches, in the order shown.
+    pub fn visible(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = (0..self.report.matches.len())
+            .filter(|&i| self.passes(&self.report.matches[i]))
+            .collect();
+        if !self.filters.oldest_first {
+            out.reverse();
+        }
+        out
+    }
+
+    pub fn toggle_star(&mut self, id: &str) {
+        if let Some(i) = self.starred.iter().position(|s| s == id) {
+            self.starred.remove(i);
+        } else {
+            self.starred.push(id.into());
+        }
+        let mut s = Settings::load(&self.data);
+        s.starred = self.starred.clone();
+        s.save(&self.data);
+    }
+
+    /// The round's log lines, read the first time they are asked for.
+    pub(crate) fn timelines(&mut self, r: &engine::Round) -> Result<Rc<Timelines>, String> {
+        if let Some((id, t)) = &self.snapshot
+            && *id == r.id
+        {
+            return t.clone();
+        }
+        let t = Timelines::read(r).map(Rc::new);
+        self.snapshot = Some((r.id.clone(), t.clone()));
+        t
+    }
+}
+
+/// A match's result: the lobby for a finished Shuffle, the first round's for a partial one.
+pub fn outcome(m: &Match) -> Outcome {
+    if !is_shuffle(m) || m.complete {
+        return m.result;
+    }
+    match round_counts(m) {
+        (w, l) if w > l => Outcome::Win,
+        (w, l) if l > w => Outcome::Loss,
+        (0, 0) => Outcome::Unknown,
+        _ => Outcome::Draw,
+    }
+}
+
+// Command-line selection is applied once data is present (used for screenshots).
+impl App {
+    pub(crate) fn apply_args(&mut self) {
+        let Some(args) = self.pending_args.clone() else {
+            return;
+        };
+        if self.report.matches.is_empty() {
+            if let Some(p) = &args.page {
+                self.page = page_named(p);
+            }
+            return;
+        }
+        if let Some(q) = &args.select {
+            let q = q.to_lowercase();
+            match self.report.matches.iter().position(|m| {
+                format!("{} {} {} {}", m.date, m.map, m.bracket, m.id)
+                    .to_lowercase()
+                    .contains(&q)
+            }) {
+                Some(i) => self.open(i),
+                None => return,
+            }
+        }
+        if let Some(p) = &args.page {
+            self.page = page_named(p);
+        }
+        if let Some(r) = args.round {
+            self.round = r.saturating_sub(1);
+        }
+        self.tab = match args.tab.as_deref() {
+            Some("deaths") => ReviewTab::Deaths,
+            Some("cooldowns") => ReviewTab::Cooldowns,
+            Some("events") => ReviewTab::Events,
+            _ => ReviewTab::Mistakes,
+        };
+        if let Some(t) = args.trend_tab.as_deref() {
+            self.trend_tab = match t {
+                "matchups" => TrendTab::Matchups,
+                "maps" => TrendTab::Maps,
+                "charts" => TrendTab::Charts,
+                _ => TrendTab::Repeats,
+            };
+        }
+        if let Some(w) = args.window.as_deref() {
+            self.rec_window = match w {
+                "7d" | "7days" => engine::TimeWindow::Last7Days,
+                _ => engine::TimeWindow::All,
+            };
+        }
+        if let Some(n) = args.focus
+            && let Some(r) = self.current().and_then(|m| m.rounds.get(self.round))
+            && let Some(x) = crate::model::mistakes(r, self.lobby).get(n.saturating_sub(1))
+        {
+            let x = x.clone();
+            self.pick_finding(self.round, &x, 0.0);
+        }
+        self.pending_args = None;
+    }
+}
+
+fn page_named(name: &str) -> Page {
+    match name {
+        "review" => Page::Review,
+        "trends" => Page::Trends,
+        "settings" => Page::Settings,
+        _ => Page::Matches,
+    }
+}

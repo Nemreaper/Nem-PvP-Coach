@@ -1,0 +1,7 @@
+app/target/
+*.exe
+*.sqlite*
+*.db
+research/_scratch/
+shots/
+looks/

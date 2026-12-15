@@ -1,0 +1,425 @@
+use super::*;
+use chrono::NaiveDateTime;
+use std::{
+    fs::File,
+    hash::{Hash, Hasher},
+    io::{BufRead, BufReader},
+};
+#[derive(Default)]
+pub(super) struct Player {
+    pub team: u32,
+    pub spec: u32,
+    pub entries: Vec<u32>,
+    pub pvp: Vec<u32>,
+    pub gear: Vec<u32>,
+}
+#[derive(Default)]
+pub(super) struct Event {
+    pub at: u32,
+    pub kind: String,
+    pub src: String,
+    pub dst: String,
+    pub id: u32,
+    pub name: String,
+    pub extra: String,
+    pub damage: Option<u64>,
+    pub school: u32,
+    pub player_death: bool,
+    pub overkill: u64,
+    pub position: Option<(String, f32, f32)>,
+}
+#[derive(Default)]
+pub(super) struct Segment {
+    pub r: Round,
+    pub players: BTreeMap<String, Player>,
+    pub owners: BTreeMap<String, String>,
+    pub me: String,
+    pub events: Vec<Event>,
+    pub death: Option<(u32, String, u32)>,
+    pub own_death: Option<u32>,
+    start: i64,
+    winner: Option<u32>,
+    mmr: Option<[u32; 2]>,
+    prep: bool,
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Stored {
+    pub start: i64,
+    pub roster: u64,
+    pub round: Round,
+}
+pub(crate) fn stamp(date: &str) -> Option<i64> {
+    let end = date.find('.')? + 4;
+    let t = NaiveDateTime::parse_from_str(date.get(..end)?, "%m/%d/%Y %H:%M:%S%.3f").ok()?;
+    let offset = date.get(end..)?.parse::<i64>().unwrap_or(0);
+    Some(t.and_utc().timestamp_millis() - offset * 3600000)
+}
+fn numbers(s: &str) -> Vec<u32> {
+    s.split(',')
+        .filter_map(|v| v.trim_matches(['(', ')']).parse().ok())
+        .collect()
+}
+fn owned(flags: &str) -> bool {
+    u32::from_str_radix(flags.trim_start_matches("0x"), 16).is_ok_and(|v| v & 0x401 == 0x401)
+}
+impl Segment {
+    fn finish(mut self) -> Stored {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if self.players.len() == 6 {
+            for id in self.players.keys() {
+                id.hash(&mut h)
+            }
+        }
+        let roster = if self.players.len() == 6 {
+            h.finish()
+        } else {
+            0
+        };
+        let shuffle = self.r.bracket == "Shuffle";
+        if shuffle && let Some((at, _, _)) = &self.death {
+            self.r.duration_ms = *at;
+            self.events.retain(|e| e.at <= *at);
+        }
+        self.r.complete = if shuffle {
+            self.death.is_some() || self.prep
+        } else {
+            self.r.has_end
+        };
+        self.r.reason = "No confirmed winner or local team.".into();
+        if let Some(me) = self.players.get(&self.me) {
+            self.r.own = spec(me.spec);
+            for p in self.players.values() {
+                if p.team == me.team {
+                    self.r.allies.push(spec(p.spec))
+                } else {
+                    self.r.enemies.push(spec(p.spec))
+                }
+            }
+            let mut winner = None;
+            if !shuffle && self.winner.is_some() {
+                winner = self.winner;
+                self.r.reason = "Arena match end.".into();
+                self.r.team_mmr = self
+                    .mmr
+                    .filter(|_| matches!(self.r.bracket.as_str(), "3v3" | "2v2"))
+                    .map(|mut a| {
+                        if me.team == 1 {
+                            a.swap(0, 1)
+                        }
+                        a
+                    });
+            } else if shuffle && let Some((_, target, id)) = &self.death {
+                winner = Some(1 - self.players[target].team);
+                self.r.reason = if *id == 211319 {
+                    "Spirit of Redemption (211319)."
+                } else {
+                    "First conscious player death."
+                }
+                .into();
+            }
+            self.r.result = match winner {
+                Some(w) if w == me.team => Outcome::Win,
+                Some(0 | 1) => Outcome::Loss,
+                _ => Outcome::Unknown,
+            };
+            if shuffle {
+                self.own_death = self.own_death.filter(|at| *at <= self.r.duration_ms);
+            }
+            analyze::run(&mut self);
+        } else {
+            self.r.complete = false;
+            self.r.own = spec(0);
+            self.r.reason =
+                "Missing local COMBATANT_INFO or player identity. Check advanced combat logging."
+                    .into();
+        }
+        Stored {
+            round: self.r,
+            start: self.start,
+            roster,
+        }
+    }
+    fn line(&mut self, date: &str, body: &str, end: u64) {
+        // Only quoted spell names may contain commas in the event prefix.
+        let mut quoted = false;
+        let f: Vec<_> = body
+            .split(|c| {
+                if c == '"' {
+                    quoted = !quoted;
+                }
+                c == ',' && !quoted
+            })
+            .collect();
+        let get = |i| f.get(i).copied().unwrap_or("");
+        let kind = get(0);
+        if self.prep && kind != "ARENA_MATCH_END" {
+            return;
+        }
+        let Some(time) = stamp(date) else { return };
+        let Ok(at) = u32::try_from(time - self.start) else {
+            return;
+        };
+        self.r.replay.end = end;
+        if kind == "ARENA_MATCH_END" {
+            self.r.has_end = true;
+            if self.r.bracket != "Shuffle" {
+                self.winner = get(1).parse().ok();
+                self.r.duration_ms = get(2)
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|d| d.checked_mul(1000))
+                    .unwrap_or(at);
+                if let (Ok(a), Ok(b)) = (get(3).parse(), get(4).parse())
+                    && a > 0
+                    && b > 0
+                {
+                    self.mmr = Some([a, b]);
+                }
+            }
+            return;
+        }
+        self.r.duration_ms = at;
+        if kind == "COMBATANT_INFO" {
+            let (Ok(team @ 0..=1), Ok(spec)) = (get(2).parse::<u32>(), get(25).parse()) else {
+                return;
+            };
+            let (tree, pvp) = body
+                .split_once('[')
+                .and_then(|(_, x)| x.split_once("],"))
+                .unwrap_or_default();
+            let entries = tree
+                .split("),")
+                .filter_map(|s| {
+                    let v = numbers(s);
+                    (v.len() == 3 && v[2] > 0).then(|| v[1])
+                })
+                .collect();
+            // Item rows start with (item ID, item level, (enchants...)).
+            let gear = pvp
+                .split_once("[(")
+                .map(|(_, items)| {
+                    items
+                        .split("),(")
+                        .filter_map(|row| {
+                            let mut cols = row.splitn(3, ',');
+                            let item = cols.next()?.parse().ok()?;
+                            cols.next()?.parse::<u32>().ok()?;
+                            cols.next()?.starts_with('(').then_some(item)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.players.insert(
+                get(1).into(),
+                Player {
+                    gear,
+                    team,
+                    spec,
+                    entries,
+                    pvp: numbers(pvp.split("),").next().unwrap_or("")),
+                },
+            );
+            return;
+        }
+        if f.len() < 10 {
+            return;
+        }
+        let (src, dst) = (get(1), get(5));
+        for (id, flags) in [(src, get(3)), (dst, get(7))] {
+            if id.starts_with("Player-") && owned(flags) {
+                self.me = id.into()
+            }
+        }
+        let id = get(9).parse().unwrap_or(0);
+        if kind == "SPELL_AURA_APPLIED" && id == 32727 && self.r.bracket == "Shuffle" && at > 1000 {
+            self.prep = true;
+            return;
+        }
+        let player_death = self.players.contains_key(dst)
+            && ((kind == "UNIT_DIED" && get(9) == "0")
+                || (kind == "SPELL_AURA_APPLIED" && id == 211319));
+        if player_death {
+            if dst == self.me {
+                self.own_death.get_or_insert(at);
+            }
+            self.death.get_or_insert((at, dst.into(), id));
+        }
+        let swing = kind == "SWING_DAMAGE";
+        let base = if swing { 9 } else { 12 };
+        if kind == "SPELL_SUMMON" && self.players.contains_key(src) {
+            self.owners.insert(dst.into(), src.into());
+        }
+        if (get(base).starts_with("Creature-") || get(base).starts_with("Pet-"))
+            && self.players.contains_key(get(base + 1))
+        {
+            self.owners.insert(get(base).into(), get(base + 1).into());
+        }
+        let damage = if matches!(
+            kind,
+            "SWING_DAMAGE"
+                | "SPELL_DAMAGE"
+                | "SPELL_PERIODIC_DAMAGE"
+                | "RANGE_DAMAGE"
+                | "DAMAGE_SHIELD"
+                | "DAMAGE_SPLIT"
+        ) {
+            get(if f.len() >= base + 29 {
+                base + 19
+            } else {
+                base
+            })
+            .parse()
+            .ok()
+        } else {
+            None
+        };
+        let position = if get(base).starts_with("Player-") {
+            get(base + 14)
+                .parse()
+                .ok()
+                .zip(get(base + 15).parse().ok())
+                .map(|(x, y)| (get(base).into(), x, y))
+        } else {
+            None
+        };
+        if damage.is_none()
+            && position.is_none()
+            && !matches!(
+                kind,
+                "SPELL_CAST_SUCCESS"
+                    | "SPELL_CAST_START"
+                    | "SPELL_CAST_FAILED"
+                    | "SPELL_INTERRUPT"
+                    | "SPELL_MISSED"
+                    | "SPELL_AURA_APPLIED"
+                    | "SPELL_AURA_REFRESH"
+                    | "SPELL_AURA_REMOVED"
+                    | "SPELL_AURA_BROKEN"
+                    | "SPELL_AURA_BROKEN_SPELL"
+                    | "UNIT_DIED"
+            )
+        {
+            return;
+        }
+        self.events.push(Event {
+            at,
+            kind: kind.into(),
+            src: src.into(),
+            dst: dst.into(),
+            id,
+            name: if swing {
+                "Melee".into()
+            } else {
+                get(10).trim_matches('"').into()
+            },
+            extra: get(if kind == "SPELL_INTERRUPT" { 13 } else { 12 })
+                .trim_matches('"')
+                .into(),
+            position,
+            damage,
+            player_death,
+            school: if swing {
+                1
+            } else {
+                let school = get(if f.len() >= base + 29 {
+                    base + 22
+                } else {
+                    base + 3
+                });
+                school.parse().unwrap_or_else(|_| {
+                    u32::from_str_radix(get(11).trim_start_matches("0x"), 16).unwrap_or(0)
+                })
+            },
+            overkill: get(if f.len() >= base + 29 {
+                base + 21
+            } else {
+                base + 2
+            })
+            .parse()
+            .unwrap_or(0),
+        });
+    }
+}
+pub(super) fn parse(file: &Path) -> Result<Vec<Stored>> {
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(file)?);
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    let mut current: Option<Segment> = None;
+    let mut out = vec![];
+    let mut build = String::new();
+    loop {
+        bytes.clear();
+        let n = reader.read_until(b'\n', &mut bytes)?;
+        if n == 0 || !bytes.ends_with(b"\n") {
+            break;
+        }
+        let begin = offset;
+        offset += n as u64;
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Some((date, body)) = line.trim_end().split_once("  ") else {
+            continue;
+        };
+        let kind = body.split(',').next().unwrap_or("");
+        if matches!(
+            kind,
+            "COMBAT_LOG_VERSION" | "ZONE_CHANGE" | "ARENA_MATCH_START"
+        ) {
+            if let Some(s) = current.take() {
+                out.push(s.finish())
+            }
+            if kind == "COMBAT_LOG_VERSION" {
+                build = body.split(',').nth(5).unwrap_or("").into()
+            }
+            if kind != "ARENA_MATCH_START" {
+                continue;
+            }
+            let Some(start) = stamp(date) else { continue };
+            let mut f = body.split(',');
+            let Ok(map_id) = f.nth(1).unwrap_or("").parse() else {
+                continue;
+            };
+            let label = f.nth(1).unwrap_or("").trim_matches('"');
+            let bracket = match label {
+                "Rated Solo Shuffle" | "Solo Shuffle" => "Shuffle",
+                "3v3" | "2v2" if f.next() != Some("0") => label,
+                "Skirmish" | "2v2" | "3v3" | "Arena Skirmish" => "Skirmish",
+                "Battleground Blitz" | "Rated Battleground Blitz" => "Blitz",
+                _ => continue,
+            };
+            let r = Round {
+                id: format!("{start}-{map_id}-{bracket}"),
+                date: date.into(),
+                bracket: bracket.into(),
+                map_id,
+                map: DATA
+                    .maps
+                    .get(&map_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Map {map_id}")),
+                replay: Replay {
+                    file: file.into(),
+                    start: begin,
+                    end: offset,
+                    build: build.clone(),
+                },
+                ..Default::default()
+            };
+            current = Some(Segment {
+                start,
+                r,
+                ..Default::default()
+            });
+        } else if let Some(s) = current.as_mut() {
+            s.line(date, body, offset);
+            if s.r.has_end {
+                out.push(current.take().unwrap().finish())
+            }
+        }
+    }
+    if let Some(s) = current {
+        out.push(s.finish())
+    }
+    Ok(out)
+}

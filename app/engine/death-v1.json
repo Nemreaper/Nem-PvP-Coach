@@ -1,0 +1,1001 @@
+{
+  "build": "12.1.7",
+  "source": "https://nether.wowhead.com/tooltip/spell/{id}",
+  "trait_source": "SimulationCraft trait_data.inc 12.1.7.71423",
+  "modifiers": {
+    "102603": 114154,
+    "102606": 384909,
+    "102595": 384820,
+    "126490": 1258485,
+    "126470": 459450,
+    "103714": 373035,
+    "115597": 375406
+  },
+  "stuns": [
+    408,
+    1833,
+    853,
+    5211,
+    203123,
+    163505,
+    22703,
+    118905,
+    30283,
+    119381,
+    24394,
+    132169,
+    132168,
+    91800,
+    221562,
+    179057,
+    108194,
+    20549,
+    211881,
+    1234195,
+    117526,
+    255723,
+    305485,
+    200200
+  ],
+  "movement_only": [
+    339,
+    64695,
+    122,
+    157997,
+    116706,
+    102359,
+    105771
+  ],
+  "incapacitated": [
+    33786,
+    45438,
+    378441,
+    47585,
+    186265,
+    196555
+  ],
+  "untargetable": [
+    33786,
+    45438,
+    378441
+  ],
+  "disarms": [
+    233759,
+    207777,
+    236077
+  ],
+  "silences": [
+    1330,
+    15487,
+    47476,
+    81261
+  ],
+  "spells": [
+    {
+      "rule": "D1",
+      "specs": [
+        253,
+        254,
+        255
+      ],
+      "id": 186265,
+      "name": "Aspect of the Turtle",
+      "cd_ms": 180000,
+      "entries": [],
+      "kind": "Direct",
+      "modifier": 126490,
+      "adjusted_ms": 150000,
+      "while_silenced": true
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        65,
+        66,
+        70
+      ],
+      "id": 642,
+      "name": "Divine Shield",
+      "cd_ms": 300000,
+      "entries": [],
+      "lock": 25771,
+      "modifier": 102603,
+      "adjusted_ms": 210000,
+      "stunned": true
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        62,
+        63,
+        64
+      ],
+      "id": 45438,
+      "name": "Ice Block",
+      "cd_ms": 240000,
+      "entries": [
+        80181
+      ],
+      "exclude": 80141,
+      "reset": 235219,
+      "lock": 41425,
+      "stunned": true
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        259,
+        260,
+        261
+      ],
+      "id": 31224,
+      "name": "Cloak of Shadows",
+      "cd_ms": 120000,
+      "entries": [
+        112585
+      ],
+      "kind": "Magic",
+      "while_silenced": true
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        577,
+        581,
+        1480
+      ],
+      "id": 196555,
+      "name": "Netherwalk",
+      "cd_ms": 60000,
+      "entries": [],
+      "pvp": true,
+      "shared": [
+        198589,
+        212800
+      ],
+      "note": "No normal tree entry in 12.1.7. Require explicit PvP selection and use Blur recharge only if evidenced.",
+      "uncertain": true
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        1467,
+        1468,
+        1473
+      ],
+      "id": 378441,
+      "name": "Time Stop",
+      "cd_ms": 45000,
+      "entries": [],
+      "pvp": true
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        65,
+        66,
+        70
+      ],
+      "id": 1022,
+      "name": "Blessing of Protection",
+      "cd_ms": 300000,
+      "entries": [
+        102604
+      ],
+      "kind": "Physical",
+      "lock": 25771,
+      "modifier": 102606,
+      "adjusted_ms": 240000,
+      "shared": [
+        204018
+      ]
+    },
+    {
+      "rule": "D1",
+      "specs": [
+        66
+      ],
+      "id": 204018,
+      "name": "Blessing of Spellwarding",
+      "cd_ms": 300000,
+      "entries": [
+        111886
+      ],
+      "kind": "Magic",
+      "lock": 25771,
+      "modifier": 102606,
+      "adjusted_ms": 240000,
+      "shared": [
+        1022
+      ]
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        253,
+        254,
+        255
+      ],
+      "id": 264735,
+      "name": "Survival of the Fittest",
+      "cd_ms": 90000,
+      "entries": [
+        126488
+      ],
+      "second": 126470,
+      "reduction": 30,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        259,
+        260,
+        261
+      ],
+      "id": 5277,
+      "name": "Evasion",
+      "cd_ms": 120000,
+      "entries": [
+        112654
+      ],
+      "kind": "Melee",
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        65,
+        66,
+        70
+      ],
+      "id": 633,
+      "name": "Lay on Hands",
+      "cd_ms": 600000,
+      "entries": [
+        102583
+      ],
+      "modifier": 102603,
+      "adjusted_ms": 420000,
+      "lock": 25771,
+      "uncertain": true,
+      "shared": [
+        471195
+      ]
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        65,
+        70
+      ],
+      "id": 498,
+      "name": "Divine Protection",
+      "cd_ms": 60000,
+      "entries": [],
+      "shared": [
+        403876
+      ],
+      "modifier": 102603,
+      "adjusted_ms": 42000,
+      "stunned": true,
+      "reduction": 20
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        66
+      ],
+      "id": 31850,
+      "name": "Ardent Defender",
+      "cd_ms": 90000,
+      "entries": [
+        102445
+      ],
+      "modifier": 102603,
+      "adjusted_ms": 63000
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        66
+      ],
+      "id": 86659,
+      "name": "Guardian of Ancient Kings",
+      "cd_ms": 180000,
+      "entries": [
+        102456
+      ],
+      "reduction": 50,
+      "replaced_by_pvp": 228049
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        62,
+        63,
+        64
+      ],
+      "id": 414658,
+      "name": "Ice Cold",
+      "cd_ms": 240000,
+      "entries": [
+        80141
+      ],
+      "reset": 235219,
+      "lock": 41425,
+      "reduction": 70
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        250,
+        251,
+        252
+      ],
+      "id": 48792,
+      "name": "Icebound Fortitude",
+      "cd_ms": 120000,
+      "entries": [
+        96210
+      ],
+      "stunned": true,
+      "reduction": 30
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        250,
+        251,
+        252
+      ],
+      "id": 48707,
+      "name": "Anti-Magic Shell",
+      "cd_ms": 60000,
+      "entries": [],
+      "kind": "Magic",
+      "uncertain": true,
+      "shared": [
+        410358
+      ]
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        250
+      ],
+      "id": 55233,
+      "name": "Vampiric Blood",
+      "cd_ms": 90000,
+      "entries": [
+        96308
+      ],
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        102,
+        103,
+        104,
+        105
+      ],
+      "id": 22812,
+      "name": "Barkskin",
+      "cd_ms": 60000,
+      "entries": [],
+      "stunned": true,
+      "reduction": 20
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        103,
+        104
+      ],
+      "id": 61336,
+      "name": "Survival Instincts",
+      "cd_ms": 180000,
+      "entries": [
+        103180,
+        103193
+      ],
+      "reduction": 50
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        256,
+        257,
+        258
+      ],
+      "id": 19236,
+      "name": "Desperate Prayer",
+      "cd_ms": 90000,
+      "entries": [
+        134846
+      ],
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        258
+      ],
+      "id": 47585,
+      "name": "Dispersion",
+      "cd_ms": 120000,
+      "entries": [],
+      "stunned": true,
+      "reduction": 75,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        265,
+        266,
+        267
+      ],
+      "id": 104773,
+      "name": "Unending Resolve",
+      "cd_ms": 180000,
+      "entries": [],
+      "reduction": 25
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        265,
+        266,
+        267
+      ],
+      "id": 108416,
+      "name": "Dark Pact",
+      "cd_ms": 60000,
+      "entries": [
+        91444
+      ],
+      "stunned": true,
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        262,
+        263,
+        264
+      ],
+      "id": 108271,
+      "name": "Astral Shift",
+      "cd_ms": 120000,
+      "entries": [
+        127893
+      ],
+      "reduction": 40
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        268,
+        269,
+        270
+      ],
+      "id": 115203,
+      "name": "Fortifying Brew",
+      "cd_ms": 360000,
+      "entries": [
+        124968
+      ],
+      "shared": [
+        388917
+      ],
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        269
+      ],
+      "id": 122470,
+      "name": "Touch of Karma",
+      "cd_ms": 90000,
+      "entries": [],
+      "kind": "Redirect",
+      "range": 20,
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        577,
+        1480
+      ],
+      "id": 198589,
+      "name": "Blur",
+      "cd_ms": 60000,
+      "entries": [],
+      "shared": [
+        212800,
+        196555
+      ],
+      "reduction": 25,
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        581
+      ],
+      "id": 204021,
+      "name": "Fiery Brand",
+      "cd_ms": 60000,
+      "entries": [
+        112864
+      ],
+      "kind": "Redirect",
+      "range": 30,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        1467,
+        1468,
+        1473
+      ],
+      "id": 363916,
+      "name": "Obsidian Scales",
+      "cd_ms": 90000,
+      "entries": [
+        115613
+      ],
+      "second": 115597,
+      "reduction": 30
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        71
+      ],
+      "id": 118038,
+      "name": "Die by the Sword",
+      "cd_ms": 120000,
+      "entries": [
+        112121
+      ],
+      "reduction": 30,
+      "requires_weapon": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        72
+      ],
+      "id": 184364,
+      "name": "Enraged Regeneration",
+      "cd_ms": 120000,
+      "entries": [
+        112264
+      ],
+      "stunned": true,
+      "reduction": 30,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        73
+      ],
+      "id": 871,
+      "name": "Shield Wall",
+      "cd_ms": 180000,
+      "entries": [
+        112156
+      ],
+      "reduction": 40,
+      "requires_weapon": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        65,
+        66,
+        70
+      ],
+      "id": 1022,
+      "name": "Blessing of Protection",
+      "cd_ms": 300000,
+      "entries": [
+        102604
+      ],
+      "kind": "Physical",
+      "lock": 25771,
+      "modifier": 102606,
+      "adjusted_ms": 240000,
+      "shared": [
+        204018
+      ],
+      "range": 40
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        66
+      ],
+      "id": 204018,
+      "name": "Blessing of Spellwarding",
+      "cd_ms": 300000,
+      "entries": [
+        111886
+      ],
+      "kind": "Magic",
+      "lock": 25771,
+      "modifier": 102606,
+      "adjusted_ms": 240000,
+      "shared": [
+        1022
+      ],
+      "range": 40
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        65,
+        66,
+        70
+      ],
+      "id": 633,
+      "name": "Lay on Hands",
+      "cd_ms": 600000,
+      "entries": [
+        102583
+      ],
+      "modifier": 102603,
+      "adjusted_ms": 420000,
+      "lock": 25771,
+      "uncertain": true,
+      "range": 40,
+      "shared": [
+        471195
+      ]
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        1467,
+        1468,
+        1473
+      ],
+      "id": 378441,
+      "name": "Time Stop",
+      "cd_ms": 45000,
+      "entries": [],
+      "pvp": true,
+      "range": 25
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        65,
+        66,
+        70
+      ],
+      "id": 6940,
+      "name": "Blessing of Sacrifice",
+      "cd_ms": 120000,
+      "entries": [
+        102602
+      ],
+      "range": 40,
+      "modifier": 102595,
+      "adjusted_ms": 60000,
+      "reduction": 30,
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        253,
+        254,
+        255
+      ],
+      "id": 53480,
+      "name": "Roar of Sacrifice",
+      "cd_ms": 120000,
+      "entries": [
+        136686
+      ],
+      "range": 40,
+      "reduction": 15,
+      "uncertain": true,
+      "note": "Pet state is not proven. Require the talent, flag low confidence.",
+      "while_silenced": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        256
+      ],
+      "id": 33206,
+      "name": "Pain Suppression",
+      "cd_ms": 180000,
+      "entries": [
+        103713
+      ],
+      "range": 40,
+      "second": 103714,
+      "stunned": true,
+      "reduction": 40
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        257
+      ],
+      "id": 47788,
+      "name": "Guardian Spirit",
+      "cd_ms": 180000,
+      "entries": [
+        103774
+      ],
+      "range": 40,
+      "stunned": true,
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        105
+      ],
+      "id": 102342,
+      "name": "Ironbark",
+      "cd_ms": 90000,
+      "entries": [
+        103141
+      ],
+      "range": 40,
+      "reduction": 20
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        270
+      ],
+      "id": 116849,
+      "name": "Life Cocoon",
+      "cd_ms": 120000,
+      "entries": [
+        124875
+      ],
+      "range": 40,
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        1468
+      ],
+      "id": 357170,
+      "name": "Time Dilation",
+      "cd_ms": 60000,
+      "entries": [
+        115650
+      ],
+      "range": 30,
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        71,
+        72,
+        73
+      ],
+      "id": 3411,
+      "name": "Intervene",
+      "cd_ms": 30000,
+      "entries": [
+        112186,
+        134214,
+        134217
+      ],
+      "range": 25,
+      "kind": "Melee",
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        264
+      ],
+      "id": 98008,
+      "name": "Spirit Link Totem",
+      "cd_ms": 180000,
+      "entries": [
+        101924
+      ],
+      "range": 40,
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        256
+      ],
+      "id": 62618,
+      "name": "Power Word: Barrier",
+      "cd_ms": 180000,
+      "entries": [
+        103687
+      ],
+      "range": 40,
+      "reduction": 20,
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        250,
+        251,
+        252
+      ],
+      "id": 51052,
+      "name": "Anti-Magic Zone",
+      "cd_ms": 240000,
+      "entries": [
+        96194
+      ],
+      "range": 30,
+      "kind": "Magic",
+      "uncertain": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        577,
+        581,
+        1480
+      ],
+      "id": 196718,
+      "name": "Darkness",
+      "cd_ms": 300000,
+      "entries": [
+        112921
+      ],
+      "range": 8,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        256
+      ],
+      "id": 33206,
+      "name": "Pain Suppression",
+      "cd_ms": 180000,
+      "entries": [
+        103713
+      ],
+      "range": 0,
+      "second": 103714,
+      "stunned": true,
+      "reduction": 40
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        257
+      ],
+      "id": 47788,
+      "name": "Guardian Spirit",
+      "cd_ms": 180000,
+      "entries": [
+        103774
+      ],
+      "range": 0,
+      "stunned": true,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        270
+      ],
+      "id": 116849,
+      "name": "Life Cocoon",
+      "cd_ms": 120000,
+      "entries": [
+        124875
+      ],
+      "range": 0,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        105
+      ],
+      "id": 102342,
+      "name": "Ironbark",
+      "cd_ms": 90000,
+      "entries": [
+        103141
+      ],
+      "range": 0,
+      "reduction": 20
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        1468
+      ],
+      "id": 357170,
+      "name": "Time Dilation",
+      "cd_ms": 60000,
+      "entries": [
+        115650
+      ],
+      "range": 0,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        253,
+        254,
+        255
+      ],
+      "id": 109304,
+      "name": "Exhilaration",
+      "cd_ms": 120000,
+      "entries": [],
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        253,
+        254,
+        255
+      ],
+      "id": 53480,
+      "name": "Roar of Sacrifice",
+      "cd_ms": 120000,
+      "entries": [
+        136686
+      ],
+      "range": 0,
+      "reduction": 15,
+      "uncertain": true,
+      "note": "Pet state is not proven. Require the talent, flag low confidence.",
+      "while_silenced": true
+    },
+    {
+      "rule": "D3",
+      "specs": [
+        66
+      ],
+      "id": 228049,
+      "name": "Guardian of the Forgotten Queen",
+      "cd_ms": 240000,
+      "entries": [],
+      "pvp": true,
+      "range": 40,
+      "shared": [
+        86659
+      ],
+      "uncertain": true,
+      "source": "https://www.wowhead.com/spell=228049/guardian-of-the-forgotten-queen"
+    }
+  ]
+}

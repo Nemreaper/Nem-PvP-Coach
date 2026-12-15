@@ -1,0 +1,1184 @@
+[
+  {
+    "specs": [
+      254
+    ],
+    "id": 288613,
+    "name": "Trueshot",
+    "category": "offense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      128367
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 90117
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 19434,
+    "name": "Aimed Shot",
+    "category": "offense",
+    "cd_ms": 15000,
+    "charges": 2,
+    "requires": "entry",
+    "entries": [
+      128404
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 1564
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 257044,
+    "name": "Rapid Fire",
+    "category": "offense",
+    "cd_ms": 16000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      128383
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 9150
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 260243,
+    "name": "Volley",
+    "category": "offense",
+    "cd_ms": 45000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      128376
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 45293
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 212431,
+    "name": "Explosive Shot",
+    "category": "offense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      137378
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 31987
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 466930,
+    "name": "Black Arrow",
+    "category": "offense",
+    "cd_ms": 10000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      117584,
+      136446
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 2751,
+    "conditional": true
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 392060,
+    "name": "Wailing Arrow",
+    "category": "offense",
+    "cd_ms": 0,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      136058
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 85762
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 1543,
+    "situational": true,
+    "name": "Flare",
+    "category": "control",
+    "cd_ms": 20000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 474421,
+    "name": "Intimidation",
+    "category": "control",
+    "cd_ms": 60000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      128413
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 43389,
+    "modifiers": [
+      {
+        "entries": [
+          126458
+        ],
+        "delta_ms": -20000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/459507"
+      }
+    ]
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 109248,
+    "name": "Binding Shot",
+    "category": "control",
+    "cd_ms": 45000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      135711
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 51893
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 187650,
+    "name": "Freezing Trap",
+    "category": "control",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 31544
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 213691,
+    "name": "Scatter Shot",
+    "category": "control",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "pvp",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/213691",
+    "pvp_verified": false,
+    "priority": 1,
+    "observed_min_gap_ms": 34729
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 356719,
+    "name": "Chimaeral Sting",
+    "category": "control",
+    "cd_ms": 60000,
+    "charges": 1,
+    "requires": "pvp",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/356719",
+    "pvp_verified": false,
+    "priority": 2
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 187698,
+    "name": "Tar Trap",
+    "category": "control",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      126457
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 186387,
+    "name": "Bursting Shot",
+    "category": "control",
+    "cd_ms": 45000,
+    "charges": 1,
+    "requires": "cast",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/186387",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 199483,
+    "name": "Camouflage",
+    "category": "defense",
+    "cd_ms": 60000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      136676
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 53480,
+    "name": "Roar of Sacrifice",
+    "category": "defense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      136686
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 146759
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 264735,
+    "name": "Survival of the Fittest",
+    "category": "defense",
+    "cd_ms": 90000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      126488
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 29787,
+    "modifiers": [
+      {
+        "entries": [
+          126470
+        ],
+        "delta_ms": 0,
+        "extra_charges": 1,
+        "source": "https://nether.wowhead.com/tooltip/spell/459450"
+      }
+    ]
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 109304,
+    "name": "Exhilaration",
+    "category": "defense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 186265,
+    "name": "Aspect of the Turtle",
+    "category": "defense",
+    "cd_ms": 180000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "modifiers": [
+      {
+        "entries": [
+          126490
+        ],
+        "delta_ms": -30000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/1258485"
+      }
+    ]
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 5384,
+    "name": "Feign Death",
+    "category": "defense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "modifiers": [
+      {
+        "entries": [
+          135706
+        ],
+        "delta_ms": -5000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/1258486"
+      }
+    ]
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 186257,
+    "name": "Aspect of the Cheetah",
+    "category": "mobility",
+    "cd_ms": 180000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "modifiers": [
+      {
+        "entries": [
+          135708
+        ],
+        "delta_ms": -30000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/1258407"
+      },
+      {
+        "entries": [],
+        "pvp": 203235,
+        "percent": 50,
+        "source": "https://nether.wowhead.com/tooltip/spell/203235"
+      }
+    ]
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 781,
+    "name": "Disengage",
+    "category": "mobility",
+    "cd_ms": 20000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 20572
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 1241871,
+    "name": "Master's Call",
+    "category": "mobility",
+    "cd_ms": 45000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 108072
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 147362,
+    "name": "Counter Shot",
+    "category": "kick",
+    "cd_ms": 24000,
+    "charges": 1,
+    "range": 40,
+    "requires": "entry",
+    "entries": [
+      126352,
+      126466
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 26240
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 57934,
+    "situational": true,
+    "name": "Tricks of the Trade",
+    "category": "offense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112574
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "pvp_also": [
+      221622
+    ],
+    "priority": 0,
+    "observed_min_gap_ms": 30775
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 2094,
+    "name": "Blind",
+    "category": "control",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112572
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 108416,
+    "modifiers": [
+      {
+        "entries": [
+          117740
+        ],
+        "delta_ms": -60000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/200733"
+      }
+    ]
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 408,
+    "name": "Kidney Shot",
+    "category": "control",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 30376
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 207777,
+    "name": "Dismantle",
+    "category": "control",
+    "cd_ms": 45000,
+    "charges": 1,
+    "requires": "pvp",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/207777",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 46607
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 1776,
+    "name": "Gouge",
+    "category": "control",
+    "cd_ms": 25000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112631
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 26399
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 212182,
+    "name": "Smoke Bomb",
+    "category": "control",
+    "cd_ms": 180000,
+    "charges": 1,
+    "requires": "pvp",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/212182",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 120006
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 6770,
+    "situational": true,
+    "name": "Sap",
+    "category": "control",
+    "cd_ms": 0,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 3466,
+    "conditional": true
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 1833,
+    "name": "Cheap Shot",
+    "category": "control",
+    "cd_ms": 12000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 994,
+    "conditional": true
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 5277,
+    "name": "Evasion",
+    "category": "defense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112654
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 136627
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 1856,
+    "name": "Vanish",
+    "category": "defense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 11802,
+    "modifiers": [
+      {
+        "entries": [
+          125614
+        ],
+        "delta_ms": 0,
+        "extra_charges": 1,
+        "source": "https://nether.wowhead.com/tooltip/spell/382513"
+      }
+    ]
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 31224,
+    "name": "Cloak of Shadows",
+    "category": "defense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112585
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 124659
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 1966,
+    "name": "Feint",
+    "category": "defense",
+    "cd_ms": 15000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 1864,
+    "modifiers": [
+      {
+        "entries": [
+          112646
+        ],
+        "delta_ms": 0,
+        "extra_charges": 1,
+        "source": "https://nether.wowhead.com/tooltip/spell/423647"
+      }
+    ]
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 185311,
+    "name": "Crimson Vial",
+    "category": "defense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 46279
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 2983,
+    "name": "Sprint",
+    "category": "mobility",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 60500,
+    "modifiers": [
+      {
+        "entries": [
+          112575
+        ],
+        "delta_ms": -60000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/231691"
+      }
+    ]
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 36554,
+    "name": "Shadowstep",
+    "category": "mobility",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/36554",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 3668,
+    "modifiers": [
+      {
+        "entries": [
+          112583
+        ],
+        "delta_ms": 0,
+        "extra_charges": 1,
+        "source": "https://nether.wowhead.com/tooltip/spell/394931"
+      },
+      {
+        "entries": [
+          112616
+        ],
+        "delta_ms": -6000,
+        "extra_charges": 0,
+        "source": "https://nether.wowhead.com/tooltip/spell/382503"
+      }
+    ]
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 1766,
+    "name": "Kick",
+    "category": "kick",
+    "cd_ms": 15000,
+    "charges": 1,
+    "range": 5,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 16950
+  },
+  {
+    "specs": [
+      259
+    ],
+    "id": 703,
+    "name": "Garrote",
+    "category": "offense",
+    "cd_ms": 6000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 998
+  },
+  {
+    "specs": [
+      259
+    ],
+    "id": 360194,
+    "name": "Deathmark",
+    "category": "offense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112662
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2
+  },
+  {
+    "specs": [
+      259
+    ],
+    "id": 385627,
+    "name": "Kingsbane",
+    "category": "offense",
+    "cd_ms": 60000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112663
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 61122
+  },
+  {
+    "specs": [
+      259
+    ],
+    "id": 1247227,
+    "name": "Crimson Tempest",
+    "category": "offense",
+    "cd_ms": 0,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      117139
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 998
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 5938,
+    "situational": true,
+    "name": "Shiv",
+    "category": "offense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112630
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      261
+    ],
+    "id": 121471,
+    "name": "Shadow Blades",
+    "category": "offense",
+    "cd_ms": 90000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112614
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 2,
+    "observed_min_gap_ms": 90533
+  },
+  {
+    "specs": [
+      261
+    ],
+    "id": 185313,
+    "name": "Shadow Dance",
+    "category": "offense",
+    "cd_ms": 20000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 6677,
+    "modifiers": [
+      {
+        "entries": [
+          125619
+        ],
+        "delta_ms": 0,
+        "extra_charges": 1,
+        "source": "https://nether.wowhead.com/tooltip/spell/394930"
+      }
+    ]
+  },
+  {
+    "specs": [
+      261
+    ],
+    "id": 426591,
+    "name": "Goremaw's Bite",
+    "category": "offense",
+    "cd_ms": 45000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      112612
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 45361
+  },
+  {
+    "specs": [
+      261
+    ],
+    "id": 280719,
+    "name": "Secret Technique",
+    "category": "offense",
+    "cd_ms": 25000,
+    "charges": 1,
+    "requires": "base",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 21163
+  },
+  {
+    "specs": [
+      261
+    ],
+    "id": 441776,
+    "name": "Coup de Grace",
+    "category": "offense",
+    "cd_ms": 0,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      117712
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 8516
+  },
+  {
+    "specs": [
+      254,
+      259,
+      261
+    ],
+    "id": 345228,
+    "name": "Gladiator's Badge",
+    "category": "offense",
+    "cd_ms": 60000,
+    "charges": 1,
+    "requires": "gear",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 61496,
+    "items": [
+      270602
+    ],
+    "item_source": "https://nether.wowhead.com/tooltip/item/270602"
+  },
+  {
+    "specs": [
+      254,
+      259,
+      261
+    ],
+    "id": 58984,
+    "name": "Shadowmeld",
+    "category": "defense",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "cast",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 148581
+  },
+  {
+    "specs": [
+      254,
+      259,
+      261
+    ],
+    "id": 336126,
+    "name": "Gladiator's Medallion",
+    "category": "trinket",
+    "cd_ms": 120000,
+    "charges": 1,
+    "requires": "gear",
+    "entries": [],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "observed_min_gap_ms": 143604,
+    "items": [
+      270605
+    ],
+    "item_source": "https://nether.wowhead.com/tooltip/item/270605"
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 5116,
+    "situational": true,
+    "name": "Concussive Shot",
+    "category": "control",
+    "cd_ms": 5000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      126471
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 19801,
+    "situational": true,
+    "name": "Tranquilizing Shot",
+    "category": "control",
+    "cd_ms": 10000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      135712
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 34477,
+    "name": "Misdirection",
+    "category": "defense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      126484
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 1298826,
+    "name": "Thistle Tea",
+    "category": "offense",
+    "cd_ms": 60000,
+    "charges": 3,
+    "requires": "entry",
+    "entries": [
+      137464
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0
+  },
+  {
+    "specs": [
+      254
+    ],
+    "id": 53351,
+    "name": "Kill Shot",
+    "category": "offense",
+    "cd_ms": 10000,
+    "charges": 1,
+    "requires": "entry",
+    "entries": [
+      135713
+    ],
+    "source": "SimC DBC 12.1.7.71423",
+    "pvp_verified": false,
+    "priority": 0,
+    "replaced_by": [
+      117584
+    ],
+    "conditional": true
+  },
+  {
+    "specs": [
+      259,
+      261
+    ],
+    "id": 269513,
+    "name": "Death from Above",
+    "category": "offense",
+    "cd_ms": 30000,
+    "charges": 1,
+    "requires": "pvp",
+    "entries": [],
+    "source": "https://nether.wowhead.com/tooltip/spell/269513",
+    "pvp_verified": false,
+    "priority": 0
+  }
+]
