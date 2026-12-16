@@ -2,7 +2,7 @@
 
 Local desktop app for reviewing World of Warcraft arena combat logs, timelines, death recaps, and match trends.
 
-[Build from source](#download-and-install) · [Public review sample](app/samples/review.json) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
+[Download (Windows)](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest) · [Public review sample](app/samples/review.json) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem PvP Coach cover showing a real Solo Shuffle review](images/cover.png)
 
@@ -19,7 +19,15 @@ Local desktop app for reviewing World of Warcraft arena combat logs, timelines, 
 
 ## Download and install
 
-**Windows source build only** (no packaged public release as of 2026-12-16). Requires the Rust toolchain (`cargo` / `rustc`).
+Download the latest portable Windows release from [GitHub Releases](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest):
+
+1. Download `Nem-PvP-Coach-v*-windows-x64.zip` from the latest release.
+2. Extract the ZIP to any folder.
+3. Run `NemPvPCoach.exe` (no installer required; all fonts and spell catalogs are bundled).
+
+### Build from source
+
+Requires the Rust toolchain (`cargo` / `rustc`):
 
 ```powershell
 cd app
