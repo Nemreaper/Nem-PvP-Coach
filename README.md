@@ -1,6 +1,22 @@
 # Nem PvP Coach
 
-A lightweight, local-first Windows desktop app for reviewing World of Warcraft arena combat logs.
+Review your arena matches to find missed opportunities and decide what to improve next.
+
+[Build and start the app](#building-from-source) · [Public review sample](app/samples/review.json)
+
+![PvP Coach reviewing an arena loss with survival and trinket findings beside the round timeline](Docs/Images/Arena-Review.png)
+
+*Real app capture of the repository's public review sample, with the replay path sanitized. Selecting a finding highlights its time in the round. The sample has saved findings but no original combat log, so the detailed replay panels are unavailable.*
+
+## Availability and first use
+
+**Source build available for Windows.** No packaged public release is available on this repository as of 2026-12-16. You need Rust and Cargo to build, plus your own WoW arena combat logs to review matches.
+
+1. Build and launch the executable using the steps below.
+2. Open **Settings** and choose your World of Warcraft log folder. Enable combat logging for your arena sessions and **Advanced Combat Logging** in WoW's network options.
+3. After a recorded match, open **Matches**, select a match, then use **Review** to inspect findings and the timeline.
+
+Keep the original combat logs for detailed replay. Saved findings remain local, and the app does not upload your logs.
 
 ## What It Does
 - **Local combat-log import**: Watches your World of Warcraft `Logs` folder without modifying or locking log files, importing 2v2, 3v3, and Solo Shuffle matches automatically.
