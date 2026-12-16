@@ -4,9 +4,9 @@ Review your arena matches to find missed opportunities and decide what to improv
 
 [Build and start the app](#building-from-source) · [Public review sample](app/samples/review.json)
 
-![PvP Coach reviewing an arena loss with survival and trinket findings beside the round timeline](Docs/Images/Arena-Review.png)
+![PvP Coach reviewing a Solo Shuffle round loss: the death recap, round timeline, health and control of all six players at the moment of death, and the casts around it](Docs/Images/Arena-Review.png)
 
-*Real app capture of the repository's public review sample, with the replay path sanitized. Selecting a finding highlights its time in the round. The sample has saved findings but no original combat log, so the detailed replay panels are unavailable.*
+*Real app capture of the author's own Solo Shuffle on Mugambala, round 2, reviewed from the original combat log. The death recap lists the damage taken in the last five seconds. The arena state and the casts around 2:00 show what every player was doing at that moment, and the key cooldowns show what was still ready. Players appear by spec only.*
 
 ## Availability and first use
 
