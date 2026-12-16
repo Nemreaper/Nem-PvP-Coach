@@ -4,9 +4,18 @@ Local desktop app for reviewing World of Warcraft arena combat logs, timelines, 
 
 [Build from source](#download-and-install) · [Public review sample](app/samples/review.json) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
-![PvP Coach reviewing a Solo Shuffle round loss: the death recap, round timeline, health and control of all six players at the moment of death, and the casts around it](Docs/Images/Arena-Review.png)
+![Nem PvP Coach cover showing a real Solo Shuffle review](images/cover.png)
+
+*Branded overview built from a real Solo Shuffle review. The full app capture is under Screenshots.*
+
+<details>
+<summary>Screenshots</summary>
+
+![PvP Coach reviewing a Solo Shuffle round loss: the death recap, round timeline, health and control of all six players at the moment of death, and the casts around it](images/Arena-Review.png)
 
 *Real app capture of the author's own Solo Shuffle on Mugambala, round 2, reviewed from the original combat log. The death recap lists the damage taken in the last five seconds. The arena state and the casts around 2:00 show what every player was doing at that moment, and the key cooldowns show what was still ready. Players appear by spec only.*
+
+</details>
 
 ## Download and install
 
