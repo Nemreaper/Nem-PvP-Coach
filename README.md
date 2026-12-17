@@ -52,13 +52,15 @@ The binary is built under `app/target/release/`.
 
 Everything runs locally with SQLite storage and zero external uploads. Keep your original combat logs if you want full replay panels.
 
-1. Launch Nem PvP Coach, open **Settings**, and point it at your World of Warcraft `Logs` folder.
-2. Enable combat logging for arena matches and turn on **Advanced Combat Logging** in WoW's Network settings.
+1. Launch Nem PvP Coach. It auto-detects your World of Warcraft folder (or click **Browse WoW folder…** in **Settings**).
+2. On the **Auto-log PvP matches** card (or anytime in **Settings**), click **Install NemPvPLogger** to install the bundled combat-logging addon in one click — or choose **Skip, I already log PvP** if you already use your own combat logger.
+   - Pick which modes to log and import with the 6 toggles: **2v2 Arena**, **3v3 Arena**, **Solo Shuffle**, **Rated Battlegrounds**, **Battleground Blitz**, and **Unrated Battlegrounds**.
+   - No slash commands are needed. Advanced Combat Logging turns on automatically, toggles filter app imports right away, and WoW applies disk-logging changes on next launch or `/reload`.
 3. After a match, open **Matches**, pick the game, and click **Review** to inspect findings, death recaps, and the round timeline.
 
 ### What it covers
 
-- **Automatic log import:** Watches your WoW `Logs` folder without modifying or locking files, importing 2v2, 3v3, and Solo Shuffle matches.
+- **Automatic log import:** Watches your WoW `Logs` folder without modifying or locking files, importing 2v2 Arena, 3v3 Arena, Solo Shuffle, Rated Battlegrounds, Battleground Blitz, and Unrated Battlegrounds matches.
 - **Match review:** Spec compositions, prioritized coaching findings, interactive timelines, interrupt logs, crowd-control received, cooldown usage, and death recaps.
 - **Trends:** Win/loss breakdowns by bracket, map, spec, and matchup alongside interrupt discipline, cooldown uptime, and recurring mistake patterns.
 

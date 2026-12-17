@@ -98,17 +98,27 @@ fn impact_color(impact: MistakeImpact) -> Color32 {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let filtered = engine::filter_matches(
+    let allowed: Vec<Match> = app
+        .report
+        .matches
+        .iter()
+        .filter(|m| app.log_modes.allows_bracket(&m.bracket))
+        .cloned()
+        .collect();
+    let filtered: Vec<(usize, &Match)> = engine::filter_matches(
         &app.report.matches,
         app.rec_spec.as_deref(),
         app.rec_bracket.as_deref(),
         app.rec_window,
         now_ms,
-    );
+    )
+    .into_iter()
+    .filter(|(_, m)| app.log_modes.allows_bracket(&m.bracket))
+    .collect();
     let indices: Vec<usize> = filtered.iter().map(|(i, _)| *i).collect();
     let matches: Vec<Match> = filtered.iter().map(|(_, m)| (*m).clone()).collect();
     let ins = engine::insights(
-        &app.report.matches,
+        &allowed,
         app.rec_spec.as_deref(),
         app.rec_bracket.as_deref(),
         app.rec_window,

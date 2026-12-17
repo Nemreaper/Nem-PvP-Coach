@@ -1,7 +1,8 @@
 //! App state: the four tabs, what is selected on each, and start-up.
 use crate::{
     Args,
-    paths::{self, Settings},
+    logger_addon::{self, AddonStatus},
+    paths::{self, LogModes, Settings},
     snapshot::Timelines,
     theme::install,
     util::{is_shuffle, round_counts},
@@ -103,6 +104,12 @@ pub struct App {
     pub matchup_by_spec: bool,
     pub show_low: bool,
     pub logs: Option<PathBuf>,
+    pub addons_dir: Option<PathBuf>,
+    pub logger_skipped: bool,
+    pub log_modes: LogModes,
+    pub logger_status: AddonStatus,
+    pub logger_error: Option<String>,
+    pub logger_just_installed: bool,
     pub folder: Folder,
     pub log_files: usize,
     pub importing: Option<(usize, usize)>,
@@ -160,6 +167,24 @@ impl App {
             settings.logs_dir = logs.clone();
             settings.save(&data);
         }
+        let addons_dir = settings
+            .addons_dir
+            .clone()
+            .or_else(|| {
+                if args.no_detect {
+                    None
+                } else {
+                    paths::detect_addons()
+                }
+            })
+            .or_else(|| logs.as_deref().and_then(paths::addons_from_logs));
+        if !args.no_detect && settings.addons_dir.is_none() && addons_dir.is_some() {
+            settings.addons_dir = addons_dir.clone();
+            settings.save(&data);
+        }
+        let logger_skipped = settings.logger_skipped;
+        let log_modes = settings.log_modes;
+        let logger_status = logger_addon::detect_status(addons_dir.as_deref(), logger_skipped);
         let t = Instant::now();
         let db = data.join("coach.sqlite");
         let (report, error) = match engine::load(&db) {
@@ -213,6 +238,12 @@ impl App {
                 Folder::Missing
             },
             logs,
+            addons_dir,
+            logger_skipped,
+            log_modes,
+            logger_status,
+            logger_error: None,
+            logger_just_installed: false,
             log_files: 0,
             importing: None,
             status: String::new(),
@@ -240,7 +271,7 @@ impl App {
             news: None,
             report,
         };
-        app.sel = app.report.matches.len().checked_sub(1);
+        app.sel = app.visible().first().copied();
         app.reset_specs();
         if let Some(s) = &args.spec {
             let s = (s != "all").then(|| s.clone());
@@ -362,8 +393,11 @@ impl App {
         }
     }
 
-    /// Whether a match passes the Matches tab's rail and filter row.
+    /// Whether a match passes the global 6-mode filter, rail, and filter row.
     pub fn passes(&self, m: &Match) -> bool {
+        if !self.log_modes.allows_bracket(&m.bracket) {
+            return false;
+        }
         let f = &self.filters;
         let shelf = match &f.shelf {
             Shelf::All => true,
@@ -398,6 +432,108 @@ impl App {
         let mut s = Settings::load(&self.data);
         s.starred = self.starred.clone();
         s.save(&self.data);
+    }
+
+    pub fn refresh_logger_status(&mut self) {
+        self.logger_status =
+            logger_addon::detect_status(self.addons_dir.as_deref(), self.logger_skipped);
+    }
+
+    pub fn choose_addons_folder(&mut self) -> bool {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose your World of Warcraft folder")
+            .pick_folder()
+        {
+            let addons = paths::normalize_addons_choice(&p);
+            let mut s = Settings::load(&self.data);
+            s.addons_dir = Some(addons.clone());
+            s.save(&self.data);
+            self.addons_dir = Some(addons);
+            self.logger_error = None;
+            self.refresh_logger_status();
+            return true;
+        }
+        false
+    }
+
+    pub fn install_or_update_logger(&mut self, now: f64) {
+        if self.addons_dir.is_none() && !self.choose_addons_folder() {
+            return;
+        }
+        let Some(dir) = self.addons_dir.clone() else {
+            return;
+        };
+        match logger_addon::install_or_update(&dir, self.log_modes) {
+            Ok(_) => {
+                self.logger_error = None;
+                self.logger_skipped = false;
+                self.logger_just_installed = true;
+                let mut s = Settings::load(&self.data);
+                s.addons_dir = Some(dir);
+                s.logger_skipped = false;
+                s.log_modes = self.log_modes;
+                s.save(&self.data);
+                self.refresh_logger_status();
+                self.toast = Some((
+                    "Installed. Type /reload if WoW is already open.".into(),
+                    now,
+                ));
+            }
+            Err(e) => {
+                self.logger_error = Some(e);
+            }
+        }
+    }
+
+    pub fn skip_logger(&mut self) {
+        self.logger_skipped = true;
+        self.logger_error = None;
+        let mut s = Settings::load(&self.data);
+        s.logger_skipped = true;
+        s.save(&self.data);
+        self.refresh_logger_status();
+    }
+
+    pub fn remove_logger(&mut self) {
+        let Some(dir) = self.addons_dir.clone() else {
+            return;
+        };
+        match logger_addon::remove_addon(&dir) {
+            Ok(()) => {
+                self.logger_error = None;
+                self.logger_just_installed = false;
+                self.refresh_logger_status();
+            }
+            Err(e) => {
+                self.logger_error = Some(e);
+            }
+        }
+    }
+
+    pub fn set_log_modes(&mut self, modes: LogModes) {
+        if self.log_modes == modes {
+            return;
+        }
+        self.log_modes = modes;
+        let mut s = Settings::load(&self.data);
+        s.log_modes = modes;
+        s.save(&self.data);
+        if let Some(i) = self.sel
+            && let Some(m) = self.report.matches.get(i)
+            && !self.log_modes.allows_bracket(&m.bracket)
+        {
+            self.sel = self.visible().first().copied();
+            self.round = 0;
+            self.focus = None;
+        }
+        if matches!(
+            self.logger_status,
+            AddonStatus::Installed { .. } | AddonStatus::UpdateAvailable { .. }
+        ) && let Some(dir) = self.addons_dir.as_deref()
+            && let Err(e) = logger_addon::write_config(dir, modes)
+        {
+            self.logger_error = Some(e);
+        }
     }
 
     /// The round's log lines, read the first time they are asked for.

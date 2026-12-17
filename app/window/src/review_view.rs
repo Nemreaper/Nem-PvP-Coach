@@ -220,7 +220,7 @@ fn partial_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match) {
         pos2(rect.left() + 24.0, rect.center().y),
         Align2::LEFT_CENTER,
         &format!(
-            "{} of 6 rounds logged, so there is no lobby result. In game: /eqol, Gameplay, Combat logging, check PvP.",
+            "{} of 6 rounds logged, so there is no lobby result. Install NemPvPLogger in Settings to auto-log every round, or check your combat logger.",
             m.rounds.len()
         ),
         body(12.5),

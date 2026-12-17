@@ -3,6 +3,7 @@ use crate::{
     APP_NAME,
     app::{App, Folder, News, Page},
     draw::*,
+    logger_addon::{self, AddonStatus},
     theme::*,
     util::*,
     worker::{Cmd, Msg},
@@ -375,7 +376,7 @@ impl App {
     }
 
     pub(crate) fn empty_state(&mut self, ui: &mut Ui) {
-        let fix = "To turn combat logging on in game: type /eqol, open Gameplay, turn on Combat logging and check PvP.";
+        let fix = "Install NemPvPLogger above or in Settings to auto-log PvP matches, or turn on your combat logger.";
         let logs = self
             .logs
             .as_ref()
@@ -491,6 +492,99 @@ impl App {
         });
     }
 
+    /// Non-blocking first-run onboarding banner for NemPvPLogger (hidden on Settings).
+    pub(crate) fn onboarding_banner(&mut self, ui: &mut Ui, now: f64) {
+        if self.page == Page::Settings || self.logger_status != AddonStatus::NotInstalled {
+            return;
+        }
+        let mut install_clicked = false;
+        let mut browse_clicked = false;
+        let mut skip_clicked = false;
+        let path_note = self.addons_dir.as_ref().map(|p| {
+            let s = p.display().to_string();
+            logger_addon::truncate_path(&s, 56)
+        });
+        let has_addons_dir = self.addons_dir.is_some();
+
+        let resp = Frame::new()
+            .fill(ORANGE_BG)
+            .stroke(Stroke::new(1.0, ORANGE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Auto-log PvP matches")
+                                .font(semi(14.0))
+                                .color(INK),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Install the lightweight NemPvPLogger addon to automatically record your PvP combat logs and turn on Advanced Combat Logging.",
+                            )
+                            .font(body(12.5))
+                            .color(INK2),
+                        );
+                        if let Some(p) = &path_note {
+                            ui.label(RichText::new(p).font(mono(12.0)).color(MUTED));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let skip_btn = egui::Button::new(
+                            RichText::new("Skip, I already log PvP")
+                                .font(body(12.5))
+                                .color(MUTED),
+                        )
+                        .frame(false);
+                        if ui
+                            .add(skip_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            skip_clicked = true;
+                        }
+                        if !has_addons_dir && chip(ui, "Browse WoW folder…", false) {
+                            browse_clicked = true;
+                        }
+                        let cta = egui::Button::new(
+                            RichText::new("Install NemPvPLogger")
+                                .font(semi(13.5))
+                                .color(BG),
+                        )
+                        .fill(ORANGE)
+                        .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(cta)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            install_clicked = true;
+                        }
+                    });
+                });
+            })
+            .response;
+        // 3px solid ORANGE left accent bar on inner left edge.
+        let bar = Rect::from_min_size(
+            pos2(resp.rect.left() + 1.0, resp.rect.top() + 1.0),
+            vec2(3.0, (resp.rect.height() - 2.0).max(0.0)),
+        );
+        ui.painter().rect_filled(bar, 2.0, ORANGE);
+        ui.add_space(6.0);
+
+        if install_clicked {
+            self.install_or_update_logger(now);
+        } else if browse_clicked {
+            self.choose_addons_folder();
+        } else if skip_clicked {
+            self.skip_logger();
+        }
+    }
+
     pub(crate) fn error_banner(&mut self, ui: &mut Ui) {
         let Some(e) = self.error.clone() else { return };
         Frame::new()
@@ -552,11 +646,12 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.top_bar(ui);
                 ui.spacing_mut().item_spacing.y = 4.0;
+                self.onboarding_banner(ui, now);
                 self.error_banner(ui);
                 self.news_banner(ui, now);
                 let body = ui.available_rect_before_wrap();
                 at(ui, body, |ui| match self.page {
-                    Page::Settings => crate::settings_view::show(self, ui),
+                    Page::Settings => crate::settings_view::show(self, ui, now),
                     _ if self.report.matches.is_empty() => {
                         // A failed import already explains itself in the banner above.
                         if self.error.is_none() {
@@ -834,7 +929,14 @@ mod tests {
             app.page = Page::Settings;
             frame(&mut app, &ctx, size);
             let seen = frame(&mut app, &ctx, size);
-            assert!(seen.contains("/eqol"), "{seen}");
+            assert!(
+                seen.contains("Companion PvP Logger (NemPvPLogger)"),
+                "{seen}"
+            );
+            assert!(seen.contains("Install NemPvPLogger"), "{seen}");
+            assert!(seen.contains("2v2 Arena") && seen.contains("Unrated Battlegrounds"), "{seen}");
+            assert!(!seen.contains("/eqol"), "{seen}");
+            assert!(!seen.contains("/nempvp"), "{seen}");
         }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1121,6 +1223,212 @@ mod tests {
         frame(&mut app, &ctx, size);
         let low_txt = frame(&mut app, &ctx, size);
         assert!(low_txt.contains("Needs 1 more round"), "{low_txt}");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn six_mode_filter_updates_immediately_and_rewrites_addon_config() {
+        let dir = std::env::temp_dir().join(format!("mc-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let addons = dir.join("_retail_").join("Interface").join("AddOns");
+        std::fs::create_dir_all(&addons).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.addons_dir = Some(addons.clone());
+        app.refresh_logger_status();
+
+        // Populate one match per PvP mode bracket.
+        let brackets = ["2v2", "3v3", "Shuffle", "RBG", "Blitz", "Unrated BG"];
+        for (idx, b) in brackets.iter().enumerate() {
+            app.report.matches.push(Match {
+                id: format!("m-{idx}"),
+                date: "12/17/2026 12:00:00.000-8".into(),
+                bracket: (*b).into(),
+                map: "Nagrand Arena".into(),
+                complete: true,
+                result: Outcome::Win,
+                ..Default::default()
+            });
+        }
+
+        // Default modes: 5 rated modes ON, Unrated BG OFF -> 5 visible.
+        assert_eq!(app.visible().len(), 5);
+        assert!(
+            !app.visible()
+                .iter()
+                .any(|&i| app.report.matches[i].bracket == "Unrated BG")
+        );
+
+        // First-run onboarding banner appears on Matches when NotInstalled, hidden on Settings.
+        let size = egui::vec2(1280.0, 800.0);
+        app.page = Page::Matches;
+        frame(&mut app, &ctx, size);
+        let matches_seen = frame(&mut app, &ctx, size);
+        assert!(matches_seen.contains("Auto-log PvP matches"), "{matches_seen}");
+        app.page = Page::Settings;
+        frame(&mut app, &ctx, size);
+        let settings_seen = frame(&mut app, &ctx, size);
+        assert!(!settings_seen.contains("Auto-log PvP matches"), "{settings_seen}");
+
+        // Install addon -> banner disappears and toast is set.
+        app.install_or_update_logger(1.0);
+        assert_eq!(
+            app.logger_status,
+            AddonStatus::Installed {
+                version: "1.0.0".into()
+            }
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Installed. Type /reload if WoW is already open.")
+        );
+        app.page = Page::Matches;
+        frame(&mut app, &ctx, size);
+        let after_install = frame(&mut app, &ctx, size);
+        assert!(
+            !after_install.contains("Auto-log PvP matches"),
+            "{after_install}"
+        );
+
+        // Flip 2v2 OFF and Unrated BG ON -> takes effect immediately in app.visible() and Config.lua.
+        let mut modes = app.log_modes;
+        modes.arena_2v2 = false;
+        modes.unrated_bg = true;
+        app.set_log_modes(modes);
+        let visible_brackets: Vec<&str> = app
+            .visible()
+            .into_iter()
+            .map(|i| app.report.matches[i].bracket.as_str())
+            .collect();
+        assert!(!visible_brackets.contains(&"2v2"));
+        assert!(visible_brackets.contains(&"Unrated BG"));
+        assert_eq!(visible_brackets.len(), 5);
+
+        let cfg = std::fs::read_to_string(addons.join("NemPvPLogger").join("Config.lua")).unwrap();
+        assert!(cfg.contains("arena2v2 = false,"));
+        assert!(cfg.contains("unratedBG = true,"));
+
+        // Verify persisted in settings.json.
+        let saved = crate::paths::Settings::load(&dir);
+        assert!(!saved.log_modes.arena_2v2);
+        assert!(saved.log_modes.unrated_bg);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn six_mode_end_to_end_parse_import_and_filter() {
+        let dir = std::env::temp_dir().join(format!("mc-modes-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs_dir = dir.join("Logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let mk_line = |t: u32, body: &str| {
+            format!("12/17/2026 01:{:02}:{:02}.000-8  {body}\r\n", t / 60, t % 60)
+        };
+        let mut log = mk_line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        );
+        let raw_modes = [
+            "2v2",
+            "3v3",
+            "Rated Solo Shuffle",
+            "Rated Battleground",
+            "Battleground Blitz",
+            "Unrated Battleground",
+            "Skirmish",
+        ];
+        for (idx, mode) in raw_modes.iter().enumerate() {
+            let t = (idx as u32) * 120 + 10;
+            log += &mk_line(t, &format!("ARENA_MATCH_START,1505,42,{mode},1"));
+            for i in 0..6 {
+                let team = i % 2;
+                let spec = if team == 0 { 254 } else { 257 };
+                log += &mk_line(
+                    t,
+                    &format!(
+                        "COMBATANT_INFO,Player-{i},{team},{}{spec},[(102402,126466,1)],(0,213691),[]",
+                        "0,".repeat(22)
+                    ),
+                );
+            }
+            log += &mk_line(
+                t + 1,
+                "SPELL_CAST_SUCCESS,Player-0,\"TestSelf\",0x511,0,Player-1,\"TestOther\",0x548,0,147362,\"Counter Shot\",1",
+            );
+            log += &mk_line(t + 30, "ARENA_MATCH_END,0,30,1800,1790");
+        }
+        std::fs::write(logs_dir.join("WoWCombatLog-20261217.txt"), log).unwrap();
+
+        // Parse & import via real engine::import -> SQLite -> Report.
+        let report = engine::import(&logs_dir, dir.join("coach.sqlite")).unwrap();
+        assert_eq!(report.matches.len(), 7);
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.report = report;
+
+        let visible_brackets = |a: &App| -> Vec<String> {
+            a.visible()
+                .into_iter()
+                .map(|i| a.report.matches[i].bracket.clone())
+                .collect()
+        };
+
+        // Default modes: 5 rated modes ON (+ Skirmish via 2v2||3v3), Unrated BG OFF -> 6 visible.
+        let def = visible_brackets(&app);
+        assert_eq!(def.len(), 6, "{def:?}");
+        assert!(!def.contains(&"Unrated BG".to_string()));
+        for b in ["2v2", "3v3", "Shuffle", "RBG", "Blitz", "Skirmish"] {
+            assert!(def.contains(&b.to_string()), "missing {b} in {def:?}");
+        }
+
+        // All 6 modes OFF -> 0 visible (Skirmish and all modes are strictly filtered out).
+        let all_off = crate::paths::LogModes {
+            arena_2v2: false,
+            arena_3v3: false,
+            solo_shuffle: false,
+            rated_bg: false,
+            bg_blitz: false,
+            unrated_bg: false,
+        };
+        app.set_log_modes(all_off);
+        assert!(app.visible().is_empty(), "{:?}", visible_brackets(&app));
+
+        // Enable each single mode in isolation and verify exact filtering.
+        let single_checks: [(&str, fn(&mut crate::paths::LogModes), &[&str]); 6] = [
+            ("2v2", |m| m.arena_2v2 = true, &["2v2", "Skirmish"]),
+            ("3v3", |m| m.arena_3v3 = true, &["3v3", "Skirmish"]),
+            ("Shuffle", |m| m.solo_shuffle = true, &["Shuffle"]),
+            ("RBG", |m| m.rated_bg = true, &["RBG"]),
+            ("Blitz", |m| m.bg_blitz = true, &["Blitz"]),
+            ("Unrated BG", |m| m.unrated_bg = true, &["Unrated BG"]),
+        ];
+        for (name, enable, expected) in single_checks {
+            let mut m = all_off;
+            enable(&mut m);
+            app.set_log_modes(m);
+            let got = visible_brackets(&app);
+            assert_eq!(got.len(), expected.len(), "mode {name}: got {got:?}");
+            for e in expected {
+                assert!(got.contains(&(*e).to_string()), "mode {name}: missing {e} in {got:?}");
+            }
+        }
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

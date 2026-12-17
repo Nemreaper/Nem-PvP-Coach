@@ -833,3 +833,33 @@ fn death_f1_hunter_still_casting_in_a_one_on_one() {
             && f.spell_id == 186265)
     );
 }
+
+#[test]
+fn parses_all_six_pvp_modes_and_skirmish() {
+    let f = Fixture::new("all-six-modes");
+    let cases = [
+        ("2v2", "2v2"),
+        ("3v3", "3v3"),
+        ("Rated Solo Shuffle", "Shuffle"),
+        ("Rated Battleground", "RBG"),
+        ("Battleground Blitz", "Blitz"),
+        ("Unrated Battleground", "Unrated BG"),
+        ("Skirmish", "Skirmish"),
+    ];
+    let mut log = line(0, HEADER);
+    for (idx, (raw_label, _)) in cases.iter().enumerate() {
+        let t = (idx as u32) * 120 + 10;
+        log += &roster(t, raw_label);
+        log += &line(t + 30, "ARENA_MATCH_END,0,30,1800,1790");
+    }
+    fs::write(f.file(), log).unwrap();
+    let report = f.report();
+    let brackets: Vec<&str> = report.matches.iter().map(|m| m.bracket.as_str()).collect();
+    for (_, expected) in cases {
+        assert!(
+            brackets.contains(&expected),
+            "missing bracket {expected} in {brackets:?}"
+        );
+    }
+    assert_eq!(report.matches.len(), cases.len());
+}

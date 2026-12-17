@@ -1,0 +1,554 @@
+//! Companion WoW addon (`NemPvPLogger`) installer, version checker, and atomic `Config.lua` writer.
+use crate::paths::LogModes;
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub const ADDON_DIR_NAME: &str = "NemPvPLogger";
+const TOC_FILE: &str = "NemPvPLogger.toc";
+const CONFIG_FILE: &str = "Config.lua";
+const LUA_FILE: &str = "NemPvPLogger.lua";
+
+const BUNDLED_TOC: &str = include_str!("../../../addon/NemPvPLogger/NemPvPLogger.toc");
+const BUNDLED_LUA: &str = include_str!("../../../addon/NemPvPLogger/NemPvPLogger.lua");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddonStatus {
+    NotInstalled,
+    Skipped,
+    Installed { version: String },
+    UpdateAvailable { installed: String, bundled: String },
+}
+
+/// Bundled addon version parsed directly from the canonical `NemPvPLogger.toc`.
+pub fn bundled_version() -> &'static str {
+    parse_toc_version(BUNDLED_TOC).unwrap_or("1.0.0")
+}
+
+/// Extract the value of `## Version:` from a WoW `.toc` file.
+pub fn parse_toc_version(toc: &str) -> Option<&str> {
+    for line in toc.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## Version:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Render `Config.lua` from the 6 PvP mode toggles.
+pub fn render_config_lua(modes: LogModes) -> String {
+    format!(
+        "local _, ns = ...\nns.Config = {{\n    arena2v2 = {},\n    arena3v3 = {},\n    soloShuffle = {},\n    ratedBG = {},\n    bgBlitz = {},\n    unratedBG = {},\n}}\n",
+        modes.arena_2v2,
+        modes.arena_3v3,
+        modes.solo_shuffle,
+        modes.rated_bg,
+        modes.bg_blitz,
+        modes.unrated_bg,
+    )
+}
+
+/// Inspect `<addons_dir>/NemPvPLogger/` and return the current install status.
+pub fn detect_status(addons_dir: Option<&Path>, skipped: bool) -> AddonStatus {
+    if let Some(dir) = addons_dir {
+        let addon_dir = dir.join(ADDON_DIR_NAME);
+        let toc_path = addon_dir.join(TOC_FILE);
+        let lua_path = addon_dir.join(LUA_FILE);
+        if toc_path.is_file()
+            && let Ok(toc) = fs::read_to_string(&toc_path)
+            && let Some(installed) = parse_toc_version(&toc)
+        {
+            let bundled = bundled_version();
+            let lua_matches = fs::read(&lua_path)
+                .map(|bytes| bytes == BUNDLED_LUA.as_bytes())
+                .unwrap_or(false);
+            if installed == bundled && lua_matches {
+                return AddonStatus::Installed {
+                    version: installed.to_string(),
+                };
+            }
+            return AddonStatus::UpdateAvailable {
+                installed: installed.to_string(),
+                bundled: bundled.to_string(),
+            };
+        }
+    }
+    if skipped {
+        AddonStatus::Skipped
+    } else {
+        AddonStatus::NotInstalled
+    }
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `src` and `dst` are valid, null-terminated UTF-16 paths that outlive the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, dest)
+}
+
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp, content)?;
+    if let Err(e) = replace_file(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Install or update `NemPvPLogger` inside `addons_dir` atomically, writing `Config.lua`
+/// from `modes`. Payload files are written before `NemPvPLogger.toc` so a failed write
+/// never publishes the new version marker over stale Lua files.
+pub fn install_or_update(addons_dir: &Path, modes: LogModes) -> Result<String, String> {
+    let addon_dir = addons_dir.join(ADDON_DIR_NAME);
+    fs::create_dir_all(&addon_dir)
+        .map_err(|e| format!("Could not create {}: {e}", addon_dir.display()))?;
+    write_atomic(&addon_dir.join(CONFIG_FILE), &render_config_lua(modes))
+        .map_err(|e| format!("Could not write {CONFIG_FILE}: {e}"))?;
+    write_atomic(&addon_dir.join(LUA_FILE), BUNDLED_LUA)
+        .map_err(|e| format!("Could not write {LUA_FILE}: {e}"))?;
+    write_atomic(&addon_dir.join(TOC_FILE), BUNDLED_TOC)
+        .map_err(|e| format!("Could not write {TOC_FILE}: {e}"))?;
+    Ok(bundled_version().to_string())
+}
+
+/// Atomically rewrite `Config.lua` inside an installed `NemPvPLogger` folder.
+pub fn write_config(addons_dir: &Path, modes: LogModes) -> Result<(), String> {
+    let config_path = addons_dir.join(ADDON_DIR_NAME).join(CONFIG_FILE);
+    write_atomic(&config_path, &render_config_lua(modes))
+        .map_err(|e| format!("Could not update {CONFIG_FILE}: {e}"))
+}
+
+/// Remove `NemPvPLogger` from `addons_dir` if present.
+pub fn remove_addon(addons_dir: &Path) -> Result<(), String> {
+    let addon_dir = addons_dir.join(ADDON_DIR_NAME);
+    if addon_dir.exists() {
+        fs::remove_dir_all(&addon_dir)
+            .map_err(|e| format!("Could not remove {}: {e}", addon_dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Middle-truncate a long filesystem path for compact display.
+pub fn truncate_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return path.to_string();
+    }
+    let keep_head = (max_chars - 1) / 2;
+    let keep_tail = max_chars - 1 - keep_head;
+    let head: String = chars[..keep_head].iter().collect();
+    let tail: String = chars[chars.len() - keep_tail..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUNDLED_CONFIG: &str = include_str!("../../../addon/NemPvPLogger/Config.lua");
+
+    #[test]
+    fn bundled_toc_version_and_default_config_match_canonical_files() {
+        assert_eq!(bundled_version(), "1.0.0");
+        assert_eq!(
+            render_config_lua(LogModes::default()),
+            BUNDLED_CONFIG.replace("\r\n", "\n")
+        );
+        // Zero forbidden slash commands anywhere in bundled addon files.
+        for src in [BUNDLED_TOC, BUNDLED_CONFIG, BUNDLED_LUA] {
+            let lower = src.to_ascii_lowercase();
+            assert!(!lower.contains("/nempvp"));
+            assert!(!lower.contains("/eqol"));
+            assert!(!lower.contains("slashcmdlist"));
+        }
+    }
+
+    #[test]
+    fn render_config_lua_serializes_all_six_keys_for_toggled_combinations() {
+        let custom = LogModes {
+            arena_2v2: false,
+            arena_3v3: true,
+            solo_shuffle: false,
+            rated_bg: false,
+            bg_blitz: true,
+            unrated_bg: true,
+        };
+        let rendered = render_config_lua(custom);
+        assert!(rendered.contains("arena2v2 = false,"));
+        assert!(rendered.contains("arena3v3 = true,"));
+        assert!(rendered.contains("soloShuffle = false,"));
+        assert!(rendered.contains("ratedBG = false,"));
+        assert!(rendered.contains("bgBlitz = true,"));
+        assert!(rendered.contains("unratedBG = true,"));
+    }
+
+    #[test]
+    fn install_status_detection_update_config_rewrite_and_remove() {
+        let base = std::env::temp_dir().join(format!("mc-addon-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let addons = base.join("_retail_").join("Interface").join("AddOns");
+        fs::create_dir_all(&addons).unwrap();
+
+        // Initially not installed (or skipped when flag is set).
+        assert_eq!(detect_status(Some(&addons), false), AddonStatus::NotInstalled);
+        assert_eq!(detect_status(Some(&addons), true), AddonStatus::Skipped);
+        assert_eq!(detect_status(None, false), AddonStatus::NotInstalled);
+
+        // Install with defaults.
+        let installed_ver = install_or_update(&addons, LogModes::default()).unwrap();
+        assert_eq!(installed_ver, "1.0.0");
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: "1.0.0".into()
+            }
+        );
+        // Even if skipped was previously true, once installed it reports Installed.
+        assert_eq!(
+            detect_status(Some(&addons), true),
+            AddonStatus::Installed {
+                version: "1.0.0".into()
+            }
+        );
+
+        // Toggle modes and rewrite Config.lua atomically.
+        let mut modes = LogModes::default();
+        modes.arena_2v2 = false;
+        modes.unrated_bg = true;
+        write_config(&addons, modes).unwrap();
+        let cfg = fs::read_to_string(addons.join(ADDON_DIR_NAME).join(CONFIG_FILE)).unwrap();
+        assert!(cfg.contains("arena2v2 = false,"));
+        assert!(cfg.contains("unratedBG = true,"));
+
+        // Simulate older version installed -> UpdateAvailable.
+        let toc_path = addons.join(ADDON_DIR_NAME).join(TOC_FILE);
+        let old_toc = BUNDLED_TOC.replace("## Version: 1.0.0", "## Version: 0.9.0");
+        fs::write(&toc_path, old_toc).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: "0.9.0".into(),
+                bundled: "1.0.0".into(),
+            }
+        );
+
+        // Update brings it back to Installed 1.0.0 and preserves current modes.
+        install_or_update(&addons, modes).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: "1.0.0".into()
+            }
+        );
+        let cfg_after = fs::read_to_string(addons.join(ADDON_DIR_NAME).join(CONFIG_FILE)).unwrap();
+        assert!(cfg_after.contains("arena2v2 = false,"));
+        assert!(cfg_after.contains("unratedBG = true,"));
+
+        // Remove returns status to NotInstalled.
+        remove_addon(&addons).unwrap();
+        assert_eq!(detect_status(Some(&addons), false), AddonStatus::NotInstalled);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repeated_atomic_overwrites_replace_existing_files_cleanly() {
+        let base = std::env::temp_dir().join(format!("mc-addon-overwrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let addons = base.join("_retail_").join("Interface").join("AddOns");
+        fs::create_dir_all(&addons).unwrap();
+        let addon_dir = addons.join(ADDON_DIR_NAME);
+
+        for i in 0..10 {
+            let modes = LogModes {
+                arena_2v2: i % 2 == 0,
+                arena_3v3: i % 3 == 0,
+                solo_shuffle: true,
+                rated_bg: i % 2 == 1,
+                bg_blitz: true,
+                unrated_bg: i % 4 == 0,
+            };
+            let ver = install_or_update(&addons, modes).unwrap();
+            assert_eq!(ver, bundled_version());
+            write_config(&addons, modes).unwrap();
+            let cfg = fs::read_to_string(addon_dir.join(CONFIG_FILE)).unwrap();
+            assert_eq!(cfg, render_config_lua(modes));
+            assert_eq!(
+                fs::read_to_string(addon_dir.join(LUA_FILE)).unwrap(),
+                BUNDLED_LUA
+            );
+            assert_eq!(
+                fs::read_to_string(addon_dir.join(TOC_FILE)).unwrap(),
+                BUNDLED_TOC
+            );
+        }
+
+        // Zero stray temporary files left behind.
+        let names: Vec<String> = fs::read_dir(&addon_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains(".tmp.")), "{names:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_lua_replace_preserves_old_toc_and_update_available_status() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("mc-addon-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let addons = base.join("_retail_").join("Interface").join("AddOns");
+        let addon_dir = addons.join(ADDON_DIR_NAME);
+        fs::create_dir_all(&addon_dir).unwrap();
+
+        let old_toc = BUNDLED_TOC.replace("## Version: 1.0.0", "## Version: 0.9.0");
+        let old_lua = "-- stale 0.9.0 lua\n";
+        fs::write(addon_dir.join(TOC_FILE), &old_toc).unwrap();
+        fs::write(addon_dir.join(LUA_FILE), old_lua).unwrap();
+        fs::write(addon_dir.join(CONFIG_FILE), render_config_lua(LogModes::default())).unwrap();
+
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: "0.9.0".into(),
+                bundled: bundled_version().into(),
+            }
+        );
+
+        // Lock NemPvPLogger.lua with exclusive sharing (share_mode = 0) so replacing it fails.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(addon_dir.join(LUA_FILE))
+            .unwrap();
+
+        let err = install_or_update(&addons, LogModes::default()).unwrap_err();
+        assert!(err.contains(LUA_FILE), "unexpected error: {err}");
+
+        // TOC was written last, so it must still declare 0.9.0 and status must remain UpdateAvailable.
+        assert_eq!(fs::read_to_string(addon_dir.join(TOC_FILE)).unwrap(), old_toc);
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: "0.9.0".into(),
+                bundled: bundled_version().into(),
+            }
+        );
+
+        // Release lock: original Lua bytes must still be intact (no unlink gap), and retry succeeds.
+        drop(lock);
+        assert_eq!(fs::read_to_string(addon_dir.join(LUA_FILE)).unwrap(), old_lua);
+
+        let ver = install_or_update(&addons, LogModes::default()).unwrap();
+        assert_eq!(ver, bundled_version());
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: bundled_version().into(),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(addon_dir.join(LUA_FILE)).unwrap(),
+            BUNDLED_LUA
+        );
+        assert_eq!(
+            fs::read_to_string(addon_dir.join(TOC_FILE)).unwrap(),
+            BUNDLED_TOC
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn status_requires_exact_bundled_lua_bytes_while_allowing_config_changes() {
+        let base = std::env::temp_dir().join(format!("mc-addon-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let addons = base.join("_retail_").join("Interface").join("AddOns");
+        let addon_dir = addons.join(ADDON_DIR_NAME);
+        fs::create_dir_all(&addon_dir).unwrap();
+
+        let bundled = bundled_version();
+
+        // Same-version TOC + stale Lua must report UpdateAvailable, not Installed.
+        fs::write(addon_dir.join(TOC_FILE), BUNDLED_TOC).unwrap();
+        fs::write(addon_dir.join(LUA_FILE), "-- stale 1.0.0 lua\n").unwrap();
+        fs::write(
+            addon_dir.join(CONFIG_FILE),
+            render_config_lua(LogModes::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: bundled.into(),
+                bundled: bundled.into(),
+            }
+        );
+
+        // Missing Lua with same-version TOC also reports UpdateAvailable.
+        fs::remove_file(addon_dir.join(LUA_FILE)).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: bundled.into(),
+                bundled: bundled.into(),
+            }
+        );
+
+        // Reinstalling brings Lua bytes in sync -> Installed.
+        install_or_update(&addons, LogModes::default()).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: bundled.into(),
+            }
+        );
+
+        // Toggling Config.lua modes leaves status Installed as long as TOC and Lua match.
+        let toggled = LogModes {
+            arena_2v2: false,
+            arena_3v3: false,
+            solo_shuffle: true,
+            rated_bg: false,
+            bg_blitz: false,
+            unrated_bg: true,
+        };
+        write_config(&addons, toggled).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: bundled.into(),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_version_reinstall_over_locked_stale_lua_stays_update_available() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("mc-addon-same-ver-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let addons = base.join("_retail_").join("Interface").join("AddOns");
+        let addon_dir = addons.join(ADDON_DIR_NAME);
+        fs::create_dir_all(&addon_dir).unwrap();
+
+        let bundled = bundled_version();
+        let stale_lua = "-- stale 1.0.0 lua\n";
+        fs::write(addon_dir.join(TOC_FILE), BUNDLED_TOC).unwrap();
+        fs::write(addon_dir.join(LUA_FILE), stale_lua).unwrap();
+        fs::write(
+            addon_dir.join(CONFIG_FILE),
+            render_config_lua(LogModes::default()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: bundled.into(),
+                bundled: bundled.into(),
+            }
+        );
+
+        // Lock stale Lua with exclusive sharing so same-version reinstall fails.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(addon_dir.join(LUA_FILE))
+            .unwrap();
+
+        let err = install_or_update(&addons, LogModes::default()).unwrap_err();
+        assert!(err.contains(LUA_FILE), "unexpected error: {err}");
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: bundled.into(),
+                bundled: bundled.into(),
+            }
+        );
+
+        // Release lock: stale Lua still reports UpdateAvailable until reinstall succeeds.
+        drop(lock);
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: bundled.into(),
+                bundled: bundled.into(),
+            }
+        );
+
+        let ver = install_or_update(&addons, LogModes::default()).unwrap();
+        assert_eq!(ver, bundled);
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: bundled.into(),
+            }
+        );
+        assert_eq!(
+            fs::read(addon_dir.join(LUA_FILE)).unwrap(),
+            BUNDLED_LUA.as_bytes()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

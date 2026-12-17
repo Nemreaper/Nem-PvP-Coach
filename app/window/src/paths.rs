@@ -116,12 +116,59 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct LogModes {
+    pub arena_2v2: bool,
+    pub arena_3v3: bool,
+    pub solo_shuffle: bool,
+    pub rated_bg: bool,
+    pub bg_blitz: bool,
+    pub unrated_bg: bool,
+}
+
+impl Default for LogModes {
+    fn default() -> Self {
+        Self {
+            arena_2v2: true,
+            arena_3v3: true,
+            solo_shuffle: true,
+            rated_bg: true,
+            bg_blitz: true,
+            unrated_bg: false,
+        }
+    }
+}
+
+impl LogModes {
+    /// Whether matches from the given engine bracket label are currently enabled.
+    pub fn allows_bracket(&self, bracket: &str) -> bool {
+        match bracket {
+            "2v2" | "2v2 Arena" => self.arena_2v2,
+            "3v3" | "3v3 Arena" => self.arena_3v3,
+            "Shuffle" | "Solo Shuffle" | "Rated Solo Shuffle" => self.solo_shuffle,
+            "Skirmish" | "Arena Skirmish" => self.arena_2v2 || self.arena_3v3,
+            "RBG" | "Rated BG" | "Rated Battleground" | "Rated Battlegrounds" => self.rated_bg,
+            "Blitz" | "Battleground Blitz" | "Rated Battleground Blitz" => self.bg_blitz,
+            "Unrated BG" | "Unrated Battleground" | "Unrated Battlegrounds" | "Battleground"
+            | "Random Battleground" | "Epic Battleground" | "BG" => self.unrated_bg,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Settings {
     pub logs_dir: Option<PathBuf>,
     /// Match ids the owner marked with a star.
     #[serde(default)]
     pub starred: Vec<String>,
+    #[serde(default)]
+    pub addons_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub logger_skipped: bool,
+    #[serde(default)]
+    pub log_modes: LogModes,
 }
 impl Settings {
     pub fn load(dir: &Path) -> Self {
@@ -191,6 +238,49 @@ pub fn normalize_choice(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Turn a folder the player picked into the AddOns folder: accepts the WoW root,
+/// a game flavour folder such as `_retail_`, `Interface`, `AddOns`, or `AddOns/NemPvPLogger`.
+pub fn normalize_addons_choice(p: &Path) -> PathBuf {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == "nempvplogger"
+        && let Some(parent) = p.parent()
+    {
+        return parent.to_path_buf();
+    }
+    if name == "addons" {
+        return p.to_path_buf();
+    }
+    if name == "interface" {
+        return p.join("AddOns");
+    }
+    if p.join("_retail_").is_dir() {
+        return p.join("_retail_").join("Interface").join("AddOns");
+    }
+    if (name.starts_with('_') && name.ends_with('_')) || p.join("Interface").is_dir() {
+        return p.join("Interface").join("AddOns");
+    }
+    p.to_path_buf()
+}
+
+/// Derive `<flavor>/Interface/AddOns` from a detected or chosen `<flavor>/Logs` folder.
+pub fn addons_from_logs(logs: &Path) -> Option<PathBuf> {
+    let name = logs.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name != "logs" {
+        return None;
+    }
+    let parent = logs.parent()?;
+    let parent_name = parent.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if (parent_name.starts_with('_') && parent_name.ends_with('_'))
+        || parent.join("Interface").is_dir()
+    {
+        return Some(parent.join("Interface").join("AddOns"));
+    }
+    None
+}
+
 /// Standard macOS World of Warcraft install root candidates, in priority order.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn macos_wow_roots(home: Option<&Path>) -> Vec<PathBuf> {
@@ -249,10 +339,24 @@ fn detect_logs_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
         .next()
 }
 
+fn detect_addons_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    roots
+        .into_iter()
+        .filter(|r| r.join("_retail_").is_dir())
+        .map(|r| r.join("_retail_").join("Interface").join("AddOns"))
+        .next()
+}
+
 /// Find the retail Logs folder using platform-appropriate install locations.
 /// Returns `None` when no World of Warcraft folder exists.
 pub fn detect_logs() -> Option<PathBuf> {
     detect_logs_in(platform_wow_roots())
+}
+
+/// Find the retail AddOns folder using platform-appropriate install locations.
+/// Returns `None` when no World of Warcraft folder exists.
+pub fn detect_addons() -> Option<PathBuf> {
+    detect_addons_in(platform_wow_roots())
 }
 
 #[cfg(windows)]
@@ -413,7 +517,114 @@ mod tests {
         fs::create_dir_all(present.join("_retail_")).unwrap();
         let found = detect_logs_in([missing, present.clone()]);
         assert_eq!(found, Some(present.join("_retail_").join("Logs")));
+        let found_addons = detect_addons_in([t.join("Missing"), present.clone()]);
+        assert_eq!(
+            found_addons,
+            Some(present.join("_retail_").join("Interface").join("AddOns"))
+        );
         fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn addons_path_normalization_handles_all_levels() {
+        let t = std::env::temp_dir().join(format!("mc-addons-norm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let wow = t.join("World of Warcraft");
+        let retail = wow.join("_retail_");
+        let interface = retail.join("Interface");
+        let addons = interface.join("AddOns");
+        let logger = addons.join("NemPvPLogger");
+        fs::create_dir_all(&logger).unwrap();
+
+        assert_eq!(normalize_addons_choice(&wow), addons);
+        assert_eq!(normalize_addons_choice(&retail), addons);
+        assert_eq!(normalize_addons_choice(&interface), addons);
+        assert_eq!(normalize_addons_choice(&addons), addons);
+        assert_eq!(normalize_addons_choice(&logger), addons);
+
+        // Also supports another flavor folder directly (e.g. _ptr_)
+        let ptr = wow.join("_ptr_");
+        let ptr_addons = ptr.join("Interface").join("AddOns");
+        fs::create_dir_all(&ptr_addons).unwrap();
+        assert_eq!(normalize_addons_choice(&ptr), ptr_addons);
+        assert_eq!(
+            addons_from_logs(&retail.join("Logs")),
+            Some(addons.clone())
+        );
+
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn settings_json_backward_compat_and_log_modes_defaults() {
+        let t = std::env::temp_dir().join(format!("mc-settings-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+        fs::write(
+            t.join("settings.json"),
+            r#"{"logs_dir": "C:/WoW/_retail_/Logs", "starred": ["m1"]}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&t);
+        assert_eq!(s.starred, vec!["m1"]);
+        assert_eq!(s.addons_dir, None);
+        assert!(!s.logger_skipped);
+        assert_eq!(s.log_modes, LogModes::default());
+        assert!(s.log_modes.arena_2v2);
+        assert!(s.log_modes.arena_3v3);
+        assert!(s.log_modes.solo_shuffle);
+        assert!(s.log_modes.rated_bg);
+        assert!(s.log_modes.bg_blitz);
+        assert!(!s.log_modes.unrated_bg);
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn log_modes_allows_bracket_is_strict_for_all_modes_skirmish_and_unknown() {
+        let none = LogModes {
+            arena_2v2: false,
+            arena_3v3: false,
+            solo_shuffle: false,
+            rated_bg: false,
+            bg_blitz: false,
+            unrated_bg: false,
+        };
+        for b in [
+            "2v2",
+            "3v3",
+            "Shuffle",
+            "RBG",
+            "Blitz",
+            "Unrated BG",
+            "Skirmish",
+            "Arena Skirmish",
+            "UnknownBracket",
+            "",
+        ] {
+            assert!(!none.allows_bracket(b), "all-false must reject {b:?}");
+        }
+
+        let mut only_2v2 = none;
+        only_2v2.arena_2v2 = true;
+        assert!(only_2v2.allows_bracket("2v2"));
+        assert!(only_2v2.allows_bracket("Skirmish"));
+        assert!(!only_2v2.allows_bracket("3v3"));
+        assert!(!only_2v2.allows_bracket("RBG"));
+        assert!(!only_2v2.allows_bracket("UnknownBracket"));
+
+        let mut only_rbg = none;
+        only_rbg.rated_bg = true;
+        assert!(only_rbg.allows_bracket("RBG"));
+        assert!(only_rbg.allows_bracket("Rated Battleground"));
+        assert!(!only_rbg.allows_bracket("Unrated BG"));
+        assert!(!only_rbg.allows_bracket("Skirmish"));
+
+        let mut only_unrated = none;
+        only_unrated.unrated_bg = true;
+        assert!(only_unrated.allows_bracket("Unrated BG"));
+        assert!(only_unrated.allows_bracket("Battleground"));
+        assert!(!only_unrated.allows_bracket("RBG"));
+        assert!(!only_unrated.allows_bracket("Blitz"));
     }
 }
 

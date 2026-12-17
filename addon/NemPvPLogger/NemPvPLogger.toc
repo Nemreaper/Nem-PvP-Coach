@@ -1,0 +1,8 @@
+## Interface: 120107, 120200
+## Title: Nem PvP Logger
+## Notes: Automatically records PvP combat logs for Nem PvP Coach.
+## Author: Nemreaper
+## Version: 1.0.0
+
+Config.lua
+NemPvPLogger.lua

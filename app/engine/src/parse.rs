@@ -385,7 +385,15 @@ pub(super) fn parse(file: &Path) -> Result<Vec<Stored>> {
                 "Rated Solo Shuffle" | "Solo Shuffle" => "Shuffle",
                 "3v3" | "2v2" if f.next() != Some("0") => label,
                 "Skirmish" | "2v2" | "3v3" | "Arena Skirmish" => "Skirmish",
-                "Battleground Blitz" | "Rated Battleground Blitz" => "Blitz",
+                "Battleground Blitz" | "Rated Battleground Blitz" | "Blitz" => "Blitz",
+                "Rated Battleground" | "Rated Battlegrounds" | "Rated BG" | "RBG" => "RBG",
+                "Unrated Battleground"
+                | "Unrated Battlegrounds"
+                | "Unrated BG"
+                | "Battleground"
+                | "Random Battleground"
+                | "Epic Battleground"
+                | "BG" => "Unrated BG",
                 _ => continue,
             };
             let r = Round {

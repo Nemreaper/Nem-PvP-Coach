@@ -43,10 +43,12 @@ fn shelf(app: &mut App, ui: &mut Ui) {
         .matches
         .iter()
         .filter(|m| {
-            app.filters
-                .spec
-                .as_ref()
-                .is_none_or(|s| &m.own.label() == s)
+            app.log_modes.allows_bracket(&m.bracket)
+                && app
+                    .filters
+                    .spec
+                    .as_ref()
+                    .is_none_or(|s| &m.own.label() == s)
         })
         .collect();
     let count = |b: &str| all.iter().filter(|m| m.bracket == b).count();
@@ -118,7 +120,10 @@ fn shelf(app: &mut App, ui: &mut Ui) {
         .report
         .matches
         .iter()
-        .filter(|m| spec.as_ref().is_none_or(|s| &m.own.label() == s))
+        .filter(|m| {
+            app.log_modes.allows_bracket(&m.bracket)
+                && spec.as_ref().is_none_or(|s| &m.own.label() == s)
+        })
         .cloned()
         .collect();
     let rec = engine::records(&mine).overall;
@@ -167,7 +172,13 @@ fn combo(ui: &mut Ui, id: &str, text: &str, add: impl FnOnce(&mut Ui)) {
 fn filters(app: &mut App, ui: &mut Ui) {
     let mut specs: Vec<String> = app.report.records.own_spec.keys().cloned().collect();
     specs.sort();
-    let mut maps: Vec<String> = app.report.matches.iter().map(|m| m.map.clone()).collect();
+    let mut maps: Vec<String> = app
+        .report
+        .matches
+        .iter()
+        .filter(|m| app.log_modes.allows_bracket(&m.bracket))
+        .map(|m| m.map.clone())
+        .collect();
     maps.sort();
     maps.dedup();
     ui.horizontal(|ui| {
