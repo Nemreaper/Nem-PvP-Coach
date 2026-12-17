@@ -115,9 +115,7 @@ fn data(app: &mut App, ui: &mut Ui) {
         );
         ui.horizontal(|ui| {
             if chip(ui, "Open data folder", false) {
-                let _ = std::process::Command::new("explorer")
-                    .arg(&app.data)
-                    .spawn();
+                crate::paths::open_folder(&app.data);
             }
         });
         egui::CollapsingHeader::new(format!("Notes from the logs ({})", notes.len()))

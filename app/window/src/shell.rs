@@ -401,10 +401,14 @@ impl App {
                     true,
                 )
             } else {
+                #[cfg(windows)]
+                let expected_logs = "World of Warcraft\\_retail_\\Logs";
+                #[cfg(not(windows))]
+                let expected_logs = "World of Warcraft/_retail_/Logs";
                 (
                     "Where is World of Warcraft?".into(),
                     format!(
-                        "{APP_NAME} reads the combat logs that WoW writes into World of Warcraft\\_retail_\\Logs. It could not find that folder on this PC. Choose your World of Warcraft folder. The _retail_ folder or the Logs folder works too."
+                        "{APP_NAME} reads the combat logs that WoW writes into {expected_logs}. It could not find that folder on this computer. Choose your World of Warcraft folder. The _retail_ folder or the Logs folder works too."
                     ),
                     true,
                     false,

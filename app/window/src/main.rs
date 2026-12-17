@@ -1,4 +1,7 @@
-#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 //! Desktop window for the Nem PvP Coach engine.
 mod app;
 mod draw;
@@ -18,6 +21,18 @@ mod worker;
 pub const APP_NAME: &str = "Nem PvP Coach";
 /// The data folder of the earlier name. Its contents are copied over on first start.
 pub const OLD_DATA_NAME: &str = "MatchCoach";
+
+const WINDOW_ICON_SIZE: u32 = 64;
+const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
+
+/// Window and taskbar icon (64x64 RGBA).
+fn window_icon() -> eframe::egui::IconData {
+    eframe::egui::IconData {
+        rgba: WINDOW_ICON_RGBA.to_vec(),
+        width: WINDOW_ICON_SIZE,
+        height: WINDOW_ICON_SIZE,
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct Args {
@@ -76,7 +91,13 @@ fn main() -> eframe::Result {
     if args.data_dir.is_none() {
         paths::adopt_old_data();
     }
-    let data = paths::data_dir(args.data_dir.clone());
+    let data = match paths::data_dir(args.data_dir.clone()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    };
     let crash = data.join("crash.log");
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::write(&crash, format!("{info}\n"));
@@ -87,7 +108,7 @@ fn main() -> eframe::Result {
             .with_title(APP_NAME)
             .with_inner_size([size.0, size.1])
             .with_min_inner_size([1180.0, 720.0])
-            .with_icon(draw::icon()),
+            .with_icon(window_icon()),
         centered: true,
         ..Default::default()
     };
@@ -101,4 +122,21 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, args, data, started)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_window_icon_is_valid_64x64_rgba() {
+        let icon = window_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert!(
+            icon.rgba.chunks_exact(4).any(|px| px[3] > 0),
+            "embedded window icon should contain non-zero alpha pixels"
+        );
+    }
 }

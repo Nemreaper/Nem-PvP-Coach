@@ -2,7 +2,11 @@
 
 Local desktop app for reviewing World of Warcraft arena combat logs, timelines, death recaps, and match trends.
 
-[Download (Windows)](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest) · [Public review sample](app/samples/review.json) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
+![Windows x64](https://img.shields.io/badge/Windows-x64-2B7FFF?style=flat-square&labelColor=14181F&logo=windows&logoColor=white)
+![macOS Universal](https://img.shields.io/badge/macOS-Universal_(Apple_Silicon_%26_Intel)-3A4252?style=flat-square&labelColor=14181F&logo=apple&logoColor=white)
+[![Latest Release](https://img.shields.io/github/v/release/Nemreaper/Nem-PvP-Coach?style=flat-square&label=Release&labelColor=14181F&color=FF6A00)](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest)
+
+[Download (Windows & macOS)](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest) · [Install guide](#download-and-install) · [Public review sample](app/samples/review.json) · [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)
 
 ![Nem PvP Coach cover showing a real Solo Shuffle review](images/cover.png)
 
@@ -19,28 +23,36 @@ Local desktop app for reviewing World of Warcraft arena combat logs, timelines, 
 
 ## Download and install
 
-Download the latest portable Windows release from [GitHub Releases](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest):
+Grab the latest release for your OS from [GitHub Releases](https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest):
 
-1. Download `Nem-PvP-Coach-v*-windows-x64.zip` from the latest release.
-2. Extract the ZIP to any folder.
-3. Run `NemPvPCoach.exe` (no installer required; all fonts and spell catalogs are bundled).
+| Platform | Download File | Install & Run |
+|---|---|---|
+| **Windows** (`x64`) | `Nem-PvP-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemPvPCoach.exe` (portable, no installer; fonts and spell catalogs are bundled) |
+| **macOS** (`Universal` — Apple Silicon & Intel) | `Nem-PvP-Coach-vX.Y.Z-macos-universal.zip` | Unzip and drag `Nem PvP Coach.app` into **Applications** |
+
+> [!NOTE]
+> **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.
+> 1. **Right-click** `Nem PvP Coach.app` → **Open** (or open **System Settings → Privacy & Security → Open Anyway** on macOS Sequoia).
+> 2. If macOS still says the app cannot be verified, run once in Terminal: `xattr -cr "/Applications/Nem PvP Coach.app"`
+>
+> **Windows SmartScreen:** If Windows warns on first run, click **More info** → **Run anyway**.
 
 ### Build from source
 
 Requires the Rust toolchain (`cargo` / `rustc`):
 
-```powershell
+```sh
 cd app
 cargo build --release
 ```
 
-The executable is built at `app/target/release/NemPvPCoach.exe`.
+The binary is built under `app/target/release/`.
 
 ## Usage
 
 Everything runs locally with SQLite storage and zero external uploads. Keep your original combat logs if you want full replay panels.
 
-1. Launch `NemPvPCoach.exe`, open **Settings**, and point it at your World of Warcraft `Logs` folder.
+1. Launch Nem PvP Coach, open **Settings**, and point it at your World of Warcraft `Logs` folder.
 2. Enable combat logging for arena matches and turn on **Advanced Combat Logging** in WoW's Network settings.
 3. After a match, open **Matches**, pick the game, and click **Review** to inspect findings, death recaps, and the round timeline.
 

@@ -1,0 +1,319 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label for test builds (e.g. v0.2.0-rc1)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      plist_version: ${{ steps.ver.outputs.plist_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            RAW="${INPUT_VERSION}"
+          else
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' app/window/Cargo.toml | head -n 1)"
+            RAW="v${CARGO_VER}-dev"
+          fi
+          # Validate strict 3-component ASCII version (optional lowercase 'v', optional prerelease/build suffix).
+          if [[ ! "${RAW}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid version string: '${RAW}' (expected e.g. v0.2.0 or v0.2.0-rc.1)" >&2
+            exit 1
+          fi
+          CLEAN="${RAW#v}"
+          VERSION="v${CLEAN}"
+          PLIST_VERSION="${CLEAN%%[-+]*}"
+          if [[ ! "${PLIST_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid Info.plist version: '${PLIST_VERSION}'" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "plist_version=${PLIST_VERSION}" >> "${GITHUB_OUTPUT}"
+
+  build-macos:
+    name: Build macOS Universal
+    needs: meta
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app -> target
+
+      - name: Run tests
+        working-directory: app
+        run: cargo test
+
+      - name: Build arm64 and x86_64 release binaries
+        working-directory: app
+        run: |
+          cargo build --release --bin NemPvPCoach --target aarch64-apple-darwin
+          cargo build --release --bin NemPvPCoach --target x86_64-apple-darwin
+
+      - name: Assemble Universal .app bundle
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          PLIST_VERSION: ${{ needs.meta.outputs.plist_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ ! "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid VERSION for release archive: '${VERSION}'" >&2
+            exit 1
+          fi
+          if [[ ! "${PLIST_VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid PLIST_VERSION input: '${PLIST_VERSION}'" >&2
+            exit 1
+          fi
+          PLIST_VERSION="${PLIST_VERSION#v}"
+          PLIST_VERSION="${PLIST_VERSION%%[-+]*}"
+          if [[ ! "${PLIST_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid PLIST_VERSION for Info.plist: '${PLIST_VERSION}'" >&2
+            exit 1
+          fi
+
+          APP="Nem PvP Coach.app"
+          rm -rf "${APP}"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+
+          lipo -create \
+            app/target/aarch64-apple-darwin/release/NemPvPCoach \
+            app/target/x86_64-apple-darwin/release/NemPvPCoach \
+            -output "${APP}/Contents/MacOS/NemPvPCoach"
+          chmod +x "${APP}/Contents/MacOS/NemPvPCoach"
+
+          BIN_INFO="$(file "${APP}/Contents/MacOS/NemPvPCoach")"
+          echo "${BIN_INFO}"
+          lipo -info "${APP}/Contents/MacOS/NemPvPCoach"
+          [[ "${BIN_INFO}" == *"arm64"* && "${BIN_INFO}" == *"x86_64"* ]] || {
+            echo "Expected Universal binary containing both arm64 and x86_64" >&2
+            exit 1
+          }
+
+          if [[ -d licenses ]]; then
+            cp -R licenses "${APP}/Contents/Resources/licenses"
+          fi
+
+          # Icon hook: use prebuilt .icns if present, else build from an app icon PNG if present.
+          HAS_ICON=0
+          ICNS_SRC=""
+          for candidate in assets/AppIcon.icns app/window/assets/AppIcon.icns; do
+            if [[ -f "${candidate}" ]]; then
+              ICNS_SRC="${candidate}"
+              break
+            fi
+          done
+
+          PNG_SRC=""
+          if [[ -z "${ICNS_SRC}" ]]; then
+            for candidate in assets/AppIcon.png assets/icon.png app/window/assets/AppIcon.png app/window/assets/icon.png; do
+              if [[ -f "${candidate}" ]]; then
+                PNG_SRC="${candidate}"
+                break
+              fi
+            done
+          fi
+
+          if [[ -n "${ICNS_SRC}" ]]; then
+            cp "${ICNS_SRC}" "${APP}/Contents/Resources/AppIcon.icns"
+            HAS_ICON=1
+          elif [[ -n "${PNG_SRC}" ]]; then
+            ICONSET_PARENT="$(mktemp -d)"
+            ICONSET="${ICONSET_PARENT}/AppIcon.iconset"
+            mkdir -p "${ICONSET}"
+            sips -z 16 16     "${PNG_SRC}" --out "${ICONSET}/icon_16x16.png" >/dev/null
+            sips -z 32 32     "${PNG_SRC}" --out "${ICONSET}/icon_16x16@2x.png" >/dev/null
+            sips -z 32 32     "${PNG_SRC}" --out "${ICONSET}/icon_32x32.png" >/dev/null
+            sips -z 64 64     "${PNG_SRC}" --out "${ICONSET}/icon_32x32@2x.png" >/dev/null
+            sips -z 128 128   "${PNG_SRC}" --out "${ICONSET}/icon_128x128.png" >/dev/null
+            sips -z 256 256   "${PNG_SRC}" --out "${ICONSET}/icon_128x128@2x.png" >/dev/null
+            sips -z 256 256   "${PNG_SRC}" --out "${ICONSET}/icon_256x256.png" >/dev/null
+            sips -z 512 512   "${PNG_SRC}" --out "${ICONSET}/icon_256x256@2x.png" >/dev/null
+            sips -z 512 512   "${PNG_SRC}" --out "${ICONSET}/icon_512x512.png" >/dev/null
+            sips -z 1024 1024 "${PNG_SRC}" --out "${ICONSET}/icon_512x512@2x.png" >/dev/null
+            iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/AppIcon.icns"
+            rm -rf "${ICONSET_PARENT}"
+            HAS_ICON=1
+          else
+            echo "::notice::No AppIcon.icns or icon PNG found in assets/; bundle will use default macOS app icon until assets/AppIcon.icns is added."
+          fi
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Nem PvP Coach</string>
+            <key>CFBundleDisplayName</key>
+            <string>Nem PvP Coach</string>
+            <key>CFBundleExecutable</key>
+            <string>NemPvPCoach</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.nemreaper.nem-pvp-coach</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${PLIST_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${PLIST_VERSION}</string>
+          EOF
+          if [[ "${HAS_ICON}" -eq 1 && -f "${APP}/Contents/Resources/AppIcon.icns" ]]; then
+            cat >> "${APP}/Contents/Info.plist" <<'EOF'
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+          EOF
+          fi
+          cat >> "${APP}/Contents/Info.plist" <<'EOF'
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "${APP}/Contents/Info.plist"
+
+          codesign --force --deep --sign - "${APP}"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/Nem-PvP-Coach-${VERSION}-macos-universal.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nem-pvp-coach-macos-universal
+          path: dist/Nem-PvP-Coach-*-macos-universal.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app -> target
+
+      - name: Run tests
+        working-directory: app
+        run: cargo test
+
+      - name: Build Windows x64 release binary
+        working-directory: app
+        run: cargo build --release --bin NemPvPCoach
+
+      - name: Package Windows x64 ZIP
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          PLIST_VERSION: ${{ needs.meta.outputs.plist_version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          if (-not ($version -cmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$')) {
+            [Console]::Error.WriteLine("Invalid VERSION for release archive: '$version'")
+            exit 1
+          }
+          $plistInput = if ($env:PLIST_VERSION) { $env:PLIST_VERSION } else { $version }
+          if (-not ($plistInput -cmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$')) {
+            [Console]::Error.WriteLine("Invalid PLIST_VERSION input: '$plistInput'")
+            exit 1
+          }
+          $plistVersion = ($plistInput -creplace '^v', '') -creplace '[-+].*$', ''
+          if (-not ($plistVersion -cmatch '^[0-9]+\.[0-9]+\.[0-9]+$')) {
+            [Console]::Error.WriteLine("Invalid PLIST_VERSION: '$plistVersion'")
+            exit 1
+          }
+          $stage = "dist/windows-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "app/target/release/NemPvPCoach.exe" "$stage/NemPvPCoach.exe"
+          if (Test-Path "licenses") {
+            Copy-Item -Recurse "licenses" "$stage/licenses"
+          }
+          $zipPath = "dist/Nem-PvP-Coach-$version-windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nem-pvp-coach-windows-x64
+          path: dist/Nem-PvP-Coach-*-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$ ]]; then
+            echo "Invalid release tag: '${TAG}'" >&2
+            exit 1
+          fi
+          ls -la dist/
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.zip --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" dist/*.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Nem PvP Coach ${TAG}" \
+              --generate-notes
+          fi

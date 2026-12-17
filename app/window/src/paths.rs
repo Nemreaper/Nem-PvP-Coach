@@ -6,23 +6,84 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-fn local_app_data() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+fn app_data_base_for(
+    os: &str,
+    local_app_data: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    match os {
+        "windows" => local_app_data
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join("AppData").join("Local"))
+            }),
+        "macos" => home
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library").join("Application Support")),
+        _ => xdg_data_home
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            }),
+    }
 }
 
-/// `%LOCALAPPDATA%\<app name without spaces>`, or the override from `--data-dir`.
-pub fn data_dir(over: Option<PathBuf>) -> PathBuf {
-    let dir = over.unwrap_or_else(|| local_app_data().join(crate::APP_NAME.replace(' ', "")));
+fn local_app_data() -> Option<PathBuf> {
+    app_data_base_for(
+        std::env::consts::OS,
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    )
+}
+
+fn resolve_data_dir(base: Option<&Path>, over: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(dir) = over {
+        return Ok(dir);
+    }
+    base.map(|b| b.join(crate::APP_NAME.replace(' ', "")))
+        .ok_or_else(|| {
+            "Could not determine persistent application data directory (HOME / LOCALAPPDATA is unset or empty). Pass --data-dir <PATH> to specify a data folder.".to_string()
+        })
+}
+
+/// Platform app-data directory (`%LOCALAPPDATA%\NemPvPCoach` on Windows,
+/// `~/Library/Application Support/NemPvPCoach` on macOS), or the override from `--data-dir`.
+/// Returns an error rather than falling back to a temporary directory when no persistent
+/// home/data location is available.
+pub fn data_dir(over: Option<PathBuf>) -> Result<PathBuf, String> {
+    let base = if over.is_some() {
+        None
+    } else {
+        local_app_data()
+    };
+    let dir = resolve_data_dir(base.as_deref(), over)?;
     let _ = fs::create_dir_all(&dir);
-    dir
+    Ok(dir)
+}
+
+/// Open a folder in the platform's file manager (Explorer on Windows, Finder on macOS).
+pub fn open_folder(path: &Path) {
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    let _ = cmd.arg(path).spawn();
 }
 
 /// Copy the earlier name's data once, when the new folder does not exist yet. The old
 /// folder is left as it is.
 pub fn adopt_old_data() {
-    let base = local_app_data();
+    let Some(base) = local_app_data() else {
+        return;
+    };
     copy_once(
         &base.join(crate::OLD_DATA_NAME),
         &base.join(crate::APP_NAME.replace(' ', "")),
@@ -130,9 +191,24 @@ pub fn normalize_choice(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Find the retail Logs folder: Blizzard's registry entries first, then the usual install
-/// folders on every drive. Returns `None` when no World of Warcraft folder exists.
-pub fn detect_logs() -> Option<PathBuf> {
+/// Standard macOS World of Warcraft install root candidates, in priority order.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_wow_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/Applications/World of Warcraft")];
+    if let Some(h) = home {
+        roots.push(h.join("Applications").join("World of Warcraft"));
+    }
+    roots.push(PathBuf::from("/Users/Shared/World of Warcraft"));
+    roots.push(PathBuf::from("/Users/Shared/Blizzard/World of Warcraft"));
+    roots.push(PathBuf::from("/Users/Shared/Battle.net/World of Warcraft"));
+    if let Some(h) = home {
+        roots.push(h.join("Games").join("World of Warcraft"));
+    }
+    roots
+}
+
+#[cfg(windows)]
+fn platform_wow_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = registry_roots();
     for letter in b'C'..=b'Z' {
         let drive = PathBuf::from(format!("{}:\\", letter as char));
@@ -152,10 +228,31 @@ pub fn detect_logs() -> Option<PathBuf> {
         }
     }
     roots
+}
+
+#[cfg(target_os = "macos")]
+fn platform_wow_roots() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    macos_wow_roots(home.as_deref())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn platform_wow_roots() -> Vec<PathBuf> {
+    vec![]
+}
+
+fn detect_logs_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    roots
         .into_iter()
         .filter(|r| r.join("_retail_").is_dir())
         .map(|r| r.join("_retail_").join("Logs"))
         .next()
+}
+
+/// Find the retail Logs folder using platform-appropriate install locations.
+/// Returns `None` when no World of Warcraft folder exists.
+pub fn detect_logs() -> Option<PathBuf> {
+    detect_logs_in(platform_wow_roots())
 }
 
 #[cfg(windows)]
@@ -200,6 +297,7 @@ fn registry_roots() -> Vec<PathBuf> {
     out
 }
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn registry_roots() -> Vec<PathBuf> {
     vec![]
 }
@@ -220,6 +318,102 @@ mod tests {
         assert_eq!(normalize_choice(&wow.join("_retail_")), logs);
         assert_eq!(normalize_choice(&logs), logs);
         fs::remove_dir_all(t).unwrap();
+    }
+
+    #[test]
+    fn data_dir_resolution_per_platform() {
+        use std::ffi::OsStr;
+
+        let mac_base = app_data_base_for("macos", None, Some(OsStr::new("/Users/player")), None)
+            .expect("macos base should resolve when HOME is set");
+        assert_eq!(
+            mac_base,
+            PathBuf::from("/Users/player")
+                .join("Library")
+                .join("Application Support")
+        );
+        assert_eq!(
+            resolve_data_dir(Some(&mac_base), None).unwrap(),
+            PathBuf::from("/Users/player")
+                .join("Library")
+                .join("Application Support")
+                .join("NemPvPCoach")
+        );
+
+        let win_base = app_data_base_for(
+            "windows",
+            Some(OsStr::new(r"C:\Users\player\AppData\Local")),
+            None,
+            None,
+        )
+        .expect("windows base should resolve when LOCALAPPDATA is set");
+        assert_eq!(
+            resolve_data_dir(Some(&win_base), None).unwrap(),
+            PathBuf::from(r"C:\Users\player\AppData\Local").join("NemPvPCoach")
+        );
+
+        let custom = PathBuf::from("/custom/data");
+        assert_eq!(
+            resolve_data_dir(Some(&mac_base), Some(custom.clone())).unwrap(),
+            custom
+        );
+    }
+
+    #[test]
+    fn macos_missing_or_empty_home_never_falls_back_to_temp_dir() {
+        use std::ffi::OsStr;
+
+        let tmp = std::env::temp_dir();
+
+        let missing = app_data_base_for("macos", None, None, None);
+        assert_eq!(missing, None);
+        assert_ne!(missing.as_deref(), Some(tmp.as_path()));
+
+        let empty = app_data_base_for("macos", None, Some(OsStr::new("")), None);
+        assert_eq!(empty, None);
+        assert_ne!(empty.as_deref(), Some(tmp.as_path()));
+
+        let ignored_other_env = app_data_base_for(
+            "macos",
+            Some(OsStr::new(r"C:\Users\player\AppData\Local")),
+            Some(OsStr::new("")),
+            Some(OsStr::new("/var/data")),
+        );
+        assert_eq!(ignored_other_env, None);
+
+        let err = resolve_data_dir(missing.as_deref(), None);
+        assert!(err.is_err());
+
+        let custom = PathBuf::from("/custom/data");
+        assert_eq!(resolve_data_dir(None, Some(custom.clone())).unwrap(), custom);
+    }
+
+    #[test]
+    fn macos_wow_candidates_and_detection() {
+        let home = Path::new("/Users/player");
+        let roots = macos_wow_roots(Some(home));
+        assert_eq!(roots[0], PathBuf::from("/Applications/World of Warcraft"));
+        assert_eq!(
+            roots[1],
+            home.join("Applications").join("World of Warcraft")
+        );
+        assert!(roots.contains(&PathBuf::from("/Users/Shared/World of Warcraft")));
+        assert!(roots.contains(&PathBuf::from("/Users/Shared/Blizzard/World of Warcraft")));
+        assert!(roots.contains(&PathBuf::from("/Users/Shared/Battle.net/World of Warcraft")));
+
+        // Verify detection picks the first existing `_retail_` root and appends `Logs`.
+        let t = std::env::temp_dir().join(format!("mc-mac-wow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let missing = t.join("Applications").join("World of Warcraft");
+        let present = t
+            .join("Users")
+            .join("player")
+            .join("Applications")
+            .join("World of Warcraft");
+        fs::create_dir_all(present.join("_retail_")).unwrap();
+        let found = detect_logs_in([missing, present.clone()]);
+        assert_eq!(found, Some(present.join("_retail_").join("Logs")));
+        fs::remove_dir_all(&t).unwrap();
     }
 }
 

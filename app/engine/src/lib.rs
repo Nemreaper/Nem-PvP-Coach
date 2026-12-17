@@ -14,6 +14,9 @@ mod parse;
 pub use history::*;
 pub use insights::*;
 const SUPPORTED_BUILD: &str = "12.1.7";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_LOGS: &str = r"D:\Blizzard\World of Warcraft\_retail_\Logs";
 pub const RULE_VERSION: i32 = 5;
 /// Bump when spell data changes in a way that keeps stored rounds valid. The window
