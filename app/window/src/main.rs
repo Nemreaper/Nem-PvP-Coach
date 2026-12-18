@@ -16,6 +16,7 @@ mod snapshot;
 mod theme;
 mod timeline;
 mod trends_view;
+mod updater;
 mod util;
 mod worker;
 
@@ -87,6 +88,7 @@ fn parse_args() -> Args {
 }
 
 fn main() -> eframe::Result {
+    updater::cleanup_stale_old_binary();
     let started = std::time::Instant::now();
     let args = parse_args();
     if args.data_dir.is_none() {

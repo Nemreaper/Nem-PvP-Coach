@@ -5,6 +5,7 @@ use crate::{
     paths::{self, LogModes, Settings},
     snapshot::Timelines,
     theme::install,
+    updater::Updater,
     util::{is_shuffle, round_counts},
     worker::{self, Worker},
 };
@@ -122,6 +123,7 @@ pub struct App {
     pub(crate) snapshot: Option<(String, Result<Rc<Timelines>, String>)>,
     pub(crate) zoom: Option<f32>,
     pub(crate) worker: Worker,
+    pub updater: Updater,
     pub(crate) scroll_list: bool,
     pub(crate) started: Instant,
     pub(crate) first_frame: bool,
@@ -208,6 +210,11 @@ impl App {
             known,
             args.shot.is_none(),
         );
+        let updater = Updater::spawn(
+            cc.egui_ctx.clone(),
+            data.clone(),
+            !cfg!(test) && args.shot.is_none(),
+        );
         let mut app = Self {
             data,
             sel: None,
@@ -253,6 +260,7 @@ impl App {
             snapshot: None,
             zoom: args.zoom,
             worker,
+            updater,
             scroll_list: true,
             started,
             first_frame: true,

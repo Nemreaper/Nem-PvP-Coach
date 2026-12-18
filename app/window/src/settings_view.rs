@@ -4,6 +4,7 @@ use crate::{
     draw::*,
     logger_addon::AddonStatus,
     theme::*,
+    updater::{self, UpdateStatus},
     util::date_parts,
 };
 use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -362,11 +363,114 @@ fn data(app: &mut App, ui: &mut Ui) {
                 .font(body(13.5))
                 .color(INK2),
         );
-        ui.horizontal(|ui| {
+        let busy = matches!(
+            app.updater.status,
+            UpdateStatus::Checking { .. }
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Verifying { .. }
+                | UpdateStatus::Applying { .. }
+        );
+        let mut check_clicked = false;
+        let mut open_drawer = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             if chip(ui, "Open data folder", false) {
                 crate::paths::open_folder(&app.data);
             }
+            let btn = egui::Button::new(
+                RichText::new(updater::BTN_CHECK_FOR_UPDATES)
+                    .font(semi(13.0))
+                    .color(if busy { MUTED } else { INK2 }),
+            )
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(5);
+            let resp = ui.add_enabled(!busy, btn);
+            let resp = if busy {
+                resp
+            } else {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            if resp.clicked() {
+                check_clicked = true;
+            }
+            match &app.updater.status {
+                UpdateStatus::Checking { .. } => {
+                    ui.label(
+                        RichText::new(updater::STATUS_CHECKING)
+                            .font(body(13.0))
+                            .color(INK2),
+                    );
+                }
+                UpdateStatus::UpToDate => {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, WIN);
+                    ui.label(
+                        RichText::new(updater::label_up_to_date(updater::CURRENT_VERSION))
+                            .font(body(13.0))
+                            .color(WIN),
+                    );
+                }
+                UpdateStatus::Available(info) => {
+                    let link = egui::Button::new(
+                        RichText::new(updater::label_version_available(&info.version))
+                            .font(semi(13.0))
+                            .color(ORANGE_HI),
+                    )
+                    .frame(false);
+                    if ui
+                        .add(link)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_drawer = true;
+                    }
+                }
+                UpdateStatus::Downloading { .. } => {
+                    ui.label(
+                        RichText::new(updater::STATUS_DOWNLOADING)
+                            .font(body(13.0))
+                            .color(ORANGE_HI),
+                    );
+                }
+                UpdateStatus::Verifying { .. } => {
+                    ui.label(
+                        RichText::new(updater::STATUS_VERIFYING)
+                            .font(body(13.0))
+                            .color(ORANGE_HI),
+                    );
+                }
+                UpdateStatus::Applying { version } => {
+                    ui.label(
+                        RichText::new(updater::label_updating_restarting(version))
+                            .font(body(13.0))
+                            .color(WIN),
+                    );
+                }
+                UpdateStatus::Cancelled { .. } => {
+                    ui.label(
+                        RichText::new(updater::STATUS_CANCELLED)
+                            .font(body(13.0))
+                            .color(INK2),
+                    );
+                }
+                UpdateStatus::Idle
+                | UpdateStatus::MacFinderFallback { .. }
+                | UpdateStatus::Error { .. } => {
+                    ui.label(
+                        RichText::new(format!("v{}", updater::CURRENT_VERSION))
+                            .font(mono(12.5))
+                            .color(MUTED),
+                    );
+                }
+            }
         });
+        if check_clicked {
+            app.updater.start_check(true);
+        } else if open_drawer {
+            app.updater.snoozed_version = None;
+            app.updater.drawer_open = true;
+        }
         egui::CollapsingHeader::new(format!("Notes from the logs ({})", notes.len()))
             .id_salt("notes")
             .show(ui, |ui| {

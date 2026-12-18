@@ -5,6 +5,7 @@ use crate::{
     draw::*,
     logger_addon::{self, AddonStatus},
     theme::*,
+    updater::{self, RetryAction, UpdateStatus},
     util::*,
     worker::{Cmd, Msg},
 };
@@ -196,6 +197,414 @@ impl App {
         p.galley(pos2(pill.left() + 25.0, y - g.size().y / 2.0), g, INK2);
         ui.interact(pill, ui.scope_id().with("status"), egui::Sense::hover())
             .on_hover_text(&self.status);
+
+        // Update pill: 8px left of the Watching WoW logs status pill.
+        if let Some(upd_text) = self.updater.pill_text() {
+            let is_err = matches!(self.updater.status, UpdateStatus::Error { .. });
+            let (dot_col, fg, bg, border_idle, border_hi) = if is_err {
+                (
+                    LOSS,
+                    LOSS,
+                    egui::Color32::from_rgb(0x2A, 0x18, 0x1D),
+                    LOSS,
+                    LOSS,
+                )
+            } else {
+                (ORANGE, ORANGE_HI, ORANGE_BG, ORANGE, ORANGE_HI)
+            };
+            let ug = p.layout_no_wrap(upd_text, semi(12.5), fg);
+            let upd_w = ug.size().x + 34.0;
+            let upd_pill = Rect::from_min_max(
+                pos2(pill.left() - 8.0 - upd_w, y - 13.0),
+                pos2(pill.left() - 8.0, y + 13.0),
+            );
+            let uresp = ui
+                .interact(
+                    upd_pill,
+                    ui.scope_id().with("update_pill"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let stroke_col = if uresp.hovered() || self.updater.drawer_open {
+                border_hi
+            } else {
+                border_idle
+            };
+            p.rect_filled(upd_pill, 5.0, bg);
+            p.rect_stroke(
+                upd_pill,
+                5.0,
+                Stroke::new(1.0, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+            p.circle_filled(pos2(upd_pill.left() + 14.0, y), 4.0, dot_col);
+            p.galley(
+                pos2(upd_pill.left() + 24.0, y - ug.size().y / 2.0),
+                ug,
+                fg,
+            );
+            if uresp.clicked() {
+                self.updater.drawer_open = !self.updater.drawer_open;
+            }
+        }
+    }
+
+    /// Non-blocking inline auto-updater drawer anchored directly below `top_bar`.
+    pub(crate) fn update_drawer(&mut self, ui: &mut Ui, now: f64) {
+        if !self.updater.drawer_open {
+            return;
+        }
+        let status = self.updater.status.clone();
+        if matches!(
+            status,
+            UpdateStatus::Idle | UpdateStatus::Checking { .. } | UpdateStatus::UpToDate
+        ) {
+            return;
+        }
+
+        let err_fill = egui::Color32::from_rgb(0x2A, 0x18, 0x1D);
+        let (fill, border) = match &status {
+            UpdateStatus::Error { .. }
+            | UpdateStatus::MacFinderFallback {
+                permission_denied: true,
+                ..
+            } => (err_fill, LOSS),
+            UpdateStatus::Applying { .. }
+            | UpdateStatus::MacFinderFallback {
+                permission_denied: false,
+                ..
+            } => (SURFACE2, WIN_BORDER),
+            _ => (SURFACE2, BORDER_HI),
+        };
+
+        let mut start_download = None;
+        let mut cancel_clicked = false;
+        let mut retry_action = None;
+        let mut open_url = None;
+        let mut reveal_path = None;
+        let mut dismiss_clicked = false;
+
+        Frame::new()
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: 8,
+                bottom: 2,
+            })
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match &status {
+                            UpdateStatus::Available(info) => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(updater::label_version_available(
+                                            &info.version,
+                                        ))
+                                        .font(semi(13.5))
+                                        .color(INK),
+                                    );
+                                    ui.add_space(6.0);
+                                    Frame::new()
+                                        .fill(WELL)
+                                        .stroke(Stroke::new(1.0, BORDER))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(7, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "v{}",
+                                                        updater::CURRENT_VERSION
+                                                    ))
+                                                    .font(mono(12.0))
+                                                    .color(INK2),
+                                                );
+                                                ui.label(
+                                                    RichText::new("→")
+                                                        .font(mono(12.0))
+                                                        .color(MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("v{}", info.version))
+                                                        .font(mono(12.0))
+                                                        .color(ORANGE_HI),
+                                                );
+                                            });
+                                        });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let x_btn = egui::Button::new(
+                                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                                            )
+                                            .frame(false);
+                                            if ui
+                                                .add(x_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Remind me next launch")
+                                                .clicked()
+                                            {
+                                                dismiss_clicked = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if !info.summary.is_empty() {
+                                        ui.label(
+                                            RichText::new(&info.summary)
+                                                .font(body(12.5))
+                                                .color(INK2),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    let link = egui::Button::new(
+                                        RichText::new(updater::LINK_RELEASE_NOTES)
+                                            .font(semi(12.5))
+                                            .color(ORANGE_HI),
+                                    )
+                                    .frame(false);
+                                    if ui
+                                        .add(link)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        open_url = Some(info.release_url.clone());
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let cta = egui::Button::new(
+                                                RichText::new(updater::BTN_DOWNLOAD_UPDATE)
+                                                    .font(semi(13.0))
+                                                    .color(BG),
+                                            )
+                                            .fill(ORANGE)
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(vec2(0.0, 28.0));
+                                            if ui
+                                                .add(cta)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                start_download = Some(info.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            UpdateStatus::Downloading {
+                                downloaded, total, ..
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(updater::STATUS_DOWNLOADING)
+                                            .font(semi(13.5))
+                                            .color(INK),
+                                    );
+                                    let progress_txt = match *total {
+                                        Some(t) if t > 0 => format!(
+                                            "{} / {}",
+                                            updater::format_bytes_mb(*downloaded),
+                                            updater::format_bytes_mb(t)
+                                        ),
+                                        _ => updater::format_bytes_mb(*downloaded),
+                                    };
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(progress_txt).font(mono(12.0)).color(INK2),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if chip(ui, updater::BTN_CANCEL, false) {
+                                                cancel_clicked = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let frac = total
+                                    .filter(|&t| t > 0)
+                                    .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0));
+                                draw_update_progress_bar(ui, frac, now);
+                            }
+                            UpdateStatus::Verifying { .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(updater::STATUS_VERIFYING)
+                                            .font(semi(13.5))
+                                            .color(INK),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if chip(ui, updater::BTN_CANCEL, false) {
+                                                cancel_clicked = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                draw_update_progress_bar(ui, None, now);
+                            }
+                            UpdateStatus::Applying { version } => {
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 4.0, WIN);
+                                    ui.label(
+                                        RichText::new(updater::label_updating_restarting(version))
+                                            .font(semi(13.5))
+                                            .color(WIN),
+                                    );
+                                });
+                            }
+                            UpdateStatus::MacFinderFallback {
+                                version,
+                                app_path,
+                                permission_denied,
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        let (msg, col) = if *permission_denied {
+                                            (updater::ERR_MACOS_PERMISSIONS.to_string(), LOSS)
+                                        } else {
+                                            (updater::label_macos_finder_fallback(version), WIN)
+                                        };
+                                        ui.label(RichText::new(msg).font(semi(13.0)).color(col));
+                                        ui.label(
+                                            RichText::new(updater::MACOS_GATEKEEPER_NOTE)
+                                                .font(body(12.0))
+                                                .color(INK2),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let x_btn = egui::Button::new(
+                                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                                            )
+                                            .frame(false);
+                                            if ui
+                                                .add(x_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                dismiss_clicked = true;
+                                            }
+                                            let cta = egui::Button::new(
+                                                RichText::new(updater::BTN_SHOW_IN_FINDER)
+                                                    .font(semi(13.0))
+                                                    .color(BG),
+                                            )
+                                            .fill(ORANGE)
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(vec2(0.0, 28.0));
+                                            if ui
+                                                .add(cta)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                reveal_path = Some(app_path.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            UpdateStatus::Cancelled { info } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(updater::STATUS_CANCELLED)
+                                            .font(semi(13.0))
+                                            .color(INK2),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let x_btn = egui::Button::new(
+                                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                                            )
+                                            .frame(false);
+                                            if ui
+                                                .add(x_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                dismiss_clicked = true;
+                                            }
+                                            if chip(ui, updater::BTN_RETRY, false) {
+                                                retry_action =
+                                                    Some(RetryAction::Download(info.clone()));
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            UpdateStatus::Error {
+                                message,
+                                retry,
+                                release_url,
+                                ..
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(message).font(semi(13.0)).color(LOSS));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let x_btn = egui::Button::new(
+                                                RichText::new("×").font(semi(15.0)).color(MUTED),
+                                            )
+                                            .frame(false);
+                                            if ui
+                                                .add(x_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                dismiss_clicked = true;
+                                            }
+                                            if chip(ui, updater::BTN_OPEN_GITHUB_RELEASE, false) {
+                                                open_url = Some(release_url.clone());
+                                            }
+                                            if chip(ui, updater::BTN_RETRY, false) {
+                                                retry_action = Some(retry.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            UpdateStatus::Idle
+                            | UpdateStatus::Checking { .. }
+                            | UpdateStatus::UpToDate => {}
+                        }
+                    });
+            });
+
+        if let Some(info) = start_download {
+            self.updater.start_download(info);
+        } else if cancel_clicked {
+            self.updater.cancel_active();
+        } else if let Some(action) = retry_action {
+            match action {
+                RetryAction::Check => self.updater.start_check(true),
+                RetryAction::Download(info) => self.updater.start_download(info),
+            }
+        } else if let Some(url) = open_url {
+            updater::open_release_url(&url);
+        } else if let Some(path) = reveal_path {
+            updater::reveal_in_finder(&path);
+        } else if dismiss_clicked {
+            self.updater.dismiss_drawer();
+        }
     }
 
     /// Short confirmations, such as "No new matches".
@@ -308,6 +717,9 @@ impl App {
     }
 
     pub(crate) fn poll(&mut self, now: f64) {
+        if let Some(upd_toast) = self.updater.poll(now) {
+            self.toast = Some((upd_toast, now));
+        }
         while let Ok(msg) = self.worker.rx.try_recv() {
             self.worker_seen = true;
             match msg {
@@ -645,6 +1057,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.top_bar(ui);
+                self.update_drawer(ui, now);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 self.onboarding_banner(ui, now);
                 self.error_banner(ui);
@@ -664,6 +1077,13 @@ impl eframe::App for App {
                 });
             });
         self.toast(&ctx, now);
+        if let Some(exit_at) = self.updater.exit_at {
+            if now >= exit_at {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
         if self.focus.as_ref().is_some_and(|f| now - f.since < 1.6) {
             ctx.request_repaint();
         }
@@ -700,6 +1120,31 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint();
+        }
+    }
+}
+
+fn draw_update_progress_bar(ui: &mut Ui, fraction: Option<f32>, now: f64) {
+    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(track, 4.0, WELL);
+    match fraction {
+        Some(f) => {
+            let w = (track.width() * f.clamp(0.0, 1.0)).max(0.0);
+            if w > 0.5 {
+                let fill = Rect::from_min_size(track.min, vec2(w, track.height()));
+                p.rect_filled(fill, 4.0, ORANGE);
+            }
+        }
+        None => {
+            let seg_w = (track.width() * 0.28).max(40.0);
+            let travel = (track.width() - seg_w).max(0.0);
+            let phase = ((now * 0.85) % 1.0) as f32;
+            let x = track.left() + travel * phase;
+            let fill = Rect::from_min_size(pos2(x, track.top()), vec2(seg_w, track.height()));
+            p.rect_filled(fill, 4.0, ORANGE);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(40));
         }
     }
 }
@@ -1429,6 +1874,158 @@ mod tests {
                 assert!(got.contains(&(*e).to_string()), "mode {name}: missing {e} in {got:?}");
             }
         }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_updater_ui_states_and_verbatim_microcopy() {
+        let dir = std::env::temp_dir().join(format!("mc-upd-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        let size = egui::vec2(1280.0, 800.0);
+
+        // Idle: top-bar pill is hidden.
+        frame(&mut app, &ctx, size);
+        let idle = frame(&mut app, &ctx, size);
+        assert!(!idle.contains("Update v"), "{idle}");
+
+        // Settings footer: Check for updates, Checking for updates…, Up to date (v0.3.0).
+        app.page = Page::Settings;
+        frame(&mut app, &ctx, size);
+        let s_idle = frame(&mut app, &ctx, size);
+        assert!(s_idle.contains("Check for updates"), "{s_idle}");
+
+        app.updater.status = UpdateStatus::Checking { manual: true };
+        let s_chk = frame(&mut app, &ctx, size);
+        assert!(s_chk.contains("Checking for updates…"), "{s_chk}");
+
+        app.updater.status = UpdateStatus::UpToDate;
+        let s_ok = frame(&mut app, &ctx, size);
+        assert!(
+            s_ok.contains(&format!("Up to date (v{})", updater::CURRENT_VERSION)),
+            "{s_ok}"
+        );
+        assert!(!s_ok.contains("Update v"), "{s_ok}");
+
+        // Available: pill shows Update v0.4.0; snoozing hides pill.
+        let info = updater::ReleaseInfo {
+            version: "0.4.0".into(),
+            tag: "v0.4.0".into(),
+            asset_name: "Nem-PvP-Coach-v0.4.0-windows-x64.zip".into(),
+            asset_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/download/v0.4.0/Nem-PvP-Coach-v0.4.0-windows-x64.zip".into(),
+            asset_size: 20 * 1024 * 1024,
+            checksums_url: Some("https://github.com/Nemreaper/Nem-PvP-Coach/releases/download/v0.4.0/SHA256SUMS.txt".into()),
+            release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.4.0".into(),
+            summary: "In-app auto-updater with SHA-256 verification.".into(),
+        };
+        app.page = Page::Matches;
+        app.updater.status = UpdateStatus::Available(info.clone());
+        app.updater.drawer_open = true;
+        let avail = frame(&mut app, &ctx, size);
+        for expected in [
+            "Update v0.4.0",
+            "Version v0.4.0 is available.",
+            "Release notes",
+            "Download & Update",
+        ] {
+            assert!(avail.contains(expected), "missing {expected}: {avail}");
+        }
+
+        // Snoozing hides pill and drawer.
+        app.updater.snooze_current();
+        let snoozed = frame(&mut app, &ctx, size);
+        assert!(!snoozed.contains("Update v0.4.0"), "{snoozed}");
+        assert!(!snoozed.contains("Download & Update"), "{snoozed}");
+
+        // Downloading & Verifying states.
+        app.updater.snoozed_version = None;
+        app.updater.drawer_open = true;
+        app.updater.status = UpdateStatus::Downloading {
+            info: info.clone(),
+            downloaded: 10 * 1024 * 1024,
+            total: Some(20 * 1024 * 1024),
+        };
+        let dl = frame(&mut app, &ctx, size);
+        assert!(dl.contains("Downloading…"), "{dl}");
+        assert!(dl.contains("Downloading… 50%"), "{dl}");
+        assert!(dl.contains("Cancel"), "{dl}");
+
+        app.updater.status = UpdateStatus::Verifying { info: info.clone() };
+        let ver = frame(&mut app, &ctx, size);
+        assert!(ver.contains("Verifying checksum…"), "{ver}");
+
+        // Applying state.
+        app.updater.status = UpdateStatus::Applying {
+            version: "0.4.0".into(),
+        };
+        let applying = frame(&mut app, &ctx, size);
+        assert!(
+            applying.contains("Updating to v0.4.0 and restarting…"),
+            "{applying}"
+        );
+
+        // macOS Finder fallback (standard + /Applications permission denied).
+        app.updater.status = UpdateStatus::MacFinderFallback {
+            version: "0.4.0".into(),
+            app_path: dir.join("Nem PvP Coach.app"),
+            permission_denied: false,
+        };
+        let mac_ok = frame(&mut app, &ctx, size);
+        assert!(
+            mac_ok.contains(
+                "Downloaded and verified v0.4.0. Drag the new app into Applications to replace the old one."
+            ),
+            "{mac_ok}"
+        );
+        assert!(mac_ok.contains("Show in Finder"), "{mac_ok}");
+        assert!(
+            mac_ok.contains("Note: macOS may ask for Open Anyway once on the new version."),
+            "{mac_ok}"
+        );
+
+        app.updater.status = UpdateStatus::MacFinderFallback {
+            version: "0.4.0".into(),
+            app_path: dir.join("Nem PvP Coach.app"),
+            permission_denied: true,
+        };
+        let mac_perm = frame(&mut app, &ctx, size);
+        assert!(
+            mac_perm.contains(
+                "Couldn't replace the app in /Applications due to permissions. Click Show in Finder and drag the new app into Applications manually."
+            ),
+            "{mac_perm}"
+        );
+
+        // Error & Cancelled states.
+        app.updater.status = UpdateStatus::Error {
+            message: updater::ERR_SHA256_MISMATCH.into(),
+            retry: RetryAction::Download(info.clone()),
+            release_url: info.release_url.clone(),
+            info: Some(info.clone()),
+        };
+        let err = frame(&mut app, &ctx, size);
+        assert!(
+            err.contains(
+                "Update aborted: SHA-256 checksum didn't match the release manifest. Nothing was changed."
+            ),
+            "{err}"
+        );
+        assert!(err.contains("Retry"), "{err}");
+        assert!(err.contains("Open GitHub Release"), "{err}");
+
+        app.updater.status = UpdateStatus::Cancelled { info };
+        let cancelled = frame(&mut app, &ctx, size);
+        assert!(cancelled.contains("Update cancelled."), "{cancelled}");
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

@@ -309,10 +309,43 @@ jobs:
             exit 1
           fi
           ls -la dist/
+          MAC_ZIP="Nem-PvP-Coach-${TAG}-macos-universal.zip"
+          WIN_ZIP="Nem-PvP-Coach-${TAG}-windows-x64.zip"
+          for asset in "${MAC_ZIP}" "${WIN_ZIP}"; do
+            if [[ ! -s "dist/${asset}" ]]; then
+              echo "Missing or empty release archive: dist/${asset}" >&2
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            rm -f SHA256SUMS.txt
+            shopt -s nullglob
+            zips=( *.zip )
+            if [[ ${#zips[@]} -eq 0 ]]; then
+              echo "No release ZIPs found in dist/" >&2
+              exit 1
+            fi
+            mapfile -t sorted_zips < <(printf '%s\n' "${zips[@]}" | LC_ALL=C sort)
+            sha256sum "${sorted_zips[@]}" > SHA256SUMS.txt
+            if [[ ! -s SHA256SUMS.txt ]]; then
+              echo "Generated SHA256SUMS.txt is missing or empty" >&2
+              exit 1
+            fi
+            SUM_RE='^[0-9a-f]{64}  [^/]+\.zip$'
+            while IFS= read -r line; do
+              if [[ ! "${line}" =~ ${SUM_RE} ]]; then
+                echo "Unexpected SHA256SUMS.txt line format: '${line}'" >&2
+                exit 1
+              fi
+            done < SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.zip --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "${TAG}" dist/*.zip dist/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${TAG}" dist/*.zip \
+            gh release create "${TAG}" dist/*.zip dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nem PvP Coach ${TAG}" \
               --generate-notes
