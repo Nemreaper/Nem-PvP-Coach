@@ -341,7 +341,16 @@ impl Segment {
     }
 }
 pub(super) fn parse(file: &Path) -> Result<Vec<Stored>> {
-    let mut reader = BufReader::with_capacity(256 * 1024, File::open(file)?);
+    let reader = BufReader::with_capacity(256 * 1024, File::open(file)?);
+    parse_reader(reader, file)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_str(log: &str) -> Vec<Stored> {
+    parse_reader(std::io::Cursor::new(log.as_bytes()), Path::new("test.txt")).unwrap()
+}
+
+fn parse_reader<R: BufRead>(mut reader: R, file: &Path) -> Result<Vec<Stored>> {
     let mut bytes = Vec::new();
     let mut offset = 0;
     let mut current: Option<Segment> = None;

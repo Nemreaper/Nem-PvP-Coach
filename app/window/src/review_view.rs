@@ -98,8 +98,52 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
     let pill_r = Rect::from_min_size(pos2(back.right() + 14.0, y - 12.0), vec2(w, 24.0));
     pill(&p, pill_r, &text, monob(12.5), fg, bg, bg);
 
-    // Round switcher on the right: six slots for a Shuffle.
-    let mut right = rect.right() - 24.0;
+    // Export .zip button anchored at the far right of context_strip across all brackets.
+    let export_w = 96.0;
+    let export_h = 28.0;
+    let export_rect = Rect::from_min_size(
+        pos2(rect.right() - 24.0 - export_w, y - export_h / 2.0),
+        vec2(export_w, export_h),
+    );
+    let source_ok = app.source_log_available(m);
+    let export_resp = ui
+        .interact(export_rect, ui.scope_id().with("export_zip"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let export_fill = if source_ok && export_resp.hovered() {
+        SURFACE2
+    } else {
+        SURFACE
+    };
+    let export_stroke = if source_ok && export_resp.hovered() {
+        BORDER_HI
+    } else {
+        BORDER
+    };
+    p.rect_filled(export_rect, 5.0, export_fill);
+    p.rect_stroke(
+        export_rect,
+        5.0,
+        Stroke::new(1.0, export_stroke),
+        StrokeKind::Inside,
+    );
+    p.text(
+        export_rect.center(),
+        Align2::CENTER_CENTER,
+        "Export .zip",
+        body(13.0),
+        if source_ok { INK } else { MUTED },
+    );
+    let export_tip = if source_ok {
+        "Export this match's combat log as a small .zip for Discord"
+    } else {
+        "Original combat log file is no longer in your WoW Logs folder"
+    };
+    if export_resp.on_hover_text(export_tip).clicked() {
+        app.export_match(m.clone(), ui.ctx().clone());
+    }
+
+    // Round switcher on the right: six slots for a Shuffle, sitting 12px left of Export .zip.
+    let mut right = rect.right() - 24.0 - (export_w + 12.0);
     if shuffle {
         let narrow = rect.width() < 1300.0;
         let (w, gap) = if narrow { (58.0, 4.0) } else { (66.0, 9.0) };

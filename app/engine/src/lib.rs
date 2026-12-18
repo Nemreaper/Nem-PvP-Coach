@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 mod analyze;
+mod classes;
 mod death;
 pub use death::{DeathFinding, DeathRule, Participant, Side};
 mod history;
@@ -17,7 +18,7 @@ const SUPPORTED_BUILD: &str = "12.1.7";
 #[cfg(target_os = "macos")]
 pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
-pub const DEFAULT_LOGS: &str = r"D:\Blizzard\World of Warcraft\_retail_\Logs";
+pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retail_\Logs";
 pub const RULE_VERSION: i32 = 5;
 /// Bump when spell data changes in a way that keeps stored rounds valid. The window
 /// reads the logs it still has again; rounds whose logs are gone stay visible.
@@ -199,6 +200,7 @@ impl Spec {
 #[derive(Deserialize)]
 struct Catalog {
     maps: BTreeMap<u32, String>,
+    #[cfg(test)]
     specs: BTreeMap<u32, [String; 2]>,
     control: Vec<u32>,
     immune: Vec<u32>,
@@ -207,10 +209,5 @@ struct Catalog {
 static DATA: std::sync::LazyLock<Catalog> =
     std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../catalog-v1.json")).unwrap());
 fn spec(id: u32) -> Spec {
-    let [class, name] = DATA
-        .specs
-        .get(&id)
-        .cloned()
-        .unwrap_or(["Unknown".into(), format!("Spec {id}")]);
-    Spec { id, class, name }
+    classes::spec(id)
 }

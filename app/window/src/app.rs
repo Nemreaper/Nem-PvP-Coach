@@ -1,6 +1,7 @@
 //! App state: the four tabs, what is selected on each, and start-up.
 use crate::{
     Args,
+    export::{self, ExportOutcome},
     logger_addon::{self, AddonStatus},
     paths::{self, LogModes, Settings},
     snapshot::Timelines,
@@ -9,11 +10,13 @@ use crate::{
     util::{is_shuffle, round_counts},
     worker::{self, Worker},
 };
+use eframe::egui;
 use engine::{Match, Outcome, Report};
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
 
@@ -76,6 +79,54 @@ pub struct News {
     pub since: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub text: String,
+    pub since: f64,
+    pub duration: f64,
+    pub kind: ToastKind,
+    pub reveal_path: Option<PathBuf>,
+}
+
+impl Toast {
+    pub fn info(text: impl Into<String>, since: f64) -> Self {
+        Self {
+            text: text.into(),
+            since,
+            duration: 6.0,
+            kind: ToastKind::Info,
+            reveal_path: None,
+        }
+    }
+
+    pub fn export_success(text: impl Into<String>, since: f64, path: PathBuf) -> Self {
+        Self {
+            text: text.into(),
+            since,
+            duration: 8.0,
+            kind: ToastKind::Success,
+            reveal_path: Some(path),
+        }
+    }
+
+    pub fn export_warning(text: impl Into<String>, since: f64) -> Self {
+        Self {
+            text: text.into(),
+            since,
+            duration: 8.0,
+            kind: ToastKind::Warning,
+            reveal_path: None,
+        }
+    }
+}
+
 pub struct Filters {
     pub shelf: Shelf,
     pub spec: Option<String>,
@@ -131,7 +182,11 @@ pub struct App {
     pub(crate) worker_seen: bool,
     pub(crate) shot: Option<Shot>,
     pub(crate) frames: u32,
-    pub(crate) toast: Option<(String, f64)>,
+    pub(crate) toast: Option<Toast>,
+    pub(crate) export_tx: mpsc::Sender<ExportOutcome>,
+    pub(crate) export_rx: mpsc::Receiver<ExportOutcome>,
+    pub(crate) exporting: BTreeSet<String>,
+    pub(crate) export_source_cache: Option<(String, bool)>,
     pub(crate) pending_args: Option<Args>,
     pub(crate) manual_refresh: bool,
     /// When the owner last clicked or pressed a key.
@@ -214,6 +269,7 @@ impl App {
             cc.egui_ctx.clone(),
             !cfg!(test) && args.shot.is_none(),
         );
+        let (export_tx, export_rx) = mpsc::channel();
         let mut app = Self {
             data,
             sel: None,
@@ -272,6 +328,10 @@ impl App {
             }),
             frames: 0,
             toast: None,
+            export_tx,
+            export_rx,
+            exporting: BTreeSet::new(),
+            export_source_cache: None,
             pending_args: None,
             manual_refresh: false,
             last_input: f64::NEG_INFINITY,
@@ -481,8 +541,8 @@ impl App {
                 s.log_modes = self.log_modes;
                 s.save(&self.data);
                 self.refresh_logger_status();
-                self.toast = Some((
-                    "Installed. Type /reload if WoW is already open.".into(),
+                self.toast = Some(Toast::info(
+                    "Installed. Type /reload if WoW is already open.",
                     now,
                 ));
             }
@@ -553,6 +613,32 @@ impl App {
         let t = Timelines::read(r).map(Rc::new);
         self.snapshot = Some((r.id.clone(), t.clone()));
         t
+    }
+
+    /// Cached check for whether `m`'s source combat log is still present on disk.
+    pub(crate) fn source_log_available(&mut self, m: &Match) -> bool {
+        if let Some((id, ok)) = &self.export_source_cache
+            && id == &m.id
+        {
+            return *ok;
+        }
+        let ok = export::source_log_available(m);
+        self.export_source_cache = Some((m.id.clone(), ok));
+        ok
+    }
+
+    /// Launch a non-blocking single-match `.zip` export on a background thread.
+    pub fn export_match(&mut self, m: Match, ctx: egui::Context) {
+        if !self.exporting.insert(m.id.clone()) {
+            return;
+        }
+        let data = self.data.clone();
+        let tx = self.export_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = export::export_match_zip(&m, &data);
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
     }
 }
 

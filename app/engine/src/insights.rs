@@ -3,22 +3,8 @@ use super::*;
 
 const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
-const CORE_MM_CONTROLS: &[&str] = &[
-    "Scatter Shot",
-    "Intimidation",
-    "Freezing Trap",
-    "Binding Shot",
-];
-
 fn is_i6_core_control(r: &Round, c: &Cooldown) -> bool {
-    if c.category != "control" || c.situational {
-        return false;
-    }
-    if r.own.id == 254 || (r.own.class == "Hunter" && r.own.name == "Marksmanship") {
-        CORE_MM_CONTROLS.contains(&c.spell.as_str())
-    } else {
-        true
-    }
+    crate::classes::is_i6_core_control(r.own.id, &r.own.class, &r.own.name, c)
 }
 
 /// Time range filter for the Trends / Insights view.

@@ -68,7 +68,7 @@
           ],
           "team_mmr": null,
           "replay": {
-            "file": "D:\\Blizzard\\World of Warcraft\\_retail_\\Logs\\warcraftlogsarchive\\Archive-WoWCombatLog-120326_172911.txt",
+            "file": "WoWCombatLog-sample-01.txt",
             "start": 12818,
             "end": 5345060,
             "build": "12.1.7"
@@ -807,7 +807,7 @@
             2118
           ],
           "replay": {
-            "file": "D:\\Blizzard\\World of Warcraft\\_retail_\\Logs\\warcraftlogsarchive\\Archive-WoWCombatLog-120526_065035.txt",
+            "file": "WoWCombatLog-sample-02.txt",
             "start": 10067,
             "end": 3623243,
             "build": "12.1.7"

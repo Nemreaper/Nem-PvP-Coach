@@ -411,8 +411,8 @@ mod tests {
     use super::*;
     #[test]
     fn names_and_choices() {
-        assert!(is_log_name("WoWCombatLog-121426_101010.txt"));
-        assert!(is_log_name("Archive-WoWCombatLog-120326_172911.txt"));
+        assert!(is_log_name("WoWCombatLog-sample-01.txt"));
+        assert!(is_log_name("Archive-WoWCombatLog-sample-01.txt"));
         assert!(!is_log_name("Client.log"));
         let t = std::env::temp_dir().join(format!("mc-paths-{}", std::process::id()));
         let wow = t.join("World of Warcraft");

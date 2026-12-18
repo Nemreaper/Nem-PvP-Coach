@@ -254,6 +254,7 @@ fn list(app: &mut App, ui: &mut Ui) {
             let mut last = String::new();
             let mut open: Option<(usize, Option<usize>)> = None;
             let mut star = None;
+            let mut export_idx: Option<usize> = None;
             for &i in &shown {
                 let m = &app.report.matches[i];
                 let d = day(m);
@@ -326,6 +327,24 @@ fn list(app: &mut App, ui: &mut Ui) {
                 if starred || resp.hovered() || star_resp.hovered() {
                     draw_star(ui.painter(), star_rect.center(), starred);
                 }
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.context_menu(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Export match (.zip)")
+                                    .font(body(13.0))
+                                    .color(INK),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        export_idx = Some(i);
+                        ui.close();
+                    }
+                });
                 if star_resp
                     .on_hover_text(if starred { "Unstar" } else { "Star this match" })
                     .clicked()
@@ -333,15 +352,17 @@ fn list(app: &mut App, ui: &mut Ui) {
                     star = Some(m.id.clone());
                 } else if let Some(ri) = seg_click {
                     open = Some((i, Some(ri)));
-                } else if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
+                } else if resp.clicked() {
                     open = Some((i, None));
                 }
             }
             if let Some(id) = star {
                 app.toggle_star(&id);
+            }
+            if let Some(i) = export_idx
+                && let Some(m) = app.report.matches.get(i).cloned()
+            {
+                app.export_match(m, ui.ctx().clone());
             }
             if let Some((i, ri)) = open {
                 match ri {

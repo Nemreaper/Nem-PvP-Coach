@@ -5,6 +5,7 @@
 //! Desktop window for the Nem PvP Coach engine.
 mod app;
 mod draw;
+mod export;
 mod logger_addon;
 mod matches_view;
 mod model;

@@ -1,46 +1,13 @@
 use super::*;
+use classes::{ClassRoundContext, SpellCategory, SpellDef};
 use parse::{Event, Segment};
-#[derive(Deserialize, Clone)]
-struct Modifier {
-    entries: Vec<u32>,
-    pvp: Option<u32>,
-    delta_ms: Option<i32>,
-    extra_charges: Option<u32>,
-    percent: Option<u32>,
-}
-#[derive(Deserialize, Clone)]
-struct Spell {
-    specs: Vec<u32>,
-    id: u32,
-    name: String,
-    category: String,
-    cd_ms: u32,
-    charges: u32,
-    #[serde(default)]
-    range: u32,
-    requires: String,
-    entries: Vec<u32>,
-    pvp_verified: bool,
-    #[serde(default)]
-    modifiers: Vec<Modifier>,
-    #[serde(default)]
-    conditional: bool,
-    #[serde(default)]
-    situational: bool,
-    #[serde(default)]
-    replaced_by: Vec<u32>,
-    #[serde(default)]
-    pvp_also: Vec<u32>,
-    #[serde(default)]
-    items: Vec<u32>,
-    priority: u32,
-}
-static SPELLS: std::sync::LazyLock<Vec<Spell>> =
-    std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../spells-v1.json")).unwrap());
+
 /// Apply the current situational marks to a stored round, which may predate them.
 pub(crate) fn mark_situational(r: &mut crate::Round) {
     for c in &mut r.cooldowns {
-        c.situational = SPELLS.iter().any(|d| d.id == c.id && d.situational);
+        c.situational = classes::all_spells()
+            .iter()
+            .any(|d| d.id == c.id && d.situational);
     }
     r.findings.retain(|f| {
         !r.cooldowns
@@ -86,7 +53,7 @@ fn control(s: &Segment) -> Vec<Control> {
         });
     };
     for e in &s.events {
-        if e.dst != s.me || !DATA.control.contains(&e.id) {
+        if e.dst != s.me || !classes::is_control_aura(e.id) {
             continue;
         }
         let key = (&e.src, e.id);
@@ -107,7 +74,7 @@ fn control(s: &Segment) -> Vec<Control> {
 }
 // Model serial recharge. A use earlier than predicted is evidence of a reset
 // or modifier, so consume it immediately instead of accumulating impossible debt.
-fn idle(times: &[u32], start: u32, end: u32, spell: &Spell) -> (u32, bool) {
+fn idle(times: &[u32], start: u32, end: u32, cd_ms: u32, charges: u32) -> (u32, bool) {
     let mut pending = std::collections::VecDeque::<u32>::new();
     let mut idle = 0;
     let mut last = 0;
@@ -116,7 +83,7 @@ fn idle(times: &[u32], start: u32, end: u32, spell: &Spell) -> (u32, bool) {
         .filter(|&&t| t <= end)
         .chain(std::iter::once(&end))
     {
-        let ready = if pending.len() >= spell.charges as usize {
+        let ready = if pending.len() >= charges as usize {
             pending[0]
         } else {
             last
@@ -128,17 +95,165 @@ fn idle(times: &[u32], start: u32, end: u32, spell: &Spell) -> (u32, bool) {
         if t == end {
             break;
         }
-        if pending.len() >= spell.charges as usize {
+        if pending.len() >= charges as usize {
             pending.pop_front();
         }
-        pending.push_back(pending.back().copied().unwrap_or(t) + spell.cd_ms);
+        pending.push_back(pending.back().copied().unwrap_or(t) + cd_ms);
         last = t;
     }
-    (idle, pending.len() < spell.charges as usize)
+    (idle, pending.len() < charges as usize)
 }
+const CAST_DEDUP_WINDOW_MS: u32 = 250;
+
+fn same_source_or_owner_pair(s: &Segment, include_pet_casts: bool, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if !include_pet_casts {
+        return false;
+    }
+    s.owners.get(a).is_some_and(|o| o == b) || s.owners.get(b).is_some_and(|o| o == a)
+}
+
+fn is_duplicate_cast(s: &Segment, spell: &SpellDef, prev: &Event, curr: &Event) -> bool {
+    let Some(dt) = curr.at.checked_sub(prev.at) else {
+        return false;
+    };
+    dt <= CAST_DEDUP_WINDOW_MS
+        && prev.dst == curr.dst
+        && same_source_or_owner_pair(s, spell.include_pet_casts, &prev.src, &curr.src)
+}
+
+fn dedup_spell_casts<'a>(s: &Segment, spell: &SpellDef, casts: Vec<&'a Event>) -> Vec<&'a Event> {
+    if !spell.include_pet_casts && spell.cast_aliases.is_empty() {
+        return casts;
+    }
+    let mut deduped: Vec<&'a Event> = Vec::with_capacity(casts.len());
+    for e in casts {
+        if let Some(prev) = deduped.last_mut()
+            && is_duplicate_cast(s, spell, prev, e)
+        {
+            if prev.id != spell.id && e.id == spell.id {
+                *prev = e;
+            }
+            continue;
+        }
+        deduped.push(e);
+    }
+    deduped
+}
+fn is_actor_source(s: &Segment, src: &str, include_pet_casts: bool) -> bool {
+    src == s.me
+        || (include_pet_casts
+            && s.owners
+                .get(src)
+                .is_some_and(|owner| owner == &s.me))
+}
+
+#[derive(Clone, Copy)]
+enum KickResult<'a> {
+    Interrupt(&'a Event),
+    Immune,
+}
+
+/// Bind each deduplicated kick cast to at most one `SPELL_INTERRUPT` or `SPELL_MISSED`
+/// (`IMMUNE`) event (1-to-1 consumption, closest timestamp match first).
+fn match_kick_results<'a>(
+    s: &'a Segment,
+    spell: Option<&SpellDef>,
+    casts: &[&'a Event],
+    consumed: &mut BTreeSet<usize>,
+) -> Vec<Option<KickResult<'a>>> {
+    let mut matched: Vec<Option<KickResult<'a>>> = vec![None; casts.len()];
+    let include_pet = spell.is_some_and(|d| d.include_pet_casts);
+    let matches_pair = |cast: &Event, ev: &Event| {
+        ev.at.abs_diff(cast.at) <= 500
+            && ev.dst == cast.dst
+            && same_source_or_owner_pair(s, include_pet, &cast.src, &ev.src)
+            && (ev.id == cast.id || spell.is_some_and(|d| d.matches_cast(ev.id)))
+    };
+
+    let mut int_candidates: Vec<(u32, usize, usize)> = Vec::new();
+    for (cast_idx, cast) in casts.iter().enumerate() {
+        for (ev_idx, ev) in s.events.iter().enumerate() {
+            if !consumed.contains(&ev_idx)
+                && ev.kind == "SPELL_INTERRUPT"
+                && matches_pair(cast, ev)
+            {
+                int_candidates.push((ev.at.abs_diff(cast.at), cast_idx, ev_idx));
+            }
+        }
+    }
+    int_candidates.sort_unstable();
+    for (_, cast_idx, ev_idx) in int_candidates {
+        if matched[cast_idx].is_none() && consumed.insert(ev_idx) {
+            matched[cast_idx] = Some(KickResult::Interrupt(&s.events[ev_idx]));
+        }
+    }
+
+    let mut immune_candidates: Vec<(u32, usize, usize)> = Vec::new();
+    for (cast_idx, cast) in casts.iter().enumerate() {
+        if matched[cast_idx].is_some() {
+            continue;
+        }
+        for (ev_idx, ev) in s.events.iter().enumerate() {
+            if !consumed.contains(&ev_idx)
+                && ev.kind == "SPELL_MISSED"
+                && ev.extra == "IMMUNE"
+                && matches_pair(cast, ev)
+            {
+                immune_candidates.push((ev.at.abs_diff(cast.at), cast_idx, ev_idx));
+            }
+        }
+    }
+    immune_candidates.sort_unstable();
+    for (_, cast_idx, ev_idx) in immune_candidates {
+        if matched[cast_idx].is_none() && consumed.insert(ev_idx) {
+            matched[cast_idx] = Some(KickResult::Immune);
+        }
+    }
+
+    matched
+}
+
 // Keep the tip alongside its evidence until we select a finding. The public
 // Kick remains a record of observation, including attempts without a tip.
+#[cfg(test)]
 fn attempt(s: &Segment, k: &Event) -> (Kick, Option<String>) {
+    let spell = classes::find_spell_by_cast(k.id);
+    let spell_casts = if let Some(d) = spell {
+        dedup_spell_casts(
+            s,
+            d,
+            s.events
+                .iter()
+                .filter(|e| {
+                    e.cast()
+                        && is_actor_source(s, &e.src, d.include_pet_casts)
+                        && d.matches_cast(e.id)
+                })
+                .collect(),
+        )
+    } else {
+        vec![k]
+    };
+    let mut consumed = BTreeSet::new();
+    let results = match_kick_results(s, spell, &spell_casts, &mut consumed);
+    let res = spell_casts
+        .iter()
+        .zip(results)
+        .find(|(e, _)| std::ptr::eq(**e, k))
+        .and_then(|(_, r)| r);
+    attempt_for_spell(s, spell, k, &spell_casts, res)
+}
+fn attempt_for_spell<'a>(
+    s: &'a Segment,
+    spell: Option<&SpellDef>,
+    k: &'a Event,
+    spell_casts: &[&'a Event],
+    result: Option<KickResult<'a>>,
+) -> (Kick, Option<String>) {
+    let spell = spell.or_else(|| classes::find_spell_by_cast(k.id));
     let mut tip = None;
     let prior = || {
         s.events
@@ -164,18 +279,17 @@ fn attempt(s: &Segment, k: &Event) -> (Kick, Option<String>) {
         {
             return false;
         }
-        let Some(spell) = SPELLS.iter().find(|d| d.id == k.id) else {
+        let Some(spell) = spell else {
             return false;
         };
-        !s.events
+        let cd_ms = s
+            .players
+            .get(&s.me)
+            .map_or(spell.cd_ms, |p| classes::resolve_cooldown(spell, p, true).0);
+        !spell_casts
             .iter()
-            .take_while(|e| !std::ptr::eq(*e, k))
-            .any(|e| {
-                e.src == s.me
-                    && e.cast()
-                    && e.id == k.id
-                    && e.at.saturating_add(spell.cd_ms) > window
-            })
+            .take_while(|e| !std::ptr::eq(**e, k))
+            .any(|e| e.at <= k.at && e.at.saturating_add(cd_ms) > window)
     };
     for e in prior() {
         if e.src == k.dst {
@@ -205,19 +319,16 @@ fn attempt(s: &Segment, k: &Event) -> (Kick, Option<String>) {
         .last();
 
     let near = || s.events.iter().filter(|e| e.at.abs_diff(k.at) <= 500);
-    let hit = near()
-        .find(|e| e.kind == "SPELL_INTERRUPT" && e.src == s.me && e.dst == k.dst && e.id == k.id);
+    let hit = match result {
+        Some(KickResult::Interrupt(i)) => Some(i),
+        _ => None,
+    };
+    let immune = matches!(result, Some(KickResult::Immune));
     let precognition =
         near().any(|e| e.dst == k.dst && e.id == 377362 && e.apply() && e.at.abs_diff(k.at) <= 100);
     let mut reason = if let Some(i) = hit {
         format!("Interrupted {}.", i.extra)
-    } else if near().any(|e| {
-        e.kind == "SPELL_MISSED"
-            && e.src == s.me
-            && e.dst == k.dst
-            && e.id == k.id
-            && e.extra == "IMMUNE"
-    }) {
+    } else if immune {
         "Immune.".into()
     } else if near().any(|e| {
         e.kind == "SPELL_INTERRUPT"
@@ -298,20 +409,22 @@ fn attempt(s: &Segment, k: &Event) -> (Kick, Option<String>) {
         tip,
     )
 }
-fn possible(s: &Segment, k: &Spell) -> Vec<Prompt> {
+fn possible(s: &Segment, k: &SpellDef, cd_ms: u32, spell_casts: &[&Event]) -> Vec<Prompt> {
     let mut out = vec![];
     let mut positions = BTreeMap::new();
     let mut starts = BTreeMap::new();
     let mut immune = BTreeSet::new();
-    let mut ready = 0;
+    let mut ready = 0u32;
+    let mut cast_idx = 0usize;
     for e in &s.events {
         if let Some((who, x, y)) = &e.position {
             positions.insert(who, (e.at, *x, *y));
         }
-        if e.src == s.me && e.id == k.id && e.cast() {
-            ready = e.at + k.cd_ms
+        if cast_idx < spell_casts.len() && std::ptr::eq(spell_casts[cast_idx], e) {
+            ready = ready.max(e.at.saturating_add(cd_ms));
+            cast_idx += 1;
         }
-        if DATA.immune.contains(&e.id) {
+        if classes::is_immune_aura(e.id) {
             if e.apply() {
                 immune.insert((&e.dst, e.id));
             }
@@ -322,7 +435,7 @@ fn possible(s: &Segment, k: &Spell) -> Vec<Prompt> {
         if e.kind == "SPELL_INTERRUPT" {
             starts.retain(|(id, _), _| *id != &e.dst);
         }
-        if !DATA.important.contains(&e.id)
+        if !classes::is_important_cast(e.id)
             || s.players
                 .get(&e.src)
                 .is_none_or(|p| p.team == s.players[&s.me].team)
@@ -344,14 +457,10 @@ fn possible(s: &Segment, k: &Spell) -> Vec<Prompt> {
         let Some(start) = starts.remove(&key) else {
             continue;
         };
-        if s.events.iter().any(|a| {
-            a.src == s.me
-                && a.dst == e.src
-                && a.cast()
-                && a.id == k.id
-                && a.at >= e.at
-                && a.at - e.at <= 500
-        }) || s.own_death.is_some_and(|t| t <= e.at)
+        if spell_casts
+            .iter()
+            .any(|a| a.dst == e.src && a.at >= e.at && a.at - e.at <= 500)
+            || s.own_death.is_some_and(|t| t <= e.at)
             || e.at.saturating_sub(start.max(ready)) < 500
             || e.at - start > 6000
             || immune.iter().any(|(id, _)| *id == &e.src)
@@ -406,67 +515,48 @@ pub(super) fn run(s: &mut Segment) {
         until = until.max(to);
     }
     let me = &s.players[&s.me];
+    let same_build = s.r.replay.build == SUPPORTED_BUILD;
     let casts: Vec<_> = s
         .events
         .iter()
-        .filter(|e| e.src == s.me && e.cast() && e.at <= end)
+        .filter(|e| e.cast() && e.at <= end && is_actor_source(s, &e.src, true))
         .collect();
 
-    let mut kick_tips = vec![];
-    for spell in SPELLS.iter().filter(|d| d.specs.contains(&me.spec)) {
-        let times: Vec<_> = casts
-            .iter()
-            .filter(|e| e.id == spell.id)
-            .map(|e| e.at)
-            .collect();
-        let same_build = s.r.replay.build == SUPPORTED_BUILD;
-        if times.is_empty()
-            && spell
-                .replaced_by
+    let mut kick_entries: Vec<(Kick, Option<String>)> = vec![];
+    let mut consumed_kick_results = BTreeSet::new();
+    for spell in classes::spells_for_spec(me.spec) {
+        let spell_casts = dedup_spell_casts(
+            s,
+            spell,
+            casts
                 .iter()
-                .any(|entry| me.entries.contains(entry))
-        {
+                .copied()
+                .filter(|e| {
+                    is_actor_source(s, &e.src, spell.include_pet_casts)
+                        && spell.matches_cast(e.id)
+                })
+                .collect(),
+        );
+        let times: Vec<_> = spell_casts.iter().map(|e| e.at).collect();
+        if !classes::spell_eligible(spell, me, same_build, times.len()) {
             continue;
         }
-        if times.is_empty()
-            && !spell.pvp_also.iter().any(|p| me.pvp.contains(p))
-            && !match spell.requires.as_str() {
-                "base" => same_build,
-                "gear" => spell.items.iter().any(|i| me.gear.contains(i)),
-                "entry" => same_build && spell.entries.iter().any(|t| me.entries.contains(t)),
-                "pvp" => me.pvp.contains(&spell.id),
-                _ => false,
-            }
-        {
-            continue;
-        }
-        let mut adjusted = spell.clone();
-        if same_build {
-            for m in &spell.modifiers {
-                if m.entries.iter().any(|e| me.entries.contains(e))
-                    || m.pvp.is_some_and(|p| me.pvp.contains(&p))
-                {
-                    adjusted.cd_ms = adjusted
-                        .cd_ms
-                        .saturating_add_signed(m.delta_ms.unwrap_or(0))
-                        * m.percent.unwrap_or(100)
-                        / 100;
-                    adjusted.charges += m.extra_charges.unwrap_or(0);
-                }
-            }
-        }
-        let spell = &adjusted;
-        if spell.category == "kick" {
-            (s.r.kicks, kick_tips) = casts
-                .iter()
-                .filter(|e| e.id == spell.id)
-                .map(|e| attempt(s, e))
-                .unzip();
+        let (cd_ms, charges) = classes::resolve_cooldown(spell, me, same_build);
+        if spell.category == SpellCategory::Kick {
+            let results =
+                match_kick_results(s, Some(spell), &spell_casts, &mut consumed_kick_results);
+            kick_entries.extend(
+                spell_casts
+                    .iter()
+                    .zip(results)
+                    .map(|(e, res)| attempt_for_spell(s, Some(spell), e, &spell_casts, res)),
+            );
             if same_build {
-                s.r.possible = possible(s, spell);
+                s.r.possible
+                    .extend(possible(s, spell, cd_ms, &spell_casts));
             }
         }
-        if spell.category == "trinket" {
+        if spell.category == SpellCategory::Trinket {
             for &at_ms in &times {
                 let removed =
                     s.r.control
@@ -479,7 +569,7 @@ pub(super) fn run(s: &mut Segment) {
                 s.r.trinkets.push(Trinket { at_ms, removed });
             }
         }
-        let (unused, _) = idle(&times, start, end, spell);
+        let (unused, _) = idle(&times, start, end, cd_ms, charges);
         let mut prev = start;
         let mut longest = 0;
         for t in times.iter().chain(std::iter::once(&end)) {
@@ -489,14 +579,14 @@ pub(super) fn run(s: &mut Segment) {
         }
         s.r.cooldowns.push(Cooldown {
             id: spell.id,
-            spell: spell.name.clone(),
-            category: spell.category.clone(),
+            spell: spell.name.into(),
+            category: spell.category.as_str().into(),
             uses: times.len(),
             first_ms: times.first().copied(),
             longest_unused_ms: longest,
             ready_unused_ms: (first_damage.is_some()
                 && same_build
-                && spell.cd_ms > 0
+                && cd_ms > 0
                 && !spell.conditional)
                 .then_some(unused),
             confidence: if spell.pvp_verified && same_build {
@@ -505,11 +595,15 @@ pub(super) fn run(s: &mut Segment) {
                 "Low"
             }
             .into(),
-            cd_ms: spell.cd_ms,
+            cd_ms,
             situational: spell.situational,
-            charges: spell.charges,
+            charges,
         });
     }
+    kick_entries.sort_by_key(|(k, _)| k.at_ms);
+    let (kicks, kick_tips): (Vec<_>, Vec<_>) = kick_entries.into_iter().unzip();
+    s.r.kicks = kicks;
+    s.r.possible.sort_by_key(|p| p.at_ms);
     s.r.death_findings = death::review(s);
     if let Some(at) = &s.own_death {
         // A cooldown expiring does not establish that it could help or be pressed.
@@ -555,6 +649,17 @@ pub(super) fn run(s: &mut Segment) {
     }
 
     s.r.findings = findings(&s.r, &kick_tips);
+    let extra = classes::run_extra_findings(&ClassRoundContext {
+        segment: s,
+        player: &s.players[&s.me],
+        start_ms: start,
+        end_ms: end,
+        same_build,
+    });
+    if !extra.is_empty() {
+        s.r.findings.extend(extra);
+        s.r.findings.truncate(3);
+    }
     // Keep the existing three-card view owner-only. The complete list stays on Round.
     if let Some(lead) =
         s.r.death_findings
@@ -641,7 +746,7 @@ fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             .iter()
             .filter(|c| c.uses == 0 && c.cd_ms > 0 && c.longest_unused_ms >= c.cd_ms)
             .filter_map(|c| {
-                SPELLS
+                classes::all_spells()
                     .iter()
                     .find(|d| d.id == c.id && d.priority > 0 && !d.situational)
                     .map(|d| (d.priority, c))
@@ -718,17 +823,13 @@ mod tests {
     use super::*;
     #[test]
     fn serial_recharge_and_early_reset() {
-        let mut d = SPELLS.iter().find(|d| d.id == 147362).unwrap().clone();
-        d.cd_ms = 10000;
-        d.charges = 2;
-        assert_eq!(idle(&[1000, 3000], 0, 12000, &d), (4000, true));
-        assert_eq!(idle(&[1000, 3000], 0, 6000, &d), (3000, false));
-        d.charges = 1;
-        assert_eq!(idle(&[1000, 3000], 0, 14000, &d), (2000, true));
+        assert_eq!(idle(&[1000, 3000], 0, 12000, 10000, 2), (4000, true));
+        assert_eq!(idle(&[1000, 3000], 0, 6000, 10000, 2), (3000, false));
+        assert_eq!(idle(&[1000, 3000], 0, 14000, 10000, 1), (2000, true));
     }
     #[test]
     fn prompt_requires_position_readiness_and_action() {
-        let d = SPELLS.iter().find(|d| d.id == 147362).unwrap();
+        let d = classes::find_spell_by_cast(147362).unwrap();
         let mut s = Segment::default();
         s.me.push('p');
         s.players.insert("p".into(), parse::Player::default());
@@ -751,16 +852,30 @@ mod tests {
             make(1000, "SPELL_CAST_START"),
             make(2000, "SPELL_CAST_SUCCESS"),
         ];
-        assert!(possible(&s, d).is_empty());
+        fn dedup_for<'a>(seg: &'a Segment, d: &SpellDef) -> Vec<&'a Event> {
+            dedup_spell_casts(
+                seg,
+                d,
+                seg.events
+                    .iter()
+                    .filter(|e| {
+                        e.cast()
+                            && is_actor_source(seg, &e.src, d.include_pet_casts)
+                            && d.matches_cast(e.id)
+                    })
+                    .collect(),
+            )
+        }
+        assert!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
         s.events[0].position = Some(("p".into(), 1., 1.));
         s.events[1].position = Some(("q".into(), 40., 1.));
-        assert_eq!(possible(&s, d).len(), 1);
+        assert_eq!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).len(), 1);
         s.r.control.push(Control {
             at_ms: 1600,
             duration_ms: 1000,
             ..Default::default()
         });
-        assert!(possible(&s, d).is_empty());
+        assert!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
         s.r.control.clear();
         s.events.insert(
             0,
@@ -772,7 +887,336 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(possible(&s, d).is_empty());
+        assert!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
+    }
+
+    #[test]
+    fn f3_cross_target_pet_and_alias_casts_are_not_deduped() {
+        let mut s = Segment::default();
+        s.me = "Player-0".into();
+        s.r.duration_ms = 20_000;
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert(
+            "Player-0".into(),
+            parse::Player {
+                team: 0,
+                spec: 265, // Affliction Warlock (Spell Lock 19647, alias 119910, include_pet_casts)
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            "Player-1".into(),
+            parse::Player {
+                team: 1,
+                spec: 257,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            "Player-2".into(),
+            parse::Player {
+                team: 1,
+                spec: 64,
+                ..Default::default()
+            },
+        );
+        s.owners
+            .insert("Pet-0-Felhunter".into(), "Player-0".into());
+        s.events = vec![
+            Event {
+                at: 3000,
+                kind: "SPELL_CAST_START".into(),
+                src: "Player-2".into(),
+                dst: "Player-0".into(),
+                id: 118,
+                name: "Polymorph".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4000,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Pet-0-Felhunter".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4001,
+                kind: "SPELL_MISSED".into(),
+                src: "Pet-0-Felhunter".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                extra: "IMMUNE".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4100,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-2".into(),
+                id: 119910,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4102,
+                kind: "SPELL_INTERRUPT".into(),
+                src: "Player-0".into(),
+                dst: "Player-2".into(),
+                id: 119910,
+                name: "Spell Lock".into(),
+                extra: "Polymorph".into(),
+                ..Default::default()
+            },
+        ];
+        run(&mut s);
+        assert_eq!(s.r.kicks.len(), 2);
+        assert!(!s.r.kicks[0].landed);
+        assert_eq!(s.r.kicks[0].reason, "Immune.");
+        assert_eq!(s.r.kicks[0].target.id, 257);
+        assert!(s.r.kicks[1].landed);
+        assert_eq!(s.r.kicks[1].reason, "Interrupted Polymorph.");
+        assert_eq!(s.r.kicks[1].target.id, 64);
+        assert!(s.r.cooldowns.iter().any(|c| c.id == 19647 && c.uses == 2));
+    }
+
+    #[test]
+    fn f3_out_of_order_timestamps_are_not_deduped() {
+        let spell = classes::find_spell_by_cast(19647).unwrap();
+        let mut s = Segment::default();
+        s.me = "Player-0".into();
+        s.owners
+            .insert("Pet-0-Felhunter".into(), "Player-0".into());
+        let events = vec![
+            Event {
+                at: 4100,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 119910,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4000,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Pet-0-Felhunter".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+        ];
+        let refs: Vec<&Event> = events.iter().collect();
+        let deduped = dedup_spell_casts(&s, spell, refs);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].at, 4100);
+        assert_eq!(deduped[1].at, 4000);
+    }
+
+    #[test]
+    fn f3_single_interrupt_or_missed_cannot_be_consumed_twice() {
+        // Case 1: One SPELL_INTERRUPT with two distinct casts 300 ms apart on same target.
+        let mut s = Segment::default();
+        s.me = "Player-0".into();
+        s.r.duration_ms = 20_000;
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert(
+            "Player-0".into(),
+            parse::Player {
+                team: 0,
+                spec: 265,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            "Player-1".into(),
+            parse::Player {
+                team: 1,
+                spec: 257,
+                ..Default::default()
+            },
+        );
+        s.events = vec![
+            Event {
+                at: 3000,
+                kind: "SPELL_CAST_START".into(),
+                src: "Player-1".into(),
+                dst: "Player-0".into(),
+                id: 5782,
+                name: "Fear".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4000,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4002,
+                kind: "SPELL_INTERRUPT".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                extra: "Fear".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4300,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+        ];
+        run(&mut s);
+        assert_eq!(s.r.kicks.len(), 2);
+        assert_eq!(s.r.kicks.iter().filter(|k| k.landed).count(), 1);
+        assert!(s.r.kicks[0].landed);
+        assert!(!s.r.kicks[1].landed);
+
+        // Case 2: One SPELL_MISSED (IMMUNE) with two distinct casts 300 ms apart on same target.
+        let mut s2 = Segment::default();
+        s2.me = "Player-0".into();
+        s2.r.duration_ms = 20_000;
+        s2.r.replay.build = SUPPORTED_BUILD.into();
+        s2.players.insert(
+            "Player-0".into(),
+            parse::Player {
+                team: 0,
+                spec: 265,
+                ..Default::default()
+            },
+        );
+        s2.players.insert(
+            "Player-1".into(),
+            parse::Player {
+                team: 1,
+                spec: 257,
+                ..Default::default()
+            },
+        );
+        s2.events = vec![
+            Event {
+                at: 4000,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4001,
+                kind: "SPELL_MISSED".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                extra: "IMMUNE".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 4300,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+        ];
+        run(&mut s2);
+        assert_eq!(s2.r.kicks.len(), 2);
+        assert_eq!(
+            s2.r.kicks.iter().filter(|k| k.reason == "Immune.").count(),
+            1
+        );
+        assert_eq!(s2.r.kicks[0].reason, "Immune.");
+        assert_ne!(s2.r.kicks[1].reason, "Immune.");
+    }
+
+    #[test]
+    fn f3_possible_readiness_matches_deduped_cast_timeline() {
+        let spell = classes::find_spell_by_cast(19647).unwrap();
+        let mut s = Segment::default();
+        s.me = "Player-0".into();
+        s.r.duration_ms = 30_000;
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert(
+            "Player-0".into(),
+            parse::Player {
+                team: 0,
+                spec: 265,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            "Player-1".into(),
+            parse::Player {
+                team: 1,
+                spec: 257,
+                ..Default::default()
+            },
+        );
+        s.owners
+            .insert("Pet-0-Felhunter".into(), "Player-0".into());
+        // Canonical pet cast at t=1000 followed by duplicate Command Demon alias at t=1200.
+        // Dedup keeps the canonical t=1000 cast, so cd_ms=24_000 is ready at t=25_000
+        // (NOT t=25_200). An enemy cast finishing at t=25_550 has 550 ms >= 500 ms ready window.
+        s.events = vec![
+            Event {
+                at: 1000,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Pet-0-Felhunter".into(),
+                dst: "Player-1".into(),
+                id: 19647,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 1200,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-0".into(),
+                dst: "Player-1".into(),
+                id: 119910,
+                name: "Spell Lock".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 24_500,
+                kind: "SPELL_CAST_START".into(),
+                src: "Player-1".into(),
+                dst: "Player-0".into(),
+                id: 5782,
+                name: "Fear".into(),
+                position: Some(("Player-0".into(), 1.0, 1.0)),
+                ..Default::default()
+            },
+            Event {
+                at: 25_550,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "Player-1".into(),
+                dst: "Player-0".into(),
+                id: 5782,
+                name: "Fear".into(),
+                position: Some(("Player-1".into(), 20.0, 1.0)),
+                ..Default::default()
+            },
+        ];
+        run(&mut s);
+        assert!(s.r.cooldowns.iter().any(|c| c.id == spell.id && c.uses == 1));
+        assert_eq!(s.r.possible.len(), 1);
+        assert_eq!(s.r.possible[0].at_ms, 25_550);
     }
 }
 
@@ -884,14 +1328,19 @@ mod review_tests {
     }
     #[test]
     fn situational_abilities_are_marked_and_never_a_finding() {
-        let mut ids: Vec<u32> = SPELLS
-            .iter()
-            .filter(|d| d.situational)
-            .map(|d| d.id)
-            .collect();
-        ids.sort();
-        assert_eq!(ids, [1543, 5116, 5938, 6770, 19801, 57934]);
-        assert!(SPELLS.iter().any(|d| d.id == 213691 && !d.situational));
+        for id in [1543, 5116, 5938, 6770, 19801, 57934] {
+            assert!(
+                classes::all_spells()
+                    .iter()
+                    .any(|d| d.id == id && d.situational),
+                "spell {id} must be marked situational"
+            );
+        }
+        assert!(
+            classes::all_spells()
+                .iter()
+                .any(|d| d.id == 213691 && !d.situational)
+        );
         // A finding stored before the mark existed is dropped when the round is read.
         let mut r = Round::default();
         for (id, spell) in [(19801, "Tranquilizing Shot"), (213691, "Scatter Shot")] {
@@ -912,10 +1361,15 @@ mod review_tests {
     }
     #[test]
     fn corrected_pvp_catalog() {
-        assert!(!SPELLS.iter().any(|d| matches!(d.id, 236776 | 203155)));
-        assert!(SPELLS.iter().any(|d| d.id == 269513
-            && d.specs == [259, 261]
-            && d.requires == "pvp"
+        assert!(
+            !classes::all_spells()
+                .iter()
+                .any(|d| matches!(d.id, 236776 | 203155))
+        );
+        assert!(classes::all_spells().iter().any(|d| d.id == 269513
+            && d.specs.contains(&259)
+            && d.specs.contains(&261)
+            && d.requires == classes::SpellRequires::Pvp
             && d.cd_ms == 30000));
     }
     #[test]

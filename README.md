@@ -61,8 +61,9 @@ Everything runs locally with SQLite storage and zero external uploads. Keep your
 ### What it covers
 
 - **Automatic log import:** Watches your WoW `Logs` folder without modifying or locking files, importing 2v2 Arena, 3v3 Arena, Solo Shuffle, Rated Battlegrounds, Battleground Blitz, and Unrated Battlegrounds matches.
-- **Match review:** Spec compositions, prioritized coaching findings, interactive timelines, interrupt logs, crowd-control received, cooldown usage, and death recaps.
+- **Match review & Mistakes engine (13 classes / 40 specs):** Covers all 13 Retail Midnight classes and 40 specs (including Demon Hunter Devourer) with prioritized coaching findings, spec compositions, interactive timelines, interrupt logs, crowd-control received, cooldown usage, and death recaps.
 - **Trends:** Win/loss breakdowns by bracket, map, spec, and matchup alongside interrupt discipline, cooldown uptime, and recurring mistake patterns.
+- **1-click match export (`.zip`):** Click **Export .zip** in Match Review (or right-click **Export match (.zip)** on the Matches list) to package only that match slice plus `match_meta.json` into `<data_dir>/exports/<YYYY-MM-DD>_<bracket>_<class>_<spec>.zip`, with a **Show in folder** toast. Share a single match in [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P) (`#log-submissions` private ticket) without uploading huge raw WoW logs.
 
 ## More Nem projects
 

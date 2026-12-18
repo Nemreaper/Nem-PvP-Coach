@@ -1,7 +1,7 @@
 //! Evidence for death review. No actor identifiers leave the current segment.
 use super::*;
+use classes::{DamageKind, DeathSave};
 use parse::{Event, Player, Segment};
-use std::sync::LazyLock;
 
 /// Highest severity first. D1 is immunity, D2 personal mitigation, D3 an ally save.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,70 +36,6 @@ pub struct DeathFinding {
     pub finding: Finding,
 }
 
-#[derive(Deserialize, Default, PartialEq)]
-enum Kind {
-    #[default]
-    Any,
-    Magic,
-    Physical,
-    Direct,
-    Melee,
-    Redirect,
-}
-#[derive(Deserialize)]
-struct Save {
-    rule: DeathRule,
-    specs: Vec<u32>,
-    id: u32,
-    name: String,
-    cd_ms: u32,
-    entries: Vec<u32>,
-    #[serde(default)]
-    kind: Kind,
-    #[serde(default)]
-    pvp: bool,
-    #[serde(default)]
-    exclude: u32,
-    #[serde(default)]
-    modifier: u32,
-    #[serde(default)]
-    adjusted_ms: u32,
-    #[serde(default)]
-    second: u32,
-    #[serde(default)]
-    shared: Vec<u32>,
-    #[serde(default)]
-    reset: u32,
-    #[serde(default)]
-    lock: u32,
-    #[serde(default)]
-    stunned: bool,
-    #[serde(default)]
-    requires_weapon: bool,
-    #[serde(default)]
-    while_silenced: bool,
-    #[serde(default)]
-    replaced_by_pvp: Option<u32>,
-    #[serde(default)]
-    range: u32,
-    #[serde(default)]
-    uncertain: bool,
-    #[serde(default)]
-    reduction: u64,
-}
-#[derive(Deserialize)]
-struct Table {
-    build: String,
-    stuns: Vec<u32>,
-    disarms: Vec<u32>,
-    silences: Vec<u32>,
-    movement_only: Vec<u32>,
-    incapacitated: Vec<u32>,
-    untargetable: Vec<u32>,
-    spells: Vec<Save>,
-}
-static TABLE: LazyLock<Table> =
-    LazyLock::new(|| serde_json::from_str(include_str!("../death-v1.json")).unwrap());
 const REACTION: u32 = 750;
 const POSITION_AGE: u32 = 1500;
 
@@ -125,65 +61,38 @@ fn who(s: &Segment, id: &str) -> Participant {
     }
 }
 
-impl Save {
-    fn known(&self, p: &Player) -> bool {
-        self.specs.contains(&p.spec)
-            && !p.entries.contains(&self.exclude)
-            && !self.replaced_by_pvp.is_some_and(|id| p.pvp.contains(&id))
-            && if self.pvp {
-                p.pvp.contains(&self.id)
-            } else {
-                self.entries.is_empty() || self.entries.iter().any(|e| p.entries.contains(e))
-            }
-    }
-    fn matches(&self, id: u32) -> bool {
-        self.id == id || self.shared.contains(&id)
-    }
-    fn relevant(&self, hit: &Event) -> bool {
-        match self.kind {
-            Kind::Magic => hit.school & 126 != 0 && hit.school & 1 == 0,
-            Kind::Physical => hit.school == 1,
-            Kind::Melee => hit.kind == "SWING_DAMAGE",
-            Kind::Direct => matches!(
-                hit.kind.as_str(),
-                "SWING_DAMAGE" | "RANGE_DAMAGE" | "SPELL_DAMAGE"
-            ),
-            _ => true,
-        }
-    }
-    fn ready(&self, p: &Player, events: &[Event], actor: &str, at: u32) -> bool {
-        let cd = if self.modifier != 0 && p.entries.contains(&self.modifier) {
-            self.adjusted_ms
-        } else {
-            self.cd_ms
-        };
-        let charges = if self.second != 0 && p.entries.contains(&self.second) {
-            2
-        } else {
-            1
-        };
-        let mut recharges = std::collections::VecDeque::<u32>::new();
-        for e in events.iter().filter(|e| e.src == actor && e.cast()) {
-            if self.reset != 0 && e.id == self.reset {
-                if e.at >= at.saturating_sub(REACTION) {
-                    return false;
-                }
-                recharges.clear();
-            }
-            if !self.matches(e.id) {
-                continue;
-            }
+fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: &str, at: u32) -> bool {
+    let cd = if save.modifier != 0 && p.entries.contains(&save.modifier) {
+        save.adjusted_ms
+    } else {
+        save.cd_ms
+    };
+    let charges = if save.second != 0 && p.entries.contains(&save.second) {
+        2
+    } else {
+        1
+    };
+    let mut recharges = std::collections::VecDeque::<u32>::new();
+    for e in events.iter().filter(|e| e.src == actor && e.cast()) {
+        if save.reset != 0 && e.id == save.reset {
             if e.at >= at.saturating_sub(REACTION) {
                 return false;
             }
-            recharges.retain(|t| *t > e.at);
-            if recharges.len() == charges {
-                recharges.pop_front();
-            }
-            recharges.push_back(recharges.back().copied().unwrap_or(e.at).saturating_add(cd));
+            recharges.clear();
         }
-        recharges.len() < charges || recharges[0] <= at.saturating_sub(REACTION)
+        if !save.matches_cast(e.id) {
+            continue;
+        }
+        if e.at >= at.saturating_sub(REACTION) {
+            return false;
+        }
+        recharges.retain(|t| *t > e.at);
+        if recharges.len() == charges {
+            recharges.pop_front();
+        }
+        recharges.push_back(recharges.back().copied().unwrap_or(e.at).saturating_add(cd));
     }
+    recharges.len() < charges || recharges[0] <= at.saturating_sub(REACTION)
 }
 
 // Include effects removed during the last reaction interval. Death cleanup can
@@ -218,21 +127,21 @@ fn distance(events: &[Event], at: u32, actor: &str, target: &str) -> Option<f32>
     Some((a - x).hypot(b - y))
 }
 
-fn blocked(id: u32, save: &Save) -> bool {
-    if TABLE.disarms.contains(&id) {
+fn blocked(id: u32, save: &DeathSave) -> bool {
+    if classes::is_disarm(id) {
         return save.requires_weapon;
     }
-    if TABLE.silences.contains(&id) {
+    if classes::is_silence(id) {
         return !save.while_silenced;
     }
-    TABLE.incapacitated.contains(&id)
-        || (DATA.control.contains(&id)
-            && !TABLE.movement_only.contains(&id)
-            && !(save.stunned && TABLE.stuns.contains(&id)))
+    classes::is_incapacitated(id)
+        || (classes::is_control_aura(id)
+            && !classes::is_movement_only(id)
+            && !(save.stunned && classes::is_stun(id)))
 }
 
 pub(super) fn supported_build() -> &'static str {
-    &TABLE.build
+    SUPPORTED_BUILD
 }
 
 // Some losing teams stop taking actions before every death is recorded.
@@ -312,14 +221,13 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
         let effects = effects(events, at);
         let empty = BTreeSet::new();
         let on_target = effects.get(victim).unwrap_or(&empty);
-        if on_target.iter().any(|id| TABLE.untargetable.contains(id)) {
+        if on_target.iter().any(|id| classes::is_untargetable(*id)) {
             continue;
         }
         let protected = on_target.iter().any(|id| {
-            TABLE
-                .spells
+            classes::all_death_saves()
                 .iter()
-                .any(|d| d.rule == DeathRule::D3 && d.matches(*id) && d.relevant(hit))
+                .any(|d| d.rule == DeathRule::D3 && d.matches_aura(*id) && d.relevant(hit))
         });
         for (actor, p) in &s.players {
             let external = actor != victim;
@@ -329,15 +237,15 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                 continue;
             }
             let on_actor = effects.get(actor.as_str()).unwrap_or(&empty);
-            for save in &TABLE.spells {
+            for save in classes::all_death_saves() {
                 let rule = save.rule;
                 if (rule == DeathRule::D3) != external
                     || !save.known(p)
                     || !save.relevant(hit)
-                    || on_target.contains(&save.lock)
-                    || on_target.iter().any(|id| save.matches(*id))
+                    || (save.lock != 0 && on_target.contains(&save.lock))
+                    || on_target.iter().any(|id| save.matches_aura(*id))
                     || on_actor.iter().any(|id| blocked(*id, save))
-                    || !save.ready(p, events, actor, at)
+                    || !ready(save, p, events, actor, at)
                 {
                     continue;
                 }
@@ -351,7 +259,7 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                         continue;
                     }
                 }
-                let target = if save.kind == Kind::Redirect {
+                let target = if save.kind == DamageKind::Redirect {
                     hit.src.as_str()
                 } else {
                     victim
@@ -412,7 +320,7 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                     actor,
                     victim,
                     spell_id: save.id,
-                    spell: save.name.clone(),
+                    spell: save.name.into(),
                     lethal_source: hit.name.clone(),
                     distance_yd,
                     finding: Finding {

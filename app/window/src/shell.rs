@@ -1,8 +1,9 @@
 //! The window frame: top bar and tabs, imports and news, keyboard, banners.
 use crate::{
     APP_NAME,
-    app::{App, Folder, News, Page},
+    app::{App, Folder, News, Page, Toast, ToastKind},
     draw::*,
+    export::{self, ExportOutcome},
     logger_addon::{self, AddonStatus},
     theme::*,
     updater::{self, UpdateStatus},
@@ -38,6 +39,7 @@ impl App {
             self.folder = Folder::Unknown;
             self.error = None;
             self.worker_seen = false;
+            self.export_source_cache = None;
             let _ = self.worker.tx.send(Cmd::SetLogs(logs));
         }
     }
@@ -45,6 +47,7 @@ impl App {
     pub fn refresh(&mut self) {
         self.status = "Checking for new matches…".into();
         self.manual_refresh = true;
+        self.export_source_cache = None;
         let _ = self.worker.tx.send(Cmd::Refresh);
     }
 
@@ -53,6 +56,7 @@ impl App {
         self.report = Default::default();
         self.sel = None;
         self.snapshot = None;
+        self.export_source_cache = None;
         self.news = None;
         let _ = self.worker.tx.send(Cmd::Reset);
     }
@@ -435,28 +439,76 @@ impl App {
         }
     }
 
-    /// Short confirmations, such as "No new matches".
+    /// Short confirmations, such as "No new matches" and match export notifications.
     fn toast(&mut self, ctx: &egui::Context, now: f64) {
-        let Some((text, at)) = self.toast.clone() else {
+        let Some(toast) = self.toast.clone() else {
             return;
         };
-        if now - at > 6.0 {
+        if now - toast.since > toast.duration {
             self.toast = None;
             return;
         }
+        let border = match toast.kind {
+            ToastKind::Info => BORDER_HI,
+            ToastKind::Success => WIN_BORDER,
+            ToastKind::Warning => GOLD,
+        };
+        let font = match toast.kind {
+            ToastKind::Info => semi(14.0),
+            ToastKind::Success | ToastKind::Warning => semi(13.5),
+        };
+        let mut reveal: Option<std::path::PathBuf> = None;
         egui::Area::new(egui::Id::unique("toast"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -16.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(SURFACE2)
-                    .stroke(Stroke::new(1.0, BORDER_HI))
+                    .stroke(Stroke::new(1.0, border))
                     .corner_radius(6)
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(text).font(semi(14.0)).color(INK));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if toast.kind == ToastKind::Warning {
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                ui.painter().circle_filled(dot_rect.center(), 4.0, GOLD);
+                            }
+                            ui.label(RichText::new(&toast.text).font(font).color(INK));
+                            if let Some(path) = &toast.reveal_path {
+                                ui.add_space(4.0);
+                                let g = ui.painter().layout_no_wrap(
+                                    "Show in folder".into(),
+                                    semi(13.0),
+                                    ORANGE_HI,
+                                );
+                                let btn_size = vec2(g.size().x + 14.0, g.size().y + 6.0);
+                                let (btn_rect, btn_resp) =
+                                    ui.allocate_exact_size(btn_size, Sense::click());
+                                let btn_resp =
+                                    btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if btn_resp.hovered() {
+                                    ui.painter().rect_filled(btn_rect, 4.0, ORANGE_BG);
+                                }
+                                ui.painter().galley(
+                                    pos2(
+                                        btn_rect.left() + 7.0,
+                                        btn_rect.center().y - g.size().y / 2.0,
+                                    ),
+                                    g,
+                                    ORANGE_HI,
+                                );
+                                if btn_resp.clicked() {
+                                    reveal = Some(path.clone());
+                                }
+                            }
+                        });
                     });
             });
+        if let Some(path) = reveal {
+            export::reveal_in_folder(&path);
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
@@ -478,7 +530,7 @@ impl App {
         let m = &matches[i];
         if latest != Some(i) {
             let (day, _, time) = date_parts(&m.date);
-            self.toast = Some((
+            self.toast = Some(Toast::info(
                 format!("Older match updated: {} · {day} {time}", m.map),
                 now,
             ));
@@ -546,6 +598,40 @@ impl App {
 
     pub(crate) fn poll(&mut self, now: f64) {
         self.updater.poll();
+        while let Ok(outcome) = self.export_rx.try_recv() {
+            match outcome {
+                ExportOutcome::Exported {
+                    match_id,
+                    path,
+                    file_name,
+                    size_bytes,
+                } => {
+                    self.exporting.remove(&match_id);
+                    self.export_source_cache = Some((match_id, true));
+                    let kb = export::format_kb(size_bytes);
+                    self.toast = Some(Toast::export_success(
+                        format!("Exported {file_name} ({kb} KB)"),
+                        now,
+                        path,
+                    ));
+                }
+                ExportOutcome::MissingLog { match_id } => {
+                    self.exporting.remove(&match_id);
+                    self.export_source_cache = Some((match_id, false));
+                    self.toast = Some(Toast::export_warning(
+                        "Can't export: original WoW combat log file was moved or deleted.",
+                        now,
+                    ));
+                }
+                ExportOutcome::Failed { match_id, message } => {
+                    self.exporting.remove(&match_id);
+                    self.toast = Some(Toast::export_warning(
+                        format!("Can't export: {message}"),
+                        now,
+                    ));
+                }
+            }
+        }
         while let Ok(msg) = self.worker.rx.try_recv() {
             self.worker_seen = true;
             match msg {
@@ -579,10 +665,11 @@ impl App {
                     }
                     // A round still being written has new lines to read.
                     self.snapshot = None;
+                    self.export_source_cache = None;
                     self.status = watching(files);
                     let told = !first && self.announce(&changed, prev.as_deref(), now);
                     if !told && self.manual_refresh {
-                        self.toast = Some(("No new matches".into(), now));
+                        self.toast = Some(Toast::info("No new matches", now));
                     }
                     self.manual_refresh = false;
                     self.apply_args();
@@ -591,9 +678,10 @@ impl App {
                     self.folder = Folder::Ok;
                     self.log_files = files;
                     self.importing = None;
+                    self.export_source_cache = None;
                     self.status = watching(files);
                     if self.manual_refresh {
-                        self.toast = Some(("No new matches".into(), now));
+                        self.toast = Some(Toast::info("No new matches", now));
                     }
                     self.manual_refresh = false;
                 }
@@ -1526,7 +1614,7 @@ mod tests {
             }
         );
         assert_eq!(
-            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            app.toast.as_ref().map(|t| t.text.as_str()),
             Some("Installed. Type /reload if WoW is already open.")
         );
         app.page = Page::Matches;
