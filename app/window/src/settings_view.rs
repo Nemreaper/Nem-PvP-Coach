@@ -363,13 +363,7 @@ fn data(app: &mut App, ui: &mut Ui) {
                 .font(body(13.5))
                 .color(INK2),
         );
-        let busy = matches!(
-            app.updater.status,
-            UpdateStatus::Checking { .. }
-                | UpdateStatus::Downloading { .. }
-                | UpdateStatus::Verifying { .. }
-                | UpdateStatus::Applying { .. }
-        );
+        let busy = matches!(app.updater.status, UpdateStatus::Checking { .. });
         let mut check_clicked = false;
         let mut open_drawer = false;
         ui.horizontal_wrapped(|ui| {
@@ -426,37 +420,7 @@ fn data(app: &mut App, ui: &mut Ui) {
                         open_drawer = true;
                     }
                 }
-                UpdateStatus::Downloading { .. } => {
-                    ui.label(
-                        RichText::new(updater::STATUS_DOWNLOADING)
-                            .font(body(13.0))
-                            .color(ORANGE_HI),
-                    );
-                }
-                UpdateStatus::Verifying { .. } => {
-                    ui.label(
-                        RichText::new(updater::STATUS_VERIFYING)
-                            .font(body(13.0))
-                            .color(ORANGE_HI),
-                    );
-                }
-                UpdateStatus::Applying { version } => {
-                    ui.label(
-                        RichText::new(updater::label_updating_restarting(version))
-                            .font(body(13.0))
-                            .color(WIN),
-                    );
-                }
-                UpdateStatus::Cancelled { .. } => {
-                    ui.label(
-                        RichText::new(updater::STATUS_CANCELLED)
-                            .font(body(13.0))
-                            .color(INK2),
-                    );
-                }
-                UpdateStatus::Idle
-                | UpdateStatus::MacFinderFallback { .. }
-                | UpdateStatus::Error { .. } => {
+                UpdateStatus::Idle | UpdateStatus::Error { .. } => {
                     ui.label(
                         RichText::new(format!("v{}", updater::CURRENT_VERSION))
                             .font(mono(12.5))

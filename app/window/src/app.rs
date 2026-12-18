@@ -212,7 +212,6 @@ impl App {
         );
         let updater = Updater::spawn(
             cc.egui_ctx.clone(),
-            data.clone(),
             !cfg!(test) && args.shot.is_none(),
         );
         let mut app = Self {
