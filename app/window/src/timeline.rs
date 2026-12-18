@@ -84,6 +84,39 @@ fn draw(p: &egui::Painter, c: egui::Pos2, shape: Shape_, on: bool) {
     }
 }
 
+/// Concise 5-second effective-damage summary for the owner's death marker tooltip.
+/// Prefers structured `Death` damage (overkill removed), falling back to a recap finding.
+fn death_summary(r: &Round, d: &engine::Death) -> Option<String> {
+    if let Some((source, n)) = d
+        .damage
+        .iter()
+        .map(|(source, n)| {
+            (
+                source.as_str(),
+                n.saturating_sub(*d.overkill.get(source).unwrap_or(&0)),
+            )
+        })
+        .filter(|(_, n)| *n > 0)
+        .max_by_key(|(_, n)| *n)
+    {
+        return Some(format!(
+            "{source} dealt {} in your last five seconds.",
+            fmt_k(n)
+        ));
+    }
+    r.findings.iter().find_map(|f| short_death_recap(&f.fact))
+}
+
+fn short_death_recap(fact: &str) -> Option<String> {
+    let (head, _) = fact.split_once(" effective damage in the last five seconds.")?;
+    let (source, n) = head.rsplit_once(" dealt ")?;
+    let n: u64 = n.parse().ok().filter(|&n| n > 0)?;
+    Some(format!(
+        "{source} dealt {} in your last five seconds.",
+        fmt_k(n)
+    ))
+}
+
 fn rows(r: &Round, mistakes: &[Mistake]) -> [Vec<Marker>; 3] {
     let mut kicks = vec![];
     for k in &r.kicks {
@@ -142,11 +175,15 @@ fn rows(r: &Round, mistakes: &[Mistake]) -> [Vec<Marker>; 3] {
         .collect();
     let won = r.result == Outcome::Win;
     if let Some(d) = &r.death {
+        let tip = match death_summary(r, d) {
+            Some(summary) => format!("{} You died\n{summary}", clock(d.at_ms)),
+            None => format!("{} You died", clock(d.at_ms)),
+        };
         end.push(Marker {
             at_ms: d.at_ms,
             shape: Shape_::End(false),
             weight: 0,
-            tip: format!("{} You died", clock(d.at_ms)),
+            tip,
             pick: None,
         });
     } else if r.complete {
@@ -473,5 +510,126 @@ mod tests {
         assert_eq!((kicks[0].at_ms, kicks[0].shape), (35_000, Shape_::Landed));
         assert!(matches!(kicks[1].shape, Shape_::Flag(Cat::Interrupt)));
         assert_eq!(kicks[1].pick, Some(list[0].key()));
+    }
+
+    #[test]
+    fn unpreventable_death_adds_only_death_marker_not_survival_mistake_flag() {
+        let r = Round {
+            duration_ms: 95_000,
+            death: Some(engine::Death {
+                at_ms: 92_000,
+                damage: std::collections::BTreeMap::from([
+                    ("Marksmanship Hunter · Aimed Shot".into(), 280_000),
+                    ("Marksmanship Hunter · Rapid Fire".into(), 90_000),
+                ]),
+                overkill: std::collections::BTreeMap::from([(
+                    "Marksmanship Hunter · Aimed Shot".into(),
+                    30_000,
+                )]),
+                ..Default::default()
+            }),
+            findings: vec![engine::Finding {
+                round: 1,
+                at_ms: 92_000,
+                fact: "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.".into(),
+                confidence: "Medium".into(),
+                tip: String::new(),
+            }],
+            ..Default::default()
+        };
+        let list = crate::model::mistakes(&r, false);
+        assert!(list.is_empty());
+        assert!(engine::actionable_mistakes(&r).is_empty());
+        let [_, _, end] = rows(&r, &list);
+        assert_eq!(end.len(), 1);
+        assert_eq!((end[0].at_ms, end[0].shape), (92_000, Shape_::End(false)));
+        assert_eq!(end[0].pick, None);
+        assert_eq!(
+            end[0].tip,
+            "1:32 You died\nMarksmanship Hunter · Aimed Shot dealt 250.0k in your last five seconds."
+        );
+
+        let finding_only = Round {
+            death: Some(engine::Death {
+                at_ms: 92_000,
+                ..Default::default()
+            }),
+            ..r
+        };
+        let [_, _, end_fallback] = rows(&finding_only, &[]);
+        assert_eq!(
+            end_fallback[0].tip,
+            "1:32 You died\nMarksmanship Hunter · Aimed Shot dealt 250.0k in your last five seconds."
+        );
+    }
+
+    #[test]
+    fn preventable_death_keeps_survival_flag_and_damage_summary_on_hover() {
+        let owner = engine::Participant {
+            side: engine::Side::Owner,
+            slot: 1,
+            spec: engine::Spec {
+                id: 256,
+                class: "Priest".into(),
+                name: "Discipline".into(),
+            },
+        };
+        let r = Round {
+            duration_ms: 95_000,
+            death: Some(engine::Death {
+                at_ms: 92_000,
+                damage: std::collections::BTreeMap::from([(
+                    "Marksmanship Hunter · Aimed Shot".into(),
+                    250_000,
+                )]),
+                ..Default::default()
+            }),
+            death_findings: vec![engine::DeathFinding {
+                rule: engine::DeathRule::D2,
+                actor: owner.clone(),
+                victim: owner,
+                spell_id: 33206,
+                spell: "Pain Suppression".into(),
+                lethal_source: "Aimed Shot".into(),
+                distance_yd: None,
+                finding: engine::Finding {
+                    round: 1,
+                    at_ms: 92_000,
+                    fact: "Pain Suppression was estimated ready for you when you died after Aimed Shot.".into(),
+                    tip: "Check whether Pain Suppression could have covered the final Aimed Shot hit.".into(),
+                    confidence: "High".into(),
+                },
+            }],
+            findings: vec![engine::Finding {
+                round: 1,
+                at_ms: 92_000,
+                fact: "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.".into(),
+                confidence: "Medium".into(),
+                tip: String::new(),
+            }],
+            ..Default::default()
+        };
+        let list = crate::model::mistakes(&r, false);
+        assert_eq!(list.len(), 1);
+        let [_, _, end] = rows(&r, &list);
+        let groups = cluster(end, 0);
+        assert_eq!(groups.len(), 1);
+        let m = lead(&groups[0]);
+        assert_eq!((m.at_ms, m.shape), (92_000, Shape_::Flag(Cat::Survival)));
+        assert_eq!(m.pick, Some(list[0].key()));
+        let hover_tip = groups[0]
+            .iter()
+            .map(|g| g.tip.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(hover_tip.contains("1:32 You died"), "{hover_tip}");
+        assert!(
+            hover_tip.contains("Marksmanship Hunter · Aimed Shot dealt 250.0k in your last five seconds."),
+            "{hover_tip}"
+        );
+        assert!(
+            hover_tip.contains("Pain Suppression was estimated ready for you when you died after Aimed Shot."),
+            "{hover_tip}"
+        );
     }
 }

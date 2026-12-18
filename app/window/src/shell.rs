@@ -854,6 +854,13 @@ impl App {
                             .font(body(12.5))
                             .color(INK2),
                         );
+                        ui.label(
+                            RichText::new(
+                                "Already logging PvP with Archon, WarcraftLogs, or another addon? Click Skip.",
+                            )
+                            .font(body(12.0))
+                            .color(INK2),
+                        );
                         if let Some(p) = &path_note {
                             ui.label(RichText::new(p).font(mono(12.0)).color(MUTED));
                         }
@@ -1600,6 +1607,12 @@ mod tests {
         frame(&mut app, &ctx, size);
         let matches_seen = frame(&mut app, &ctx, size);
         assert!(matches_seen.contains("Auto-log PvP matches"), "{matches_seen}");
+        assert!(
+            matches_seen.contains(
+                "Already logging PvP with Archon, WarcraftLogs, or another addon? Click Skip."
+            ),
+            "{matches_seen}"
+        );
         app.page = Page::Settings;
         frame(&mut app, &ctx, size);
         let settings_seen = frame(&mut app, &ctx, size);
@@ -1916,6 +1929,19 @@ mod tests {
                     "{name} at {size:?} expanded to {h:.1}px!"
                 );
             }
+
+            // Onboarding banner renders the exact verbatim skip-clarity copy cleanly at both sizes.
+            app.page = Page::Matches;
+            app.logger_status = AddonStatus::NotInstalled;
+            app.addons_dir = Some(dir.join("Interface/AddOns"));
+            frame(&mut app, &ctx, size);
+            let onb_text = frame(&mut app, &ctx, size);
+            assert!(
+                onb_text.contains(
+                    "Already logging PvP with Archon, WarcraftLogs, or another addon? Click Skip."
+                ),
+                "missing verbatim skip-clarity line at {size:?}: {onb_text}"
+            );
         }
 
         // Verify glyph coverage via egui Fonts for all non-ASCII chars used in UI across all 5 font families.
@@ -1937,6 +1963,148 @@ mod tests {
                 }
             }
         });
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpreventable_death_is_excluded_from_mistakes_and_filter_but_kept_in_deaths() {
+        use engine::{Death, DeathFinding, DeathRule, Finding, Participant, Side, Spec};
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!("mc-death-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        let priest = Spec {
+            id: 256,
+            class: "Priest".into(),
+            name: "Discipline".into(),
+        };
+        let recap = Finding {
+            round: 1,
+            at_ms: 92_000,
+            fact: "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.".into(),
+            tip: "Check the timing of Aimed Shot from the Hunter against your last defensive.".into(),
+            confidence: "Medium".into(),
+        };
+        let unpreventable_round = Round {
+            id: "r-unprev".into(),
+            date: "12/17/2026 12:00:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            duration_ms: 95_000,
+            complete: true,
+            result: Outcome::Loss,
+            own: priest.clone(),
+            death: Some(Death {
+                at_ms: 92_000,
+                damage: BTreeMap::from([("Marksmanship Hunter · Aimed Shot".into(), 250_000)]),
+                ..Default::default()
+            }),
+            findings: vec![recap.clone()],
+            ..Default::default()
+        };
+        let owner = Participant {
+            side: Side::Owner,
+            slot: 1,
+            spec: priest.clone(),
+        };
+        let preventable_round = Round {
+            id: "r-prev".into(),
+            death_findings: vec![DeathFinding {
+                rule: DeathRule::D2,
+                actor: owner.clone(),
+                victim: owner,
+                spell_id: 33206,
+                spell: "Pain Suppression".into(),
+                lethal_source: "Aimed Shot".into(),
+                distance_yd: None,
+                finding: Finding {
+                    round: 1,
+                    at_ms: 92_000,
+                    fact: "Pain Suppression was estimated ready for you when you died after Aimed Shot.".into(),
+                    tip: "Check whether Pain Suppression could have covered the final Aimed Shot hit.".into(),
+                    confidence: "High".into(),
+                },
+            }],
+            ..unpreventable_round.clone()
+        };
+
+        app.report.matches = vec![
+            Match {
+                id: "m-unprev".into(),
+                date: "12/17/2026 12:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: priest.clone(),
+                duration_ms: 95_000,
+                complete: true,
+                result: Outcome::Loss,
+                rounds: vec![unpreventable_round],
+                findings: vec![recap.clone()],
+                ..Default::default()
+            },
+            Match {
+                id: "m-prev".into(),
+                date: "12/17/2026 12:10:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Mugambala".into(),
+                own: priest,
+                duration_ms: 95_000,
+                complete: true,
+                result: Outcome::Loss,
+                rounds: vec![preventable_round],
+                findings: vec![recap],
+                ..Default::default()
+            },
+        ];
+
+        // "Has Mistakes" filter excludes the unpreventable death match and keeps the preventable one.
+        app.filters.mistakes_only = true;
+        assert_eq!(app.visible(), vec![1]);
+        app.filters.mistakes_only = false;
+
+        // Open the unpreventable death match in Review: Mistakes tab is clean, Deaths tab shows damage recap.
+        let size = egui::vec2(1280.0, 800.0);
+        app.open(0);
+        app.tab = ReviewTab::Mistakes;
+        frame(&mut app, &ctx, size);
+        let mistakes_txt = frame(&mut app, &ctx, size);
+        assert!(
+            mistakes_txt.contains("Clean round. No mistakes flagged."),
+            "{mistakes_txt}"
+        );
+        assert!(
+            !mistakes_txt.contains("Aimed Shot"),
+            "killing-blow damage must not appear on Mistakes tab: {mistakes_txt}"
+        );
+
+        app.tab = ReviewTab::Deaths;
+        frame(&mut app, &ctx, size);
+        let deaths_txt = frame(&mut app, &ctx, size);
+        assert!(deaths_txt.contains("You died at"), "{deaths_txt}");
+        assert!(
+            deaths_txt.contains("Marksmanship Hunter · Aimed Shot") && deaths_txt.contains("250.0k"),
+            "{deaths_txt}"
+        );
+
+        // Open the preventable death match in Review: Mistakes tab shows Pain Suppression CRITICAL SURVIVAL card.
+        app.open(1);
+        app.tab = ReviewTab::Mistakes;
+        frame(&mut app, &ctx, size);
+        let prev_txt = frame(&mut app, &ctx, size);
+        assert!(prev_txt.contains("SURVIVAL") && prev_txt.contains("CRITICAL"), "{prev_txt}");
+        assert!(prev_txt.contains("Pain Suppression"), "{prev_txt}");
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

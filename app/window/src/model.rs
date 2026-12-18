@@ -121,6 +121,11 @@ fn summary(fact: &str) -> bool {
     fact.contains(" kicks interrupted a cast")
 }
 
+/// Plain 5-second killing-blow damage recaps are summaries shown in Deaths, not mistakes.
+fn death_recap(fact: &str) -> bool {
+    fact.contains(" effective damage in the last five seconds.")
+}
+
 /// One kick that interrupted nothing.
 fn missed(k: &Kick, tip: String) -> Mistake {
     let short = kick_short(&k.reason, false);
@@ -182,11 +187,6 @@ fn mistake(r: &Round, f: &Finding, death: Option<&DeathFinding>) -> Mistake {
         .find(|k| !k.landed && k.at_ms == f.at_ms && f.fact.contains(&k.spell))
     {
         out = missed(k, f.tip.clone());
-    } else if f.fact.contains("damage") {
-        out.cat = Cat::Survival;
-        out.impact = Impact::Critical;
-        out.tag = "DEATH".into();
-        out.text = short_death(&f.fact);
     } else if f.fact.contains("Medallion") {
         out.cat = Cat::Trinket;
         out.tag = "TRINKET".into();
@@ -207,6 +207,8 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact);
         // Medallion findings without a tip only state that it was used.
         let bare = f.fact.contains("Medallion") && f.tip.is_empty();
+        // Plain death damage recaps are summaries, not preventable mistakes.
+        let recap = death_recap(&f.fact);
         if summary(&f.fact) {
             // Flag each miss the engine gave no finding of its own, once.
             if !filler(&f.fact) {
@@ -219,7 +221,7 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
                     }
                 }
             }
-        } else if !listed && !bare {
+        } else if !listed && !bare && !recap {
             out.push(mistake(r, f, None));
         }
     }
@@ -262,31 +264,95 @@ pub fn kind(m: &Mistake) -> String {
     }
 }
 
-/// The engine's death sentence with a short number. How damage is counted is explained
-/// once, on the Deaths tab. Any other wording is left as it is.
-fn short_death(fact: &str) -> String {
-    let parts = fact
-        .split_once(" effective damage in the last five seconds.")
-        .and_then(|(head, _)| head.rsplit_once(" dealt "));
-    match parts.and_then(|(source, n)| Some((source, n.parse().ok()?))) {
-        Some((source, n)) => format!("{source} dealt {} in your last five seconds.", fmt_k(n)),
-        None => fact.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine::{Death, DeathRule, Participant, Spec};
+    use std::collections::BTreeMap;
 
     #[test]
-    fn the_death_sentence_is_shortened() {
-        assert_eq!(
-            short_death(
-                "Frost Mage · Shatter dealt 162857 effective damage in the last five seconds. Absorbed damage and overkill are excluded."
-            ),
-            "Frost Mage · Shatter dealt 162.9k in your last five seconds."
+    fn unpreventable_death_is_not_a_mistake() {
+        let r = Round {
+            death: Some(Death {
+                at_ms: 92_000,
+                damage: BTreeMap::from([("Marksmanship Hunter · Aimed Shot".into(), 250_000)]),
+                ..Default::default()
+            }),
+            findings: vec![finding(
+                92_000,
+                "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.",
+            )],
+            ..Default::default()
+        };
+        assert!(
+            mistakes(&r, false).is_empty(),
+            "plain 5s killing-blow recap must not appear in Mistakes"
         );
-        assert_eq!(short_death("Took damage."), "Took damage.");
+        assert_eq!(
+            mistakes(&r, false).len(),
+            engine::actionable_mistakes(&r).len(),
+            "window mistakes must match engine::actionable_mistakes (0)"
+        );
+        let m = Match {
+            rounds: vec![r],
+            ..Default::default()
+        };
+        assert_eq!(count(&m), 0, "unpreventable death must not trip Has Mistakes");
+    }
+
+    #[test]
+    fn preventable_death_stays_critical_survival_mistake() {
+        let owner = Participant {
+            side: Side::Owner,
+            slot: 1,
+            spec: Spec {
+                id: 256,
+                class: "Priest".into(),
+                name: "Discipline".into(),
+            },
+        };
+        let death_finding = DeathFinding {
+            rule: DeathRule::D2,
+            actor: owner.clone(),
+            victim: owner,
+            spell_id: 33206,
+            spell: "Pain Suppression".into(),
+            lethal_source: "Aimed Shot".into(),
+            distance_yd: None,
+            finding: Finding {
+                round: 1,
+                at_ms: 92_000,
+                fact: "Pain Suppression was estimated ready for you when you died after Aimed Shot."
+                    .into(),
+                tip: "Check whether Pain Suppression could have covered the final Aimed Shot hit."
+                    .into(),
+                confidence: "High".into(),
+            },
+        };
+        let r = Round {
+            death: Some(Death {
+                at_ms: 92_000,
+                damage: BTreeMap::from([("Marksmanship Hunter · Aimed Shot".into(), 250_000)]),
+                ..Default::default()
+            }),
+            death_findings: vec![death_finding],
+            findings: vec![finding(
+                92_000,
+                "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.",
+            )],
+            ..Default::default()
+        };
+        let list = mistakes(&r, false);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].cat, list[0].impact), (Cat::Survival, Impact::Critical));
+        assert_eq!(list[0].spell.as_deref(), Some("Pain Suppression"));
+        assert_eq!(list[0].tag, "PAIN SUPPRESSION READY");
+        assert_eq!(list.len(), engine::actionable_mistakes(&r).len());
+        let m = Match {
+            rounds: vec![r],
+            ..Default::default()
+        };
+        assert_eq!(count(&m), 1);
     }
 
     fn finding(at_ms: u32, fact: &str) -> Finding {
