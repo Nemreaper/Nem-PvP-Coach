@@ -729,7 +729,7 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         modifier: 102603,
         adjusted_ms: 42_000,
         stunned: true,
-        reduction: 20,
+        reduction: 35,
         ..DeathSave::DEFAULT
     },
     DeathSave {

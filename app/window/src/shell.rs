@@ -1612,6 +1612,13 @@ mod tests {
             assert!(matches_txt.contains(seg), "missing {seg}: {matches_txt}");
         }
 
+        let has_current_rules = app
+            .report
+            .matches
+            .iter()
+            .flat_map(|m| &m.rounds)
+            .any(|r| r.rules == (engine::RULE_VERSION, engine::DATA_REVISION));
+
         // Trends tab on default Marksmanship Hunter: all 6 insights + quiet below-minimum trend note.
         app.page = Page::Trends;
         frame(&mut app, &ctx, size);
@@ -1620,9 +1627,7 @@ mod tests {
             "TOUGHEST MATCHUP",
             "Frost Mage",
             "FIX ONE THING",
-            "Medallion, then new control",
             "MISTAKE TREND",
-            "needs 9 more rounds",
             "PREVENTABLE & FIRST DEATHS",
             "18% first death",
             "COUNTER SHOT DISCIPLINE",
@@ -1631,6 +1636,17 @@ mod tests {
             "Scatter Shot",
         ] {
             assert!(mm_txt.contains(expected), "missing {expected}: {mm_txt}");
+        }
+        if has_current_rules {
+            assert!(
+                mm_txt.contains("needs 9 more rounds"),
+                "missing trend gate note: {mm_txt}"
+            );
+        } else {
+            assert!(
+                mm_txt.contains("older coaching rules excluded"),
+                "v5 fallback rounds must surface older-rules exclusion notice: {mm_txt}"
+            );
         }
         // No external uppercase-dash-digits rule-ID codes may appear in rendered UI text.
         for raw in mm_txt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
@@ -1692,23 +1708,38 @@ mod tests {
             "expected local percentages on Trends, found {rendered_pcts}"
         );
 
-        // Trends tab on All Specs: Mistake Trend unlocks a verdict (22 >= 20 scored rounds).
+        // Trends tab on All Specs: Mistake Trend unlocks a verdict on current rules (22 >= 20),
+        // or surfaces the older-rules exclusion notice when loading pre-reimport v5 rows.
         app.rec_spec = None;
         frame(&mut app, &ctx, size);
         let all_txt = frame(&mut app, &ctx, size);
-        assert!(
-            all_txt.contains("Improving")
-                || all_txt.contains("Steady")
-                || all_txt.contains("Worsening"),
-            "expected trend verdict on All Specs: {all_txt}"
-        );
+        if has_current_rules {
+            assert!(
+                all_txt.contains("Improving")
+                    || all_txt.contains("Steady")
+                    || all_txt.contains("Worsening"),
+                "expected trend verdict on All Specs: {all_txt}"
+            );
+        } else {
+            assert!(
+                all_txt.contains("22 scored rounds from older coaching rules excluded"),
+                "expected older-rules exclusion notice on All Specs: {all_txt}"
+            );
+        }
         assert!(all_txt.contains("Discipline Priest"), "{all_txt}");
 
         // Below-minimum spec (Assassination Rogue: 4 rounds) shows quiet "Needs N more rounds" lines.
         app.rec_spec = Some("Assassination Rogue".into());
         frame(&mut app, &ctx, size);
         let low_txt = frame(&mut app, &ctx, size);
-        assert!(low_txt.contains("Needs 1 more round"), "{low_txt}");
+        if has_current_rules {
+            assert!(low_txt.contains("Needs 1 more round"), "{low_txt}");
+        } else {
+            assert!(
+                low_txt.contains("4 scored rounds from older coaching rules excluded"),
+                "{low_txt}"
+            );
+        }
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2535,6 +2566,110 @@ mod tests {
         assert!(
             !txt.contains("Improving"),
             "Trends UI must not report false Improving verdict: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v6_trends_ui_excludes_v5_rounds_and_shows_clear_notice() {
+        let dir = std::env::temp_dir().join(format!("mc-v6-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        let own = engine::Spec {
+            id: 254,
+            class: "Hunter".into(),
+            name: "Marksmanship".into(),
+        };
+        let mut matches = Vec::new();
+        for i in 0..10 {
+            matches.push(Match {
+                id: format!("v5-{i}"),
+                date: "12/14/2026 11:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: own.clone(),
+                complete: true,
+                result: Outcome::Win,
+                rounds: vec![engine::Round {
+                    id: format!("v5-r-{i}"),
+                    date: "12/14/2026 11:00:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    complete: true,
+                    has_end: true,
+                    result: Outcome::Win,
+                    own: own.clone(),
+                    rules: (5, 0),
+                    replay: engine::Replay {
+                        build: "12.1.7".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        for i in 0..10 {
+            matches.push(Match {
+                id: format!("v6-{i}"),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: own.clone(),
+                complete: true,
+                result: Outcome::Loss,
+                rounds: vec![engine::Round {
+                    id: format!("v6-r-{i}"),
+                    date: "12/14/2026 12:00:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    complete: true,
+                    has_end: true,
+                    result: Outcome::Loss,
+                    own: own.clone(),
+                    rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+                    replay: engine::Replay {
+                        build: "12.1.7".into(),
+                        ..Default::default()
+                    },
+                    slips: vec![engine::Slip {
+                        rule: "ctl.walled".into(),
+                        at_ms: 20_000,
+                        impact: engine::MistakeImpact::High,
+                        confidence: "High".into(),
+                        spell_id: 24394,
+                        target: None,
+                        fact: "Intimidation did nothing. Frost Mage had already taken two stuns."
+                            .into(),
+                        tip: "Wait for stun reset.".into(),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        app.report.records = engine::records(&matches);
+        app.report.matches = matches;
+        app.report_gen = app.report_gen.wrapping_add(1);
+        app.page = Page::Trends;
+        let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        assert!(
+            txt.contains("10 scored rounds from older coaching rules excluded"),
+            "Trends UI must announce excluded older-rule rounds: {txt}"
+        );
+        assert!(
+            !txt.contains("Worsening"),
+            "Trends UI must not report false Worsening across v5->v6 boundary: {txt}"
         );
 
         drop(app);

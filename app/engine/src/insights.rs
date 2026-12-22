@@ -90,6 +90,8 @@ pub struct HabitInsight {
     pub scored_rounds: usize,
     #[serde(default)]
     pub unsupported_rounds: usize,
+    #[serde(default)]
+    pub older_rule_rounds: usize,
     pub distinct_matches: usize,
     /// Highest impact-weighted habit with >= 2 distinct matches and >= 2 occurrences.
     pub top: Option<HabitRow>,
@@ -112,6 +114,8 @@ pub struct TrendInsight {
     pub scored_rounds: usize,
     #[serde(default)]
     pub unsupported_rounds: usize,
+    #[serde(default)]
+    pub older_rule_rounds: usize,
     pub total_mistakes: usize,
     /// Shown from 5 scored rounds.
     pub overall_rate: Option<f64>,
@@ -333,7 +337,8 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
     }
     let mut emitted_kicks = vec![false; r.kicks.len()];
     for f in &r.findings {
-        let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact);
+        let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact)
+            || r.slips.iter().any(|sl| sl.fact == f.fact);
         if listed || kick_summary(&f.fact) {
             continue;
         }
@@ -386,7 +391,22 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
             out.push(missed_kick_mistake(k));
         }
     }
+    for sl in &r.slips {
+        let kind = slip_title(&sl.rule)
+            .map(str::to_string)
+            .unwrap_or_else(|| sl.rule.clone());
+        out.push(ActionableMistake {
+            at_ms: sl.at_ms,
+            kind,
+            impact: sl.impact,
+            example: sl.fact.clone(),
+        });
+    }
     out
+}
+
+fn has_current_rules(r: &Round) -> bool {
+    r.rules == (0, 0) || r.rules == (RULE_VERSION, DATA_REVISION)
 }
 
 fn lethal_enemy_spec(r: &Round, d: &Death) -> Option<(String, u64)> {
@@ -475,10 +495,12 @@ pub fn insights<M: Borrow<Match>>(
     let mut matches_with_scored: BTreeSet<String> = BTreeSet::new();
     let mut supported_scored_rounds = 0usize;
     let mut unsupported_habit_rounds = 0usize;
+    let mut older_rule_habit_rounds = 0usize;
 
     // --- I3: Mistake Trend ---
     let mut scored_mistake_counts: Vec<usize> = Vec::new();
     let mut unsupported_trend_rounds = 0usize;
+    let mut older_rule_trend_rounds = 0usize;
 
     // --- I4: Toughest Matchup (by Enemy Spec) ---
     struct SpecAcc {
@@ -575,9 +597,15 @@ pub fn insights<M: Borrow<Match>>(
                 continue;
             }
 
-            // I2 & I3: actionable mistakes per scored round (supported build only so unsupported
-            // builds with disabled death/cooldown rules cannot distort habits or trend verdicts).
-            if r.replay.build == SUPPORTED_BUILD {
+            // I2 & I3: actionable mistakes per scored round (supported build + current rules only
+            // so unsupported builds or legacy rule versions cannot distort habits or trend verdicts).
+            if r.replay.build != SUPPORTED_BUILD {
+                unsupported_habit_rounds += 1;
+                unsupported_trend_rounds += 1;
+            } else if !has_current_rules(r) {
+                older_rule_habit_rounds += 1;
+                older_rule_trend_rounds += 1;
+            } else {
                 supported_scored_rounds += 1;
                 matches_with_scored.insert(m.id.clone());
                 let mistakes = actionable_mistakes(r);
@@ -623,9 +651,6 @@ pub fn insights<M: Borrow<Match>>(
                         at_ms: Some(at_ms),
                     };
                 }
-            } else {
-                unsupported_habit_rounds += 1;
-                unsupported_trend_rounds += 1;
             }
 
             // I5: kicks on scored rounds (r.possible excluded from accuracy math)
@@ -744,6 +769,7 @@ pub fn insights<M: Borrow<Match>>(
     out.habits = HabitInsight {
         scored_rounds: supported_scored_rounds,
         unsupported_rounds: unsupported_habit_rounds,
+        older_rule_rounds: older_rule_habit_rounds,
         distinct_matches,
         needs_matches: if top_habit.is_some() {
             0
@@ -762,6 +788,7 @@ pub fn insights<M: Borrow<Match>>(
     let mut trend = TrendInsight {
         scored_rounds: scored_mistake_counts.len(),
         unsupported_rounds: unsupported_trend_rounds,
+        older_rule_rounds: older_rule_trend_rounds,
         total_mistakes,
         overall_rate,
         needs_rounds_for_rate: 5usize.saturating_sub(scored_mistake_counts.len()),
@@ -804,10 +831,12 @@ pub fn insights<M: Borrow<Match>>(
                 {
                     for r in &m.rounds {
                         if is_scored_round(r) {
-                            if r.replay.build == SUPPORTED_BUILD {
-                                prior_counts.push(actionable_mistakes(r).len());
-                            } else {
+                            if r.replay.build != SUPPORTED_BUILD {
                                 trend.unsupported_rounds += 1;
+                            } else if !has_current_rules(r) {
+                                trend.older_rule_rounds += 1;
+                            } else {
+                                prior_counts.push(actionable_mistakes(r).len());
                             }
                         }
                     }
@@ -1470,5 +1499,86 @@ mod tests {
         let rec_borrowed = records(&refs);
         assert_eq!(rec_owned.overall.n, rec_borrowed.overall.n);
         assert_eq!(rec_owned.overall.wins, rec_borrowed.overall.wins);
+    }
+
+    #[test]
+    fn v6_migration_separates_v5_and_v6_trends_and_habits() {
+        let mut all = Vec::new();
+        // 10 v5 rounds (0 mistakes each) followed by 10 v6 rounds (2 slips each).
+        // Without rule-version separation, I3 would falsely report Worsening across the v5->v6 upgrade!
+        for i in 0..10 {
+            let mut r = mk_round(
+                "12/14/2026 11:00:00.000-8",
+                "3v3",
+                Outcome::Win,
+                vec![mk_spec(64, "Mage", "Frost")],
+            );
+            r.rules = (5, 0);
+            all.push(mk_match(
+                &format!("v5-{i}"),
+                "12/14/2026 11:00:00.000-8",
+                "3v3",
+                vec![r],
+            ));
+        }
+        for i in 0..10 {
+            let mut r = mk_round(
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                Outcome::Loss,
+                vec![mk_spec(64, "Mage", "Frost")],
+            );
+            r.rules = (RULE_VERSION, DATA_REVISION);
+            r.slips.push(Slip {
+                rule: "ctl.walled".into(),
+                at_ms: 20_000,
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 1833,
+                target: None,
+                fact: "Cheap Shot did nothing. Frost Mage had already taken two stuns.".into(),
+                tip: "Wait for stun reset.".into(),
+            });
+            r.slips.push(Slip {
+                rule: "brst.sealed".into(),
+                at_ms: 40_000,
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 360194,
+                target: None,
+                fact: "Deathmark hit Ice Block on Frost Mage. The target had been in Ice Block for 1.2 s.".into(),
+                tip: "Hold Deathmark.".into(),
+            });
+            all.push(mk_match(
+                &format!("v6-{i}"),
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                vec![r],
+            ));
+        }
+
+        let ins = insights(&all, None, None, TimeWindow::All, ref_now_ms());
+        assert_eq!(ins.scored_rounds, 20, "record counts all 20 rounds (v5 + v6)");
+        assert_eq!((ins.record.wins, ins.record.losses), (10, 10));
+        assert_eq!(ins.matchups.by_spec[0].score.n, 20, "matchups include v5 + v6");
+        assert_eq!(ins.habits.scored_rounds, 10, "habits count v6 rounds only");
+        assert_eq!(ins.habits.older_rule_rounds, 10);
+        assert_eq!(ins.trend.scored_rounds, 10, "trend counts v6 rounds only");
+        assert_eq!(ins.trend.older_rule_rounds, 10);
+        assert!(
+            ins.trend.verdict.is_none(),
+            "10 v5 + 10 v6 rounds must NOT combine to emit a false Worsening verdict"
+        );
+        assert!((ins.trend.overall_rate.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(
+            ins.habits.top.as_ref().unwrap().title,
+            "Big button on a sealed target"
+        );
+        assert!(
+            ins.habits
+                .rows
+                .iter()
+                .any(|h| h.title == "Control on a walled target" && h.rounds == 10)
+        );
     }
 }

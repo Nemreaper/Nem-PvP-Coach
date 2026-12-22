@@ -158,6 +158,34 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             );
                         });
                 }
+                let excluded_rules = ins
+                    .trend
+                    .older_rule_rounds
+                    .max(ins.habits.older_rule_rounds);
+                if excluded_rules > 0 {
+                    let word = if excluded_rules == 1 {
+                        "round"
+                    } else {
+                        "rounds"
+                    };
+                    ui.add_space(2.0);
+                    Frame::new()
+                        .fill(NEUTRAL_BG)
+                        .stroke(Stroke::new(1.0, BORDER_HI))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            wrapped(
+                                ui,
+                                &format!(
+                                    "{excluded_rules} scored {word} from older coaching rules excluded from Fix One Thing and Mistake Trend."
+                                ),
+                                body(12.5),
+                                GOLD,
+                            );
+                        });
+                }
                 ui.add_space(6.0);
                 row_execution(app, ui, ins, &nav_list);
                 ui.add_space(6.0);
@@ -439,6 +467,8 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
         None => {
             let note = if ins.habits.scored_rounds == 0 && ins.habits.unsupported_rounds > 0 {
                 "Requires build 12.1.7 logs".into()
+            } else if ins.habits.scored_rounds == 0 && ins.habits.older_rule_rounds > 0 {
+                format!("Requires v{} coaching rules", engine::RULE_VERSION)
             } else if ins.habits.needs_matches > 0 {
                 format!("Needs {}", matches_need(ins.habits.needs_matches))
             } else {
@@ -507,11 +537,25 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
                     "{} scored rounds from unsupported WoW builds were excluded from Mistake Trend.",
                     t.unsupported_rounds
                 );
-            } else if t.unsupported_rounds > 0 {
-                tip.push_str(&format!(
-                    "\n{} scored rounds from unsupported WoW builds excluded.",
-                    t.unsupported_rounds
-                ));
+            } else if t.overall_rate.is_none() && t.scored_rounds == 0 && t.older_rule_rounds > 0 {
+                note = format!("Requires v{} coaching rules", engine::RULE_VERSION);
+                tip = format!(
+                    "{} scored rounds from older coaching rules were excluded from Mistake Trend.",
+                    t.older_rule_rounds
+                );
+            } else {
+                if t.unsupported_rounds > 0 {
+                    tip.push_str(&format!(
+                        "\n{} scored rounds from unsupported WoW builds excluded.",
+                        t.unsupported_rounds
+                    ));
+                }
+                if t.older_rule_rounds > 0 {
+                    tip.push_str(&format!(
+                        "\n{} scored rounds from older coaching rules excluded.",
+                        t.older_rule_rounds
+                    ));
+                }
             }
             match t.overall_rate {
                 Some(rate) => (format!("{rate:.1} / round"), INK, note, MUTED, tip),

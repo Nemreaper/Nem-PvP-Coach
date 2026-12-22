@@ -95,15 +95,37 @@ pub fn import(logs: impl AsRef<Path>, db: impl AsRef<Path>) -> Result<Report> {
 pub fn load(db: impl AsRef<Path>) -> Result<Report> {
     read(&connect(db.as_ref())?)
 }
+const MIN_FALLBACK_VERSION: i32 = 5;
+
 fn read(c: &Connection) -> Result<Report> {
     #[cfg(test)]
     READ_CALLS.with(|n| n.set(n.get() + 1));
-    let mut query = c.prepare("SELECT data FROM rounds WHERE version=?1")?;
+    let mut query = c.prepare(
+        "SELECT version, data FROM rounds r \
+         WHERE version = (SELECT max(version) FROM rounds \
+                          WHERE id = r.id AND version BETWEEN ?1 AND ?2)",
+    )?;
     let mut rows = vec![];
     let mut skipped = 0usize;
-    for row in query.query_map([RULE_VERSION], |r| r.get::<_, String>(0))? {
-        match row.ok().and_then(|s| serde_json::from_str::<Stored>(&s).ok()) {
-            Some(stored) => rows.push(stored),
+    let mut older_shown = 0usize;
+    for row in query.query_map(params![MIN_FALLBACK_VERSION, RULE_VERSION], |r| {
+        Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))
+    })? {
+        match row
+            .ok()
+            .and_then(|(ver, s)| serde_json::from_str::<Stored>(&s).ok().map(|st| (ver, st)))
+        {
+            Some((ver, mut stored)) => {
+                if stored.round.rules.0 == 0 {
+                    stored.round.rules = (ver, 0);
+                } else if stored.round.rules.0 != ver {
+                    stored.round.rules.0 = ver;
+                }
+                if ver < RULE_VERSION {
+                    older_shown += 1;
+                }
+                rows.push(stored);
+            }
             None => skipped += 1,
         }
     }
@@ -220,10 +242,20 @@ fn read(c: &Connection) -> Result<Report> {
             ));
         }
     }
-    let stale:i64=c.query_row("SELECT count(DISTINCT id) FROM rounds WHERE id NOT IN (SELECT id FROM rounds WHERE version=?1)",[RULE_VERSION],|r|r.get(0))?;
-    if stale > 0 {
+    if older_shown > 0 {
         warnings.push(format!(
-            "{stale} older rounds need source logs to recompute."
+            "{older_shown} older rounds are shown with older rules and need source logs to recompute."
+        ));
+    }
+    let hidden: i64 = c.query_row(
+        "SELECT count(DISTINCT id) FROM rounds \
+         WHERE id NOT IN (SELECT id FROM rounds WHERE version BETWEEN ?1 AND ?2)",
+        params![MIN_FALLBACK_VERSION, RULE_VERSION],
+        |r| r.get(0),
+    )?;
+    if hidden > 0 {
+        warnings.push(format!(
+            "{hidden} older rounds need source logs to recompute."
         ));
     }
     Ok(Report {
@@ -427,6 +459,114 @@ mod tests {
             "multi-file write + final load must perform exactly one read"
         );
         assert_eq!(report.matches.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v6_migration_preserves_v5_rows_prefers_v6_and_hides_v2() {
+        let dir = std::env::temp_dir().join(format!("nem-v6-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("coach.sqlite");
+
+        // Import 3 logs at current RULE_VERSION (6).
+        for h in 1..=3 {
+            let p = dir.join(format!("WoWCombatLog-{h:02}.txt"));
+            std::fs::write(&p, sample_log(h)).unwrap();
+        }
+        let initial = import(&dir, &db).unwrap();
+        assert_eq!(initial.matches.len(), 3);
+        let id_v5_only = initial.matches[0].id.clone();
+        let id_both = initial.matches[1].id.clone();
+        let id_v2_only = initial.matches[2].id.clone();
+
+        // Simulate deleted logs + mixed DB versions:
+        // - id_v5_only: only a version 5 row (with legacy pre-v6 JSON lacking `rules`)
+        // - id_both: both version 5 and version 6 rows (v6 must win)
+        // - id_v2_only: only a version 2 row (must stay hidden and warn)
+        for h in 1..=3 {
+            let _ = std::fs::remove_file(dir.join(format!("WoWCombatLog-{h:02}.txt")));
+        }
+        let c = Connection::open(&db).unwrap();
+        // Strip `"rules":[6,3],` from v5 row JSON to emulate real pre-v6 rows.
+        let v5_data: String = c
+            .query_row(
+                "SELECT data FROM rounds WHERE id = ?1 AND version = ?2",
+                params![id_v5_only, RULE_VERSION],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let legacy_json = v5_data.replace(&format!("\"rules\":[{RULE_VERSION},{DATA_REVISION}],"), "");
+        c.execute(
+            "UPDATE rounds SET version = 5, data = ?1 WHERE id = ?2 AND version = ?3",
+            params![legacy_json, id_v5_only, RULE_VERSION],
+        )
+        .unwrap();
+
+        let both_data: String = c
+            .query_row(
+                "SELECT data FROM rounds WHERE id = ?1 AND version = ?2",
+                params![id_both, RULE_VERSION],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "INSERT INTO rounds(id, version, quality, data) VALUES(?1, 5, 1, ?2)",
+            params![id_both, both_data.replace("\"rules\":[6,3],", "")],
+        )
+        .unwrap();
+
+        c.execute(
+            "UPDATE rounds SET version = 2 WHERE id = ?1 AND version = ?2",
+            params![id_v2_only, RULE_VERSION],
+        )
+        .unwrap();
+        drop(c);
+
+        let loaded = load(&db).unwrap();
+        assert_eq!(
+            loaded.matches.len(),
+            2,
+            "v5-only and v6 rounds stay visible while v2-only stays hidden"
+        );
+        let r_v5 = loaded
+            .matches
+            .iter()
+            .find(|m| m.id == id_v5_only)
+            .expect("v5-only round must remain visible after deleted log");
+        assert_eq!(r_v5.rounds[0].rules, (5, 0));
+
+        let r_v6 = loaded
+            .matches
+            .iter()
+            .find(|m| m.id == id_both)
+            .expect("round with both v5 and v6 must remain visible");
+        assert_eq!(
+            r_v6.rounds[0].rules,
+            (RULE_VERSION, DATA_REVISION),
+            "v6 row must win over v5 row"
+        );
+        assert!(
+            loaded.matches.iter().all(|m| m.id != id_v2_only),
+            "v2-only round must stay hidden"
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("1 older rounds are shown with older rules")),
+            "expected v5 shown-with-older-rules warning: {:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("1 older rounds need source logs to recompute.")),
+            "expected hidden v2 warning: {:?}",
+            loaded.warnings
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

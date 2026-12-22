@@ -505,6 +505,11 @@ impl App {
                     "{}: recorded on a game version this coach does not know yet. Cooldown estimates and possible kicks are off for it.",
                     pretty_when(what)
                 )
+            } else if w.contains("shown with older rules") {
+                w.replace(
+                    "older rounds are shown with older rules and need source logs to recompute.",
+                    "older results are shown with older rules until their log files are read again.",
+                )
             } else if w.contains("older rounds need source logs") {
                 w.replace(
                     "older rounds need source logs to recompute.",

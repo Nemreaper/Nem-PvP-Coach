@@ -27,7 +27,7 @@ pub const SPECS: &[SpecDef] = &[
         class_name: "Warlock",
         name: "Demonology",
         role: SpecRole::RangedDps,
-        i6_core_controls: &["Mortal Coil", "Shadowfury", "Howl of Terror"],
+        i6_core_controls: &["Axe Toss", "Mortal Coil", "Shadowfury", "Howl of Terror"],
     },
     SpecDef {
         id: 267,
@@ -69,11 +69,11 @@ pub const SPELLS: &[SpellDef] = &[
         specs: &[266],
         id: 89766,
         name: "Axe Toss",
-        category: SpellCategory::Kick,
+        category: SpellCategory::Control,
         cd_ms: 30_000,
-        range: 30,
         requires: SpellRequires::Entry,
         entries: &[135319], // Summon Felguard
+        priority: 2,
         cast_aliases: &[119914],
         include_pet_casts: true,
         ..SpellDef::DEFAULT
@@ -568,6 +568,8 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         cd_ms: 180_000,
         modifier: 91467, // Dark Accord (-45 s)
         adjusted_ms: 135_000,
+        stunned: true,
+        uncertain: true,
         reduction: 25,
         ..DeathSave::DEFAULT
     },
@@ -603,7 +605,7 @@ mod tests {
     use crate::DeathRule;
 
     #[test]
-    fn dark_pact_usable_while_stunned_when_talented_and_not_when_untalented() {
+    fn dark_pact_and_unending_resolve_usable_while_stunned() {
         let talented = arena([
             (267, "(1,91444,1)", ""),
             (260, "", ""),
@@ -618,17 +620,26 @@ mod tests {
                 .iter()
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 108416)
         );
-        assert!(r.death_findings.iter().all(|d| d.spell_id != 104773));
+        assert!(
+            r.death_findings
+                .iter()
+                .any(|d| d.rule == DeathRule::D2 && d.spell_id == 104773 && d.finding.confidence == "Low")
+        );
 
         let untalented = arena([(267, "", ""), (260, "", ""), (260, "", ""), (260, "", "")]);
         let r2 = run_round(
             &(untalented + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)),
         );
-        assert!(r2.death_findings.is_empty());
+        assert!(r2.death_findings.iter().all(|d| d.spell_id != 108416));
+        assert!(
+            r2.death_findings
+                .iter()
+                .any(|d| d.rule == DeathRule::D2 && d.spell_id == 104773)
+        );
     }
 
     #[test]
-    fn pet_cast_spell_lock_and_demo_axe_toss_are_tracked_as_kicks() {
+    fn pet_cast_spell_lock_is_kick_and_demo_axe_toss_is_stun_control() {
         let aff = arena([(265, "", ""), (257, "", ""), (256, "", ""), (260, "", "")])
             + &line(
                 2,
@@ -656,20 +667,33 @@ mod tests {
         ]) + &line(
             2,
             "SPELL_SUMMON,Player-0,nil,0x511,0,Pet-0-Felguard,nil,0x1111,0,30146,\"Summon Felguard\",32",
-        ) + &cast_start(3, 1, 0, 5782, "Fear")
-            + &line(
-                4,
-                "SPELL_CAST_SUCCESS,Pet-0-Felguard,nil,0x1111,0,Player-1,nil,0x548,0,89766,\"Axe Toss\",1",
-            )
-            + &line(
-                4,
-                "SPELL_INTERRUPT,Pet-0-Felguard,nil,0x1111,0,Player-1,nil,0x548,0,89766,\"Axe Toss\",1,5782,\"Fear\",32",
-            );
+        ) + &line(
+            4,
+            "SPELL_CAST_SUCCESS,Pet-0-Felguard,nil,0x1111,0,Player-1,nil,0x548,0,89766,\"Axe Toss\",1",
+        ) + &line(
+            4,
+            "SPELL_AURA_APPLIED,Pet-0-Felguard,nil,0x1111,0,Player-1,nil,0x548,0,89766,\"Axe Toss\",1,DEBUFF",
+        );
         let r2 = run_round(&demo);
-        assert_eq!(r2.kicks.len(), 1);
-        assert!(r2.kicks[0].landed);
-        assert!(r2.cooldowns.iter().any(|c| c.id == 89766 && c.uses == 1));
+        assert!(r2.kicks.is_empty(), "Axe Toss must not be scored as a kick");
+        assert!(
+            r2.cooldowns
+                .iter()
+                .any(|c| c.id == 89766 && c.category == "control" && c.uses == 1)
+        );
         assert!(r2.cooldowns.iter().all(|c| c.id != 19647));
+
+        // Victim stunned by Axe Toss (89766) gets no blame for a stun-blocked save (Aspect of the Turtle).
+        let stunned_victim = arena([(254, "", ""), (266, "", ""), (260, "", ""), (260, "", "")])
+            + &aura_applied(7, 1, 0, 89766, "Axe Toss")
+            + &kill(0, 1);
+        let r3 = run_round(&stunned_victim);
+        assert!(
+            r3.death_findings.iter().all(|d| d.spell_id != 186265),
+            "Aspect of the Turtle must be blocked while stunned by Axe Toss: {:?}",
+            r3.death_findings
+        );
+        assert!(r3.control_ms > 0, "Axe Toss must count toward control_ms");
     }
 
     #[test]

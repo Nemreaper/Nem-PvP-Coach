@@ -499,6 +499,7 @@ fn possible(s: &Segment, k: &SpellDef, cd_ms: u32, spell_casts: &[&Event]) -> Ve
     out
 }
 pub(super) fn run(s: &mut Segment) {
+    s.r.rules = (RULE_VERSION, DATA_REVISION);
     let end = s.own_death.unwrap_or(s.r.duration_ms).min(s.r.duration_ms);
     let first_damage = s
         .events
@@ -604,6 +605,8 @@ pub(super) fn run(s: &mut Segment) {
     let (kicks, kick_tips): (Vec<_>, Vec<_>) = kick_entries.into_iter().unzip();
     s.r.kicks = kicks;
     s.r.possible.sort_by_key(|p| p.at_ms);
+    let ledger = ledger::build(s);
+    s.r.slips = slips::detect(s, &ledger);
     s.r.death_findings = death::review(s);
     if let Some(at) = &s.own_death {
         // A cooldown expiring does not establish that it could help or be pressed.
@@ -658,6 +661,18 @@ pub(super) fn run(s: &mut Segment) {
     });
     if !extra.is_empty() {
         s.r.findings.extend(extra);
+        s.r.findings.truncate(3);
+    }
+    if !s.r.slips.is_empty() {
+        for sl in &s.r.slips {
+            s.r.findings.push(Finding {
+                round: 1,
+                at_ms: sl.at_ms,
+                fact: sl.fact.clone(),
+                confidence: sl.confidence.clone(),
+                tip: sl.tip.clone(),
+            });
+        }
         s.r.findings.truncate(3);
     }
     // Keep the existing three-card view owner-only. The complete list stays on Round.

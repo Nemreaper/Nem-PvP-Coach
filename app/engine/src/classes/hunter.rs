@@ -588,7 +588,7 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         entries: &[126488],
         second: 126470,
         aura_ids: &[281195],
-        reduction: 30,
+        reduction: 25,
         while_silenced: true,
         ..DeathSave::DEFAULT
     },
@@ -600,7 +600,10 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         cd_ms: 120_000,
         entries: &[136686],
         range: 40,
-        reduction: 15,
+        reduction: 25,
+        stunned: true,
+        while_feared: true,
+        while_confused: true,
         uncertain: true,
         while_silenced: true,
         ..DeathSave::DEFAULT
@@ -622,7 +625,10 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         name: "Roar of Sacrifice",
         cd_ms: 120_000,
         entries: &[136686],
-        reduction: 15,
+        reduction: 25,
+        stunned: true,
+        while_feared: true,
+        while_confused: true,
         uncertain: true,
         while_silenced: true,
         ..DeathSave::DEFAULT

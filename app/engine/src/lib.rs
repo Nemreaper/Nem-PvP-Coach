@@ -11,18 +11,21 @@ mod death;
 pub use death::{DeathFinding, DeathRule, Participant, Side};
 mod history;
 mod insights;
+mod ledger;
 mod parse;
+mod slips;
 pub use history::*;
 pub use insights::*;
+pub use slips::slip_title;
 const SUPPORTED_BUILD: &str = "12.1.7";
 #[cfg(target_os = "macos")]
 pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retail_\Logs";
-pub const RULE_VERSION: i32 = 5;
+pub const RULE_VERSION: i32 = 6;
 /// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
 /// The window reads the logs it still has again; rounds whose logs are gone stay visible.
-pub const DATA_REVISION: u32 = 2;
+pub const DATA_REVISION: u32 = 3;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Outcome {
@@ -32,7 +35,7 @@ pub enum Outcome {
     #[default]
     Unknown,
 }
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
     pub id: u32,
     pub class: String,
@@ -73,6 +76,12 @@ pub struct Round {
     /// Owner first, then allies and opponents. Slots identify duplicate specs within a round.
     #[serde(default)]
     pub death_findings: Vec<DeathFinding>,
+    /// Structured owner execution slips (never truncated).
+    #[serde(default)]
+    pub slips: Vec<Slip>,
+    /// Engine `(RULE_VERSION, DATA_REVISION)` that analyzed this round.
+    #[serde(default)]
+    pub rules: (i32, u32),
     pub findings: Vec<Finding>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +157,17 @@ pub struct Death {
     #[serde(default)]
     pub first: Option<bool>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slip {
+    pub rule: String,
+    pub at_ms: u32,
+    pub impact: MistakeImpact,
+    pub confidence: String,
+    pub spell_id: u32,
+    pub target: Option<Participant>,
+    pub fact: String,
+    pub tip: String,
+}
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub round: usize,
@@ -203,6 +223,8 @@ struct Catalog {
     #[cfg(test)]
     specs: BTreeMap<u32, [String; 2]>,
     control: Vec<u32>,
+    #[serde(default)]
+    dr_meta: BTreeMap<u32, ledger::DrMeta>,
     immune: Vec<u32>,
     important: Vec<u32>,
 }

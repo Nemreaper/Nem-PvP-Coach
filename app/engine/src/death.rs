@@ -16,7 +16,7 @@ pub enum Side {
     Ally,
     Enemy,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Participant {
     pub side: Side,
     /// One-based index in Round.allies (owner included) or Round.enemies.
@@ -39,7 +39,7 @@ pub struct DeathFinding {
 const REACTION: u32 = 750;
 const POSITION_AGE: u32 = 1500;
 
-fn who(s: &Segment, id: &str) -> Participant {
+pub(crate) fn who(s: &Segment, id: &str) -> Participant {
     let p = &s.players[id];
     let side = if id == s.me {
         Side::Owner
@@ -134,10 +134,22 @@ fn blocked(id: u32, save: &DeathSave) -> bool {
     if classes::is_silence(id) {
         return !save.while_silenced;
     }
-    classes::is_incapacitated(id)
-        || (classes::is_control_aura(id)
-            && !classes::is_movement_only(id)
-            && !(save.stunned && classes::is_stun(id)))
+    if classes::is_incapacitated(id) {
+        return true;
+    }
+    if !classes::is_control_aura(id) || classes::is_movement_only(id) {
+        return false;
+    }
+    if save.stunned && classes::is_stun(id) {
+        return false;
+    }
+    if save.while_feared && classes::is_fear(id) {
+        return false;
+    }
+    if save.while_confused && classes::is_confuse(id) {
+        return false;
+    }
+    true
 }
 
 pub(super) fn supported_build() -> &'static str {

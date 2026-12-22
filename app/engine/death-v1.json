@@ -35,7 +35,65 @@
     117526,
     255723,
     305485,
-    200200
+    200200,
+    89766,
+    389831,
+    91797
+  ],
+  "fears": [
+    5782,
+    118699,
+    130616,
+    8122,
+    5246,
+    5484,
+    10326,
+    6789,
+    64044,
+    207685
+  ],
+  "confuses": [
+    118,
+    51514,
+    3355,
+    203337,
+    213691,
+    115078,
+    2094,
+    1776,
+    6770,
+    31661,
+    207167,
+    99,
+    20066,
+    105421,
+    217832,
+    107079,
+    82691,
+    200196,
+    61305,
+    28271,
+    161354,
+    161353,
+    126819,
+    277787,
+    61721,
+    28272,
+    277792,
+    391622,
+    460392,
+    210873,
+    211004,
+    211010,
+    211015,
+    269352,
+    277778,
+    277784,
+    309328,
+    383121,
+    61780,
+    161355,
+    161372
   ],
   "movement_only": [
     339,
@@ -44,7 +102,10 @@
     157997,
     116706,
     102359,
-    105771
+    105771,
+    33395,
+    454787,
+    114404
   ],
   "incapacitated": [
     33786,
@@ -68,7 +129,10 @@
     1330,
     15487,
     47476,
-    81261
+    81261,
+    217824,
+    196364,
+    356727
   ],
   "spells": [
     {
@@ -223,7 +287,7 @@
         126488
       ],
       "second": 126470,
-      "reduction": 30,
+      "reduction": 25,
       "while_silenced": true
     },
     {
@@ -280,7 +344,7 @@
       "modifier": 102603,
       "adjusted_ms": 42000,
       "stunned": true,
-      "reduction": 20
+      "reduction": 35
     },
     {
       "rule": "D2",
@@ -442,6 +506,8 @@
       "name": "Unending Resolve",
       "cd_ms": 180000,
       "entries": [],
+      "stunned": true,
+      "uncertain": true,
       "reduction": 25
     },
     {
@@ -714,7 +780,8 @@
         136686
       ],
       "range": 40,
-      "reduction": 15,
+      "reduction": 25,
+      "stunned": true,
       "uncertain": true,
       "note": "Pet state is not proven. Require the talent, flag low confidence.",
       "while_silenced": true
@@ -975,7 +1042,8 @@
         136686
       ],
       "range": 0,
-      "reduction": 15,
+      "reduction": 25,
+      "stunned": true,
       "uncertain": true,
       "note": "Pet state is not proven. Require the talent, flag low confidence.",
       "while_silenced": true

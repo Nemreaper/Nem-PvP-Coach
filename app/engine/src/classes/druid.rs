@@ -637,6 +637,8 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         name: "Barkskin",
         cd_ms: 60_000,
         stunned: true,
+        while_feared: true,
+        while_confused: true,
         reduction: 20,
         ..DeathSave::DEFAULT
     },

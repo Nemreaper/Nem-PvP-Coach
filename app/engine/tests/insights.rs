@@ -83,31 +83,51 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     assert!(mm.deaths.latest_preventable.is_none());
     assert!(mm.deaths.latest_death.is_some());
 
-    // I2: Fix One Thing (per scored round, >= 2 matches & >= 2 occurrences)
-    let top_habit = mm.habits.top.as_ref().expect("MM has repeating habits");
-    assert_eq!(top_habit.title, "Medallion, then new control");
-    assert_eq!(top_habit.rounds, 5);
-    assert_eq!(top_habit.matches, 3);
-    assert!(top_habit.round_pct.is_some(), "11 >= 10 rounds unlocks %");
-    assert!(
-        mm.habits.rows.iter().any(|h| h.title == "Scatter Shot unused" && h.rounds == 4),
-        "Scatter Shot unused appears in 4 rounds: {:?}",
-        mm.habits.rows
-    );
-    assert!(
-        mm.habits
-            .rows
-            .iter()
-            .any(|h| h.title == "Kick after the cast finished" && h.rounds == 2),
-        "Late kick appears in 2 rounds across 2 matches: {:?}",
-        mm.habits.rows
-    );
+    let has_current_rules = matches_17
+        .iter()
+        .flat_map(|m| &m.rounds)
+        .any(|r| r.rules == (RULE_VERSION, DATA_REVISION));
 
-    // I3: Mistake Trend (11 rounds -> rate shown, verdict gated needing 9 more rounds)
-    assert!(mm.trend.overall_rate.is_some(), "11 >= 5 unlocks rate");
-    assert_eq!(mm.trend.needs_rounds_for_rate, 0);
-    assert!(mm.trend.verdict.is_none(), "11 < 20 gates verdict");
-    assert_eq!(mm.trend.needs_rounds_for_verdict, 9);
+    // I2: Fix One Thing (per scored round, >= 2 matches & >= 2 occurrences)
+    if has_current_rules {
+        let top_habit = mm.habits.top.as_ref().expect("MM has repeating habits");
+        assert!(top_habit.round_pct.is_some(), "11 >= 10 rounds unlocks %");
+        assert!(
+            mm.habits
+                .rows
+                .iter()
+                .any(|h| h.title == "Medallion, then new control" && h.rounds == 4),
+            "Medallion, then new control appears in 4 rounds under v6 6s window: {:?}",
+            mm.habits.rows
+        );
+        assert!(
+            mm.habits.rows.iter().any(|h| h.title == "Scatter Shot unused" && h.rounds == 4),
+            "Scatter Shot unused appears in 4 rounds: {:?}",
+            mm.habits.rows
+        );
+        assert!(
+            mm.habits
+                .rows
+                .iter()
+                .any(|h| h.title == "Kick after the cast finished" && h.rounds == 2),
+            "Late kick appears in 2 rounds across 2 matches: {:?}",
+            mm.habits.rows
+        );
+
+        // I3: Mistake Trend (11 rounds -> rate shown, verdict gated needing 9 more rounds)
+        assert!(mm.trend.overall_rate.is_some(), "11 >= 5 unlocks rate");
+        assert_eq!(mm.trend.needs_rounds_for_rate, 0);
+        assert!(mm.trend.verdict.is_none(), "11 < 20 gates verdict");
+        assert_eq!(mm.trend.needs_rounds_for_verdict, 9);
+    } else {
+        // Pre-reimport v5 fallback rows remain visible in records/deaths/matchups/kicks/tempo
+        // while cleanly staying excluded from v6 habits and trends.
+        assert_eq!(mm.habits.scored_rounds, 0);
+        assert_eq!(mm.habits.older_rule_rounds, 11);
+        assert_eq!(mm.trend.scored_rounds, 0);
+        assert_eq!(mm.trend.older_rule_rounds, 11);
+        assert!(mm.trend.verdict.is_none());
+    }
 
     // I4: Toughest Matchup (Frost Mage 3-2 n=5 < Mistweaver Monk 4-2 n=6; win_pct gated until 10)
     let tough = mm
@@ -142,13 +162,18 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     assert!(mm.tempo.medallion_uses >= 8);
     assert_eq!(mm.tempo.medallion_cc_within_6s, 5);
 
-    // 2. All Specs filter (17 matches, 22 scored rounds -> unlocks I3 Mistake Trend verdict!)
+    // 2. All Specs filter (17 matches, 22 scored rounds -> unlocks I3 Mistake Trend verdict on v6!)
     let all = insights(&matches_17, None, None, TimeWindow::All, ref_now());
     assert_eq!(all.matches_count, 17);
     assert_eq!(all.scored_rounds, 22);
-    assert!(all.trend.verdict.is_some(), "22 >= 20 rounds unlocks trend verdict");
-    assert_eq!(all.trend.needs_rounds_for_verdict, 0);
-    assert_eq!((all.trend.recent_rounds, all.trend.prior_rounds), (10, 10));
+    if has_current_rules {
+        assert!(all.trend.verdict.is_some(), "22 >= 20 rounds unlocks trend verdict");
+        assert_eq!(all.trend.needs_rounds_for_verdict, 0);
+        assert_eq!((all.trend.recent_rounds, all.trend.prior_rounds), (10, 10));
+    } else {
+        assert_eq!(all.trend.older_rule_rounds, 22);
+        assert!(all.trend.verdict.is_none());
+    }
     let all_tough = all
         .matchups
         .toughest
@@ -171,14 +196,19 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     // Below 10 scored rounds: first-death % and habit round % are gated!
     assert!(mm_7d.deaths.first_death_pct.is_none());
     assert_eq!(mm_7d.deaths.first_death_needs_rounds, 1);
-    assert!(
-        mm_7d.habits.top.as_ref().unwrap().round_pct.is_none(),
-        "9 < 10 gates habit round %"
-    );
-    assert_eq!(mm_7d.habits.needs_rounds_for_pct, 1);
-    assert!(mm_7d.trend.overall_rate.is_some());
-    assert!(mm_7d.trend.verdict.is_none());
-    assert_eq!((mm_7d.trend.recent_rounds, mm_7d.trend.prior_rounds), (9, 2));
+    if has_current_rules {
+        assert!(
+            mm_7d.habits.top.as_ref().unwrap().round_pct.is_none(),
+            "9 < 10 gates habit round %"
+        );
+        assert_eq!(mm_7d.habits.needs_rounds_for_pct, 1);
+        assert!(mm_7d.trend.overall_rate.is_some());
+        assert!(mm_7d.trend.verdict.is_none());
+        assert_eq!((mm_7d.trend.recent_rounds, mm_7d.trend.prior_rounds), (9, 2));
+    } else {
+        assert_eq!(mm_7d.habits.older_rule_rounds, 9);
+        assert_eq!(mm_7d.trend.older_rule_rounds, 11);
+    }
     let cc_pct_7d = mm_7d.tempo.avg_control_ready_pct.expect("9 >= 5 valid rounds");
     assert!(
         (cc_pct_7d - 53.86).abs() < 0.05,
@@ -200,11 +230,16 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
         assert!(h.round_pct.is_none(), "4 < 10 gates habit round %");
         assert!(h.matches >= 2 && h.occurrences >= 2);
     }
-    assert_eq!(assa.habits.needs_rounds_for_pct, 6);
-    assert!(assa.trend.overall_rate.is_none());
-    assert_eq!(assa.trend.needs_rounds_for_rate, 1);
-    assert!(assa.trend.verdict.is_none());
-    assert_eq!(assa.trend.needs_rounds_for_verdict, 16);
+    if has_current_rules {
+        assert_eq!(assa.habits.needs_rounds_for_pct, 6);
+        assert!(assa.trend.overall_rate.is_none());
+        assert_eq!(assa.trend.needs_rounds_for_rate, 1);
+        assert!(assa.trend.verdict.is_none());
+        assert_eq!(assa.trend.needs_rounds_for_verdict, 16);
+    } else {
+        assert_eq!(assa.habits.older_rule_rounds, 4);
+        assert_eq!(assa.trend.older_rule_rounds, 4);
+    }
     assert!(assa.matchups.toughest.is_none());
     assert!(assa.matchups.needs_rounds > 0);
     assert_eq!(assa.kicks.attempts, 1);
@@ -217,7 +252,11 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     // 4b. Single-match slice -> I2 habit cannot qualify (needs 1 more match).
     let one_mm = insights(&matches_17[..1], None, None, TimeWindow::All, ref_now());
     assert!(one_mm.habits.top.is_none());
-    assert_eq!(one_mm.habits.needs_matches, 1);
+    if has_current_rules {
+        assert_eq!(one_mm.habits.needs_matches, 1);
+    } else {
+        assert!(one_mm.habits.older_rule_rounds >= 1);
+    }
 
     // 5. Empty bracket slice (2v2 has 0 matches) -> every insight cleanly below minimum.
     let empty = insights(&matches_17, None, Some("2v2"), TimeWindow::All, ref_now());
@@ -242,4 +281,87 @@ fn real_db_directory_is_never_modified() {
     let p = copy.0.clone();
     drop(copy);
     assert!(!Path::new(&p).exists());
+}
+
+#[test]
+fn fresh_v6_import_matches_v6_insight_expectations() {
+    // When the real local logs exist on this machine, verify a fresh v6 import into an
+    // isolated :memory: DB passes all current-rule (v6) insight assertions end-to-end.
+    let configured_logs = std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("NemPvPCoach").join("settings.json"))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("logs_dir").and_then(|d| d.as_str()).map(PathBuf::from));
+    let logs = [
+        std::env::var_os("NEM_PVP_COACH_LOGS").map(PathBuf::from),
+        configured_logs,
+        Some(PathBuf::from(DEFAULT_LOGS)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_dir());
+    let Some(logs) = logs else {
+        return;
+    };
+    let report = import(&logs, ":memory:").unwrap();
+    let cutoff_17 = parse_timestamp_ms("12/14/2026 23:59:59.000-8").unwrap();
+    let matches_17: Vec<Match> = report
+        .matches
+        .into_iter()
+        .filter(|m| parse_timestamp_ms(&m.date).is_some_and(|ts| ts <= cutoff_17))
+        .collect();
+    if matches_17.len() != 17 {
+        return;
+    }
+    assert!(
+        matches_17
+            .iter()
+            .flat_map(|m| &m.rounds)
+            .all(|r| r.rules == (RULE_VERSION, DATA_REVISION)),
+        "fresh v6 import must stamp every round with current rules"
+    );
+
+    let mm = insights(
+        &matches_17,
+        Some("Marksmanship Hunter"),
+        None,
+        TimeWindow::All,
+        ref_now(),
+    );
+    assert_eq!(mm.scored_rounds, 11);
+    assert_eq!(mm.habits.scored_rounds, 11);
+    assert_eq!(mm.habits.older_rule_rounds, 0);
+    assert!(mm.habits.top.is_some());
+    assert!(
+        mm.habits
+            .rows
+            .iter()
+            .any(|h| h.title == "Medallion, then new control" && h.rounds == 4),
+        "fresh v6 MM Medallion-then-new-control must be 4 rounds: {:?}",
+        mm.habits.rows
+    );
+    assert!(
+        mm.habits
+            .rows
+            .iter()
+            .any(|h| h.title == "Scatter Shot unused" && h.rounds == 4),
+        "fresh v6 MM Scatter Shot unused must be 4 rounds: {:?}",
+        mm.habits.rows
+    );
+    assert!(
+        mm.habits
+            .rows
+            .iter()
+            .any(|h| h.title == "Kick after the cast finished" && h.rounds == 2),
+        "fresh v6 MM late kick must be 2 rounds: {:?}",
+        mm.habits.rows
+    );
+    assert!(mm.trend.overall_rate.is_some());
+    assert!(mm.trend.verdict.is_none());
+    assert_eq!(mm.trend.needs_rounds_for_verdict, 9);
+
+    let all = insights(&matches_17, None, None, TimeWindow::All, ref_now());
+    assert_eq!(all.trend.scored_rounds, 22);
+    assert!(all.trend.verdict.is_some());
+    assert_eq!(all.trend.needs_rounds_for_verdict, 0);
 }

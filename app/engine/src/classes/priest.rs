@@ -575,6 +575,7 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         modifier: 134850, // Intangibility (-30 s)
         adjusted_ms: 90_000,
         stunned: true,
+        while_feared: true,
         reduction: 75,
         while_silenced: true,
         ..DeathSave::DEFAULT

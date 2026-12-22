@@ -193,7 +193,8 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         .collect();
     let mut emitted_kicks = vec![false; r.kicks.len()];
     for f in &r.findings {
-        let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact);
+        let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact)
+            || r.slips.iter().any(|sl| sl.fact == f.fact);
         // Medallion findings without a tip only state that it was used.
         let bare = f.fact.contains("Medallion") && f.tip.is_empty();
         // Plain death damage recaps are summaries, not preventable mistakes.
@@ -220,6 +221,35 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         if low_kick_accuracy || k.precognition || k.reason.contains("late by ") {
             out.push(missed(k, String::new()));
         }
+    }
+    for sl in &r.slips {
+        let cat = if sl.rule.starts_with("ctl.") {
+            Cat::Control
+        } else {
+            Cat::Pressure
+        };
+        let impact = match sl.impact {
+            engine::MistakeImpact::Critical => Impact::Critical,
+            engine::MistakeImpact::High => Impact::High,
+            engine::MistakeImpact::Opportunity => Impact::Opportunity,
+        };
+        let tag = match sl.rule.as_str() {
+            "ctl.walled" => "WALLED",
+            "ctl.wakeup" => "WOKE CC",
+            "brst.sealed" => "SEALED",
+            "brst.bounce" => "REFLECTED",
+            _ => "SLIP",
+        };
+        out.push(Mistake {
+            at_ms: sl.at_ms,
+            cat,
+            impact,
+            text: sl.fact.clone(),
+            tip: sl.tip.clone(),
+            tag: tag.into(),
+            spell: None,
+            who: None,
+        });
     }
     if lobby {
         for d in r
@@ -349,6 +379,42 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(count(&m), 1);
+    }
+
+    #[test]
+    fn more_than_three_slips_all_render_and_match_actionable_mistakes() {
+        let mut r = Round::default();
+        for i in 0..4u32 {
+            let fact = format!("Cheap Shot did nothing (#{i}). Target had already taken two stuns.");
+            let tip = "Wait for stun reset.".to_string();
+            r.slips.push(engine::Slip {
+                rule: "ctl.walled".into(),
+                at_ms: 10_000 + i * 1000,
+                impact: engine::MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 1833,
+                target: None,
+                fact: fact.clone(),
+                tip: tip.clone(),
+            });
+            if i < 3 {
+                r.findings.push(Finding {
+                    round: 1,
+                    at_ms: 10_000 + i * 1000,
+                    fact,
+                    confidence: "High".into(),
+                    tip,
+                });
+            }
+        }
+        let list = mistakes(&r, false);
+        assert_eq!(list.len(), 4, "all 4 slips must appear without double-counting");
+        assert_eq!(
+            list.len(),
+            engine::actionable_mistakes(&r).len(),
+            "window model must match engine::actionable_mistakes"
+        );
+        assert!(list.iter().all(|m| m.cat == Cat::Control && m.tag == "WALLED"));
     }
 
     fn finding(at_ms: u32, fact: &str) -> Finding {

@@ -535,18 +535,37 @@ impl App {
         });
     }
 
-    /// Saved rounds from an older rule version whose logs have not been read again.
-    /// Zero while the logs are still being read.
-    pub fn stale_rounds(&self) -> usize {
+    /// Saved v5 rounds currently shown with older rules while waiting for source logs to recompute.
+    pub fn older_shown_rounds(&self) -> usize {
         if !self.worker_seen || self.importing.is_some() {
             return 0;
         }
         self.report
             .warnings
             .iter()
-            .find_map(|w| w.strip_suffix(" older rounds need source logs to recompute."))
+            .find_map(|w| {
+                w.strip_suffix(
+                    " older rounds are shown with older rules and need source logs to recompute.",
+                )
+            })
             .and_then(|n| n.parse().ok())
             .unwrap_or(0)
+    }
+
+    /// Saved rounds from an older rule version whose logs have not been read again.
+    /// Zero while the logs are still being read.
+    pub fn stale_rounds(&self) -> usize {
+        if !self.worker_seen || self.importing.is_some() {
+            return 0;
+        }
+        let hidden: usize = self
+            .report
+            .warnings
+            .iter()
+            .find_map(|w| w.strip_suffix(" older rounds need source logs to recompute."))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        self.older_shown_rounds() + hidden
     }
 
     /// What to do about them.
@@ -555,6 +574,17 @@ impl App {
             .logs
             .as_ref()
             .map_or("your WoW Logs folder".into(), |l| l.display().to_string());
+        let shown = self.older_shown_rounds();
+        if shown > 0 && shown == n {
+            let (rounds, are) = if n == 1 {
+                ("round", "is")
+            } else {
+                ("rounds", "are")
+            };
+            return format!(
+                "{n} saved {rounds} from an older version {are} shown with older rules and excluded from new trends. Copy the original WoWCombatLog files into {into}, then press Refresh to update them. Subfolders are searched."
+            );
+        }
         let (rounds, need) = if n == 1 {
             ("round", "needs its")
         } else {

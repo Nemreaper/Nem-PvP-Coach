@@ -246,6 +246,10 @@ pub struct DeathSave {
     pub lock: u32,
     /// Whether this save can be pressed while stunned.
     pub stunned: bool,
+    /// Whether this save can be pressed while feared or horrified.
+    pub while_feared: bool,
+    /// Whether this save can be pressed while incapacitated or disoriented.
+    pub while_confused: bool,
     /// Whether disarm effects block this save.
     pub requires_weapon: bool,
     /// Whether this save can be pressed while silenced.
@@ -280,6 +284,8 @@ impl DeathSave {
         reset: 0,
         lock: 0,
         stunned: false,
+        while_feared: false,
+        while_confused: false,
         requires_weapon: false,
         while_silenced: false,
         replaced_by_pvp: None,
@@ -332,6 +338,8 @@ pub struct ClassAuras {
     pub immune: &'static [u32],
     pub important_casts: &'static [u32],
     pub stuns: &'static [u32],
+    pub fears: &'static [u32],
+    pub confuses: &'static [u32],
     pub disarms: &'static [u32],
     pub silences: &'static [u32],
     pub movement_only: &'static [u32],
@@ -345,6 +353,8 @@ impl ClassAuras {
         immune: &[],
         important_casts: &[],
         stuns: &[],
+        fears: &[],
+        confuses: &[],
         disarms: &[],
         silences: &[],
         movement_only: &[],
@@ -432,6 +442,10 @@ pub const CLASSES: &[&ClassDef] = &[
 #[derive(Deserialize)]
 struct DeathAuraTable {
     stuns: Vec<u32>,
+    #[serde(default)]
+    fears: Vec<u32>,
+    #[serde(default)]
+    confuses: Vec<u32>,
     disarms: Vec<u32>,
     silences: Vec<u32>,
     movement_only: Vec<u32>,
@@ -444,6 +458,8 @@ struct AuraSets {
     immune: BTreeSet<u32>,
     important_casts: BTreeSet<u32>,
     stuns: BTreeSet<u32>,
+    fears: BTreeSet<u32>,
+    confuses: BTreeSet<u32>,
     disarms: BTreeSet<u32>,
     silences: BTreeSet<u32>,
     movement_only: BTreeSet<u32>,
@@ -486,6 +502,8 @@ static AURAS: LazyLock<AuraSets> = LazyLock::new(|| {
         immune: DATA.immune.iter().copied().collect(),
         important_casts: DATA.important.iter().copied().collect(),
         stuns: death_base.stuns.into_iter().collect(),
+        fears: death_base.fears.into_iter().collect(),
+        confuses: death_base.confuses.into_iter().collect(),
         disarms: death_base.disarms.into_iter().collect(),
         silences: death_base.silences.into_iter().collect(),
         movement_only: death_base.movement_only.into_iter().collect(),
@@ -498,6 +516,8 @@ static AURAS: LazyLock<AuraSets> = LazyLock::new(|| {
         sets.important_casts
             .extend(cls.auras.important_casts.iter().copied());
         sets.stuns.extend(cls.auras.stuns.iter().copied());
+        sets.fears.extend(cls.auras.fears.iter().copied());
+        sets.confuses.extend(cls.auras.confuses.iter().copied());
         sets.disarms.extend(cls.auras.disarms.iter().copied());
         sets.silences.extend(cls.auras.silences.iter().copied());
         sets.movement_only
@@ -593,6 +613,12 @@ pub(crate) fn is_important_cast(id: u32) -> bool {
 }
 pub(crate) fn is_stun(id: u32) -> bool {
     AURAS.stuns.contains(&id)
+}
+pub(crate) fn is_fear(id: u32) -> bool {
+    AURAS.fears.contains(&id)
+}
+pub(crate) fn is_confuse(id: u32) -> bool {
+    AURAS.confuses.contains(&id)
 }
 pub(crate) fn is_disarm(id: u32) -> bool {
     AURAS.disarms.contains(&id)

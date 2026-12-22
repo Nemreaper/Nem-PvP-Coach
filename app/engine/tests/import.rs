@@ -391,7 +391,7 @@ fn d3_external_checks_range_team_and_death() {
         (0, 39, String::new(), true),
         (1, 45, String::new(), false),
         (2, 39, cast(4, 0, 53480), false),
-        (3, 39, aura(4, 0, 408), false),
+        (3, 39, aura(4, 0, 408), true),
         (4, 39, died(6, 0), false),
         (5, 39, aura(5, 2, 33206), false),
     ] {
@@ -761,4 +761,93 @@ fn parses_all_six_pvp_modes_and_skirmish() {
         );
     }
     assert_eq!(report.matches.len(), cases.len());
+}
+
+#[test]
+fn wave1_fear_usability_barkskin_dispersion_vs_blur() {
+    // Barkskin (Druid 105) is usable during Fear (118699).
+    let druid = arena([(105, ""), (267, ""), (260, ""), (260, "")])
+        + &aura(6, 0, 118699)
+        + &kill(0, 4);
+    let r_druid = review_log("fear-barkskin", druid);
+    assert!(
+        r_druid
+            .death_findings
+            .iter()
+            .any(|d| d.spell_id == 22812 && d.rule == DeathRule::D2),
+        "Barkskin must be flagged during Fear: {:?}",
+        r_druid.death_findings
+    );
+
+    // Dispersion (Shadow Priest 258) is usable during Fear (118699).
+    let priest = arena([(258, ""), (267, ""), (260, ""), (260, "")])
+        + &aura(6, 0, 118699)
+        + &kill(0, 4);
+    let r_priest = review_log("fear-dispersion", priest);
+    assert!(
+        r_priest
+            .death_findings
+            .iter()
+            .any(|d| d.spell_id == 47585 && d.rule == DeathRule::D2),
+        "Dispersion must be flagged during Fear: {:?}",
+        r_priest.death_findings
+    );
+
+    // Blur (Havoc DH 577) is NOT usable during Fear (118699).
+    let dh = arena([(577, ""), (267, ""), (260, ""), (260, "")])
+        + &aura(6, 0, 118699)
+        + &kill(0, 4);
+    let r_dh = review_log("fear-blur", dh);
+    assert!(
+        r_dh.death_findings.iter().all(|d| d.spell_id != 198589),
+        "Blur must remain blocked during Fear: {:?}",
+        r_dh.death_findings
+    );
+
+    // Sleep Walk (360806) and Song of Chi-Ji (198909) are fail-closed for Dispersion (47585).
+    for (tag, cc_id) in [("sleep-walk", 360806u32), ("song-chiji", 198909)] {
+        let log = arena([(258, ""), (1468, ""), (260, ""), (260, "")])
+            + &aura(6, 0, cc_id)
+            + &kill(0, 4);
+        let r = review_log(&format!("dispersion-{tag}"), log);
+        assert!(
+            r.death_findings.iter().all(|d| d.spell_id != 47585),
+            "Dispersion must fail closed during {tag} ({cc_id}): {:?}",
+            r.death_findings
+        );
+    }
+}
+
+#[test]
+fn wave1_pvp_reduction_multipliers_gate_overkill() {
+    // 200 total incoming damage in 3 s, 55 overkill:
+    // - Survival of the Fittest at 25% -> 200 * 25 = 5000 <= 5500 (suppressed; old 30% would be 6000 > 5500).
+    let hit_ok = |t: u32, dmg: u64, ok: i64| {
+        line(
+            t,
+            &format!("SPELL_DAMAGE,Player-1,nil,0,0,Player-0,nil,0,0,123,\"Hit\",4,{dmg},{dmg},{ok},4"),
+        )
+    };
+    let hunter = arena([(254, "(1,126488,1)"), (260, ""), (260, ""), (260, "")])
+        + &cast(2, 0, 186265)
+        + &hit_ok(8, 100, -1)
+        + &hit_ok(10, 100, 55)
+        + &died(10, 0);
+    let r_hunter = review_log("pvp-sotf-25", hunter);
+    assert!(
+        r_hunter.death_findings.iter().all(|d| d.spell_id != 264735),
+        "25% PvP SotF must be suppressed when 200*25 <= 55*100"
+    );
+
+    // Divine Protection at 35% -> 200 * 35 = 7000 > 5500 (fires; old 20% would be 4000 <= 5500).
+    let pala = arena([(70, ""), (260, ""), (260, ""), (260, "")])
+        + &cast(2, 0, 642)
+        + &hit_ok(8, 100, -1)
+        + &hit_ok(10, 100, 55)
+        + &died(10, 0);
+    let r_pala = review_log("pvp-dp-35", pala);
+    assert!(
+        r_pala.death_findings.iter().any(|d| d.spell_id == 498),
+        "35% PvP Divine Protection must fire when 200*35 > 55*100"
+    );
 }

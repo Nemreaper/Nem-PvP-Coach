@@ -2,6 +2,27 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [0.8.0] - 2026-12-22
+
+### Combat-Log Parser & State Tracking (`RULE_VERSION = 6`, `DATA_REVISION = 3`)
+- Added `SPELL_DISPEL` event parsing and unit HP column extraction to the arena combat-log parser.
+- Added a single-pass 20-second diminishing-returns (DR) and immunity/protection ledger across every round.
+
+### New Coaching Slip Detectors
+- `ctl.walled` — flags crowd-control casts landed into full DR or active immunity.
+- `ctl.wakeup` — flags damage that breaks teammate crowd control, with a 250 ms in-flight grace window.
+- `brst.sealed` — flags major offensive burst spent into enemy immunity windows.
+- `brst.bounce` — flags offensive burst fired into spell reflection or damage redirection.
+
+### Defensive & Crowd-Control Catalog Accuracy
+- Marked Roar of Sacrifice and Unending Resolve as usable while stunned.
+- Classified Axe Toss as a stun and mapped Incapacitating Roar (`99`) to the incapacitate DR category.
+- Refined PvP damage-reduction handling and fail-closed fear/Dispersion eligibility checks.
+
+### Seamless History Migration
+- Bumped analysis storage to `RULE_VERSION = 6` / `DATA_REVISION = 3` with automatic read fallback that preserves previously imported v5 rounds even when original combat log files are gone.
+- Kept v5 and v6 coaching trend lines cleanly separated with clear UI notices in Trends.
+
 ## [0.7.0] - 2026-12-22
 
 ### Performance
