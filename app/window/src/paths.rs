@@ -172,14 +172,46 @@ pub struct Settings {
 }
 impl Settings {
     pub fn load(dir: &Path) -> Self {
-        fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_with_notice(dir).0
     }
+
+    /// Load `settings.json`. If the file exists but cannot be parsed, preserve the original
+    /// corrupt bytes in `settings.json.bad` before returning defaults and a user-visible notice.
+    pub fn load_with_notice(dir: &Path) -> (Self, Option<String>) {
+        let path = dir.join("settings.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read settings.json ({e}). Default settings were loaded."
+                    )),
+                );
+            }
+        };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(settings) => (settings, None),
+            Err(_) => {
+                let bad_path = dir.join("settings.json.bad");
+                if crate::logger_addon::write_atomic_bytes(&bad_path, &bytes).is_err() {
+                    let _ = fs::write(&bad_path, &bytes);
+                }
+                (
+                    Self::default(),
+                    Some(
+                        "Saved settings could not be read and were reset to defaults. The original file was backed up to settings.json.bad."
+                            .into(),
+                    ),
+                )
+            }
+        }
+    }
+
     pub fn save(&self, dir: &Path) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(dir.join("settings.json"), s);
+            let _ = crate::logger_addon::write_atomic(&dir.join("settings.json"), &s);
         }
     }
 }
@@ -625,6 +657,52 @@ mod tests {
         assert!(only_unrated.allows_bracket("Battleground"));
         assert!(!only_unrated.allows_bracket("RBG"));
         assert!(!only_unrated.allows_bracket("Blitz"));
+    }
+
+    #[test]
+    fn p6_corrupt_settings_backed_up_to_dot_bad_and_atomic_save_leaves_no_tmp() {
+        let t = std::env::temp_dir().join(format!("mc-settings-p6-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+
+        let corrupt = b"{ \"logs_dir\": \"C:/WoW\", \"starred\": [\"m1\", corrupt";
+        fs::write(t.join("settings.json"), corrupt).unwrap();
+
+        let (mut loaded, notice) = Settings::load_with_notice(&t);
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("settings.json.bad")),
+            "expected user-visible notice mentioning settings.json.bad, got {notice:?}"
+        );
+        assert_eq!(loaded.starred, Vec::<String>::new());
+        assert_eq!(
+            fs::read(t.join("settings.json.bad")).unwrap(),
+            corrupt,
+            "original corrupt bytes must be preserved in settings.json.bad"
+        );
+
+        // Saving defaults afterwards atomically replaces settings.json without touching .bad.
+        loaded.logs_dir = Some(PathBuf::from("C:/Detected/Logs"));
+        loaded.save(&t);
+        assert_eq!(
+            fs::read(t.join("settings.json.bad")).unwrap(),
+            corrupt,
+            "settings.json.bad must remain untouched after saving defaults"
+        );
+        let (reloaded, notice2) = Settings::load_with_notice(&t);
+        assert!(notice2.is_none());
+        assert_eq!(reloaded.logs_dir, Some(PathBuf::from("C:/Detected/Logs")));
+
+        // No stray .tmp files left behind.
+        let names: Vec<String> = fs::read_dir(&t)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains(".tmp.")), "{names:?}");
+
+        let _ = fs::remove_dir_all(&t);
     }
 }
 

@@ -75,8 +75,8 @@ pub struct Unit {
     /// 0.0 to 1.0, from the last advanced-logging sample before the moment.
     pub health: Option<f32>,
     pub dead: bool,
-    /// Crowd control or immunity, with the time left when the log shows its end.
-    pub aura: Option<(String, Option<u32>)>,
+    /// Crowd control or immunity `(name, remaining_ms, is_immunity)`.
+    pub aura: Option<(String, Option<u32>, bool)>,
 }
 
 pub struct Row {
@@ -84,10 +84,14 @@ pub struct Row {
     pub offset: i64,
     pub who: Spec,
     pub you: bool,
+    pub ally: bool,
+    /// True when the same spec appears on both teams in this round.
+    pub mirror: bool,
     pub verb: Verb,
     pub spell: String,
     pub id: u32,
-    pub target: Option<(Spec, bool)>,
+    /// Target `(spec, ally, is_you)`.
+    pub target: Option<(Spec, bool, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -329,7 +333,13 @@ impl Timelines {
                             a.to.unwrap_or(u32::MAX).saturating_sub(at),
                         )
                     })
-                    .map(|a| (a.name.clone(), a.to.map(|to| to - at)));
+                    .map(|a| {
+                        (
+                            a.name.clone(),
+                            a.to.map(|to| to - at),
+                            CATALOG.immune.contains(&a.id) && !CATALOG.control.contains(&a.id),
+                        )
+                    });
                 Unit {
                     spec: self.players[i].spec.clone(),
                     you: Some(i) == self.me,
@@ -342,41 +352,98 @@ impl Timelines {
             .collect()
     }
 
-    /// Up to `max` casts around the moment: the owner's, kicks and control first.
-    pub fn around(&self, at: u32, max: usize) -> Vec<Row> {
+    /// Up to `max` casts around the moment, prioritizing causal/focused spells and
+    /// casts immediately adjacent to `at`, returning `(rows, total_near)`.
+    pub fn around_for(
+        &self,
+        at: u32,
+        max: usize,
+        focus_spell: Option<&str>,
+        focus_text: Option<&str>,
+    ) -> (Vec<Row>, usize) {
         let mut near: Vec<&Event> = self
             .events
             .iter()
             .filter(|e| e.at.abs_diff(at) <= AROUND_MS)
             .collect();
+        let total_near = near.len();
         let rank = |e: &Event| {
-            if Some(e.who) == self.me && e.verb != Verb::Landed || e.verb == Verb::Kicked {
+            let dist = e.at.abs_diff(at);
+            let is_focus_own = Some(e.who) == self.me
+                && focus_spell.is_some_and(|s| s == e.spell)
+                && dist <= 250;
+            let is_focus_mentioned = !e.spell.is_empty()
+                && focus_text.is_some_and(|t| t.contains(e.spell.as_str()))
+                && dist <= 1500;
+            let is_kick_here = e.verb == Verb::Kicked && dist <= 500;
+            if is_focus_own || is_focus_mentioned || is_kick_here {
                 0
-            } else if e.verb == Verb::Landed {
+            } else if dist <= 600
+                && (Some(e.who) == self.me
+                    || matches!(
+                        e.verb,
+                        Verb::Started | Verb::Finished | Verb::Landed | Verb::Kicked
+                    ))
+            {
                 1
-            } else if matches!(e.verb, Verb::Started | Verb::Finished) {
+            } else if (Some(e.who) == self.me && e.verb != Verb::Landed) || e.verb == Verb::Kicked {
                 2
-            } else {
+            } else if e.verb == Verb::Landed {
                 3
+            } else if matches!(e.verb, Verb::Started | Verb::Finished) {
+                4
+            } else {
+                5
             }
         };
         near.sort_by_key(|e| (rank(e), e.at.abs_diff(at)));
         near.truncate(max);
-        near.sort_by_key(|e| e.at);
+        // Chronological order; for identical timestamps before `at`, put the highest-priority
+        // causal cast closest to `at` so it sits directly adjacent to the focused event.
+        near.sort_by_key(|e| {
+            let tie = if e.at <= at {
+                usize::MAX - rank(e)
+            } else {
+                rank(e)
+            };
+            (e.at, tie)
+        });
         let team = self.my_team();
-        near.into_iter()
+        let is_mirror = |who: usize| {
+            let p = &self.players[who];
+            p.spec.id != 0
+                && self
+                    .players
+                    .iter()
+                    .any(|o| o.team != p.team && o.spec.id == p.spec.id)
+        };
+        let rows = near
+            .into_iter()
             .map(|e| Row {
                 offset: i64::from(e.at) - i64::from(at),
                 who: self.players[e.who].spec.clone(),
                 you: Some(e.who) == self.me,
+                ally: self.players[e.who].team == team,
+                mirror: is_mirror(e.who),
                 verb: e.verb,
                 spell: e.spell.clone(),
                 id: e.id,
-                target: e
-                    .target
-                    .map(|i| (self.players[i].spec.clone(), self.players[i].team == team)),
+                target: e.target.map(|i| {
+                    (
+                        self.players[i].spec.clone(),
+                        self.players[i].team == team,
+                        Some(i) == self.me,
+                    )
+                }),
             })
-            .collect()
+            .collect();
+        (rows, total_near)
+    }
+
+    /// Up to `max` casts around the moment: immediate context, kicks, control, and own casts.
+    #[cfg(test)]
+    pub fn around(&self, at: u32, max: usize) -> Vec<Row> {
+        self.around_for(at, max, None, None).0
     }
 
     /// The owner's ability at a moment, by its base cooldown and charges.
@@ -458,7 +525,7 @@ mod tests {
         assert_eq!(units.len(), 2);
         assert!(units[0].you && units[0].spec.name == "Marksmanship");
         assert_eq!(units[0].health, Some(0.9));
-        assert_eq!(units[0].aura, Some(("Fear".into(), Some(2000))));
+        assert_eq!(units[0].aura, Some(("Fear".into(), Some(2000), false)));
         assert_eq!((units[1].ally, units[1].health), (false, Some(0.4)));
         let rows = t.around(6000, 8);
         let verbs: Vec<Verb> = rows.iter().map(|r| r.verb).collect();
@@ -467,5 +534,100 @@ mod tests {
         assert_eq!(t.readiness(7000, 147362, 24000, 1), Readiness::Wait(18000));
         assert_eq!(t.readiness(26000, 147362, 24000, 1), Readiness::Ready);
         assert_eq!(t.readiness(7000, 147362, 24000, 2), Readiness::Ready);
+    }
+
+    #[test]
+    fn around_for_pins_causal_enemy_cast_and_owner_kick_at_tight_row_limits() {
+        let mut log = line(0, "ARENA_MATCH_START,1505,42,3v3,1");
+        for (i, spec) in [(0, 254), (1, 267)] {
+            log += &line(
+                0,
+                &format!("COMBATANT_INFO,Player-{i},{i},{}{spec},[]", "0,".repeat(22)),
+            );
+        }
+        let named = |ms: u32, kind: &str, src: u32, id: u32, spell: &str| {
+            let flags = if src == 0 { "0x511" } else { "0x548" };
+            line(
+                ms,
+                &format!(
+                    "{kind},Player-{src},\"P{src}\",{flags},0,Player-{src},\"P{src}\",{flags},0,{id},\"{spell}\",0x1,Player-{src},0,90,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+                ),
+            )
+        };
+        // Earlier routine owner DPS casts (> 1s before kick)
+        log += &named(8870, "SPELL_CAST_SUCCESS", 0, 19434, "Aimed Shot");
+        log += &named(8875, "SPELL_CAST_SUCCESS", 0, 185358, "Arcane Shot");
+        log += &named(9750, "SPELL_CAST_SUCCESS", 0, 264735, "Survival of the Fittest");
+        // Enemy Chaos Bolt finishes 63 ms before owner's late Counter Shot
+        log += &named(7500, "SPELL_CAST_START", 1, 116858, "Chaos Bolt");
+        log += &named(9937, "SPELL_CAST_SUCCESS", 1, 116858, "Chaos Bolt");
+        log += &named(10000, "SPELL_CAST_SUCCESS", 0, 147362, "Counter Shot");
+        // Later CC landed
+        log += &line(
+            10300,
+            "SPELL_AURA_APPLIED,Player-1,\"P1\",0x548,0,Player-0,\"P0\",0x511,0,118699,\"Fear\",0x20,DEBUFF",
+        );
+        log += &line(
+            12060,
+            "SPELL_AURA_APPLIED,Player-1,\"P1\",0x548,0,Player-0,\"P0\",0x511,0,5211,\"Mighty Bash\",0x20,DEBUFF",
+        );
+
+        let t = Timelines::parse(&log);
+        let focus_text = "Counter Shot hit 63 ms after Chaos Bolt finished, giving Precognition.";
+
+        // Tightest 1180x720 limit (2 rows): BOTH Chaos Bolt and Counter Shot must be present.
+        let (rows2, total) = t.around_for(10000, 2, Some("Counter Shot"), Some(focus_text));
+        assert_eq!(total, 8);
+        let spells2: Vec<&str> = rows2.iter().map(|r| r.spell.as_str()).collect();
+        assert_eq!(spells2, ["Chaos Bolt", "Counter Shot"]);
+
+        // Default 1440x900 limit (6 rows): Chaos Bolt and Counter Shot must both be present.
+        let (rows6, _) = t.around_for(10000, 6, Some("Counter Shot"), Some(focus_text));
+        let spells6: Vec<&str> = rows6.iter().map(|r| r.spell.as_str()).collect();
+        assert!(spells6.contains(&"Chaos Bolt"), "{spells6:?}");
+        assert!(spells6.contains(&"Counter Shot"), "{spells6:?}");
+    }
+
+    #[test]
+    fn mirror_specs_owner_target_and_immunity_flag_are_distinguished() {
+        let mut log = line(0, "ARENA_MATCH_START,1505,42,3v3,1");
+        // Owner MM Hunter (team 0), Ally Resto Shaman (team 0), Enemy Resto Shaman (team 1), Enemy Warlock (team 1)
+        for (i, team, spec) in [(0, 0, 254), (1, 0, 264), (2, 1, 264), (3, 1, 267)] {
+            log += &line(
+                0,
+                &format!("COMBATANT_INFO,Player-{i},{team},{}{spec},[]", "0,".repeat(22)),
+            );
+        }
+        // Enemy Resto Shaman lands Lightning Lasso (305485) on Ally Resto Shaman; Enemy Warlock lands Fear on Owner;
+        // Enemy Warlock gets Precognition (377362, immunity).
+        log += &line(
+            5000,
+            "SPELL_AURA_APPLIED,Player-2,\"P2\",0x548,0,Player-1,\"P1\",0x512,0,305485,\"Lightning Lasso\",0x8,DEBUFF",
+        );
+        log += &line(
+            5100,
+            "SPELL_AURA_APPLIED,Player-3,\"P3\",0x548,0,Player-0,\"P0\",0x511,0,118699,\"Fear\",0x20,DEBUFF",
+        );
+        log += &line(
+            5200,
+            "SPELL_AURA_APPLIED,Player-3,\"P3\",0x548,0,Player-3,\"P3\",0x548,0,377362,\"Precognition\",0x1,BUFF",
+        );
+        let t = Timelines::parse(&log);
+        let (rows, _) = t.around_for(5100, 10, None, None);
+        let lasso = rows.iter().find(|r| r.spell == "Lightning Lasso").unwrap();
+        assert!(!lasso.ally && lasso.mirror, "enemy mirror Resto Shaman must be flagged");
+        assert!(matches!(lasso.target, Some((_, true, false))));
+
+        let fear = rows.iter().find(|r| r.spell == "Fear").unwrap();
+        assert!(!fear.ally && !fear.mirror);
+        assert!(matches!(fear.target, Some((_, true, true))), "owner target must set is_you=true");
+
+        let units = t.units(5300);
+        let warlock = units.iter().find(|u| u.spec.id == 267).unwrap();
+        assert_eq!(
+            warlock.aura,
+            Some(("Precognition".into(), None, true)),
+            "Precognition must be flagged as immunity, not CC"
+        );
     }
 }

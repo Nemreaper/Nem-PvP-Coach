@@ -78,4 +78,4 @@ Everything runs locally with SQLite storage and zero external uploads. Keep your
 
 ## License
 
-Bundled open-source fonts (Barlow and IBM Plex Mono) are distributed under the SIL Open Font License (`licenses/` and `app/window/assets/fonts/`).
+Bundled open-source fonts (Barlow and IBM Plex Mono) are distributed under the SIL Open Font License (`licenses/`).

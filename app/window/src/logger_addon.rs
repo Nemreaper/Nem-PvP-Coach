@@ -65,10 +65,14 @@ pub fn detect_status(addons_dir: Option<&Path>, skipped: bool) -> AddonStatus {
             && let Some(installed) = parse_toc_version(&toc)
         {
             let bundled = bundled_version();
+            let toc_matches = toc
+                .bytes()
+                .filter(|&b| b != b'\r')
+                .eq(BUNDLED_TOC.bytes().filter(|&b| b != b'\r'));
             let lua_matches = fs::read(&lua_path)
                 .map(|bytes| bytes == BUNDLED_LUA.as_bytes())
                 .unwrap_or(false);
-            if installed == bundled && lua_matches {
+            if installed == bundled && toc_matches && lua_matches {
                 return AddonStatus::Installed {
                     version: installed.to_string(),
                 };
@@ -126,7 +130,7 @@ fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     fs::rename(tmp, dest)
 }
 
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -142,6 +146,10 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    write_atomic_bytes(path, content.as_bytes())
 }
 
 /// Install or update `NemPvPLogger` inside `addons_dir` atomically, writing `Config.lua`
@@ -261,9 +269,11 @@ mod tests {
         );
 
         // Toggle modes and rewrite Config.lua atomically.
-        let mut modes = LogModes::default();
-        modes.arena_2v2 = false;
-        modes.unrated_bg = true;
+        let modes = LogModes {
+            arena_2v2: false,
+            unrated_bg: true,
+            ..Default::default()
+        };
         write_config(&addons, modes).unwrap();
         let cfg = fs::read_to_string(addons.join(ADDON_DIR_NAME).join(CONFIG_FILE)).unwrap();
         assert!(cfg.contains("arena2v2 = false,"));
@@ -547,6 +557,61 @@ mod tests {
         assert_eq!(
             fs::read(addon_dir.join(LUA_FILE)).unwrap(),
             BUNDLED_LUA.as_bytes()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p11_toc_interface_change_detects_update_and_ignores_crlf_differences() {
+        let base = std::env::temp_dir().join(format!("mc-addon-p11-toc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let addons = base.join("_retail_").join("Interface").join("AddOns");
+        let addon_dir = addons.join(ADDON_DIR_NAME);
+        fs::create_dir_all(&addon_dir).unwrap();
+
+        install_or_update(&addons, LogModes::default()).unwrap();
+        let bundled = bundled_version();
+
+        // CRLF vs LF line-ending difference alone must still count as Installed.
+        let lf_toc = BUNDLED_TOC.replace("\r\n", "\n");
+        let crlf_toc = lf_toc.replace('\n', "\r\n");
+        fs::write(addon_dir.join(TOC_FILE), &lf_toc).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: bundled.into(),
+            }
+        );
+        fs::write(addon_dir.join(TOC_FILE), &crlf_toc).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::Installed {
+                version: bundled.into(),
+            }
+        );
+
+        // Changing ## Interface while keeping ## Version identical must report UpdateAvailable.
+        let stale_interface_toc = lf_toc
+            .lines()
+            .map(|line| {
+                if line.starts_with("## Interface:") {
+                    "## Interface: 110002"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_ne!(stale_interface_toc, lf_toc);
+        fs::write(addon_dir.join(TOC_FILE), &stale_interface_toc).unwrap();
+        assert_eq!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable {
+                installed: bundled.into(),
+                bundled: bundled.into(),
+            }
         );
 
         let _ = fs::remove_dir_all(&base);

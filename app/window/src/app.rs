@@ -3,17 +3,19 @@ use crate::{
     Args,
     export::{self, ExportOutcome},
     logger_addon::{self, AddonStatus},
+    matches_view::{ROW_H, SHUFFLE_ROW_H},
+    model,
     paths::{self, LogModes, Settings},
     snapshot::Timelines,
     theme::install,
     updater::Updater,
-    util::{is_shuffle, round_counts},
+    util::{bracket_name, date_parts, day_heading, is_shuffle, round_counts, short_label, unused_share},
     worker::{self, Worker},
 };
 use eframe::egui;
 use engine::{Match, Outcome, Report};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
@@ -45,7 +47,7 @@ pub enum TrendTab {
 }
 
 /// The left rail of the Matches tab.
-#[derive(PartialEq, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 pub enum Shelf {
     All,
     Bracket(String),
@@ -136,14 +138,107 @@ pub struct Filters {
     pub oldest_first: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct MatchesCacheKey {
+    pub report_gen: u64,
+    pub matches_len: usize,
+    pub first_id: Option<String>,
+    pub last_id: Option<String>,
+    pub log_modes: LogModes,
+    pub shelf: Shelf,
+    pub spec: Option<String>,
+    pub map: Option<String>,
+    pub result: Option<Outcome>,
+    pub mistakes_only: bool,
+    pub oldest_first: bool,
+    pub starred: Vec<String>,
+}
+
+pub(crate) enum MatchListItem {
+    DayHeader {
+        y: f32,
+        height: f32,
+        heading: String,
+        summary: String,
+    },
+    MatchRow {
+        y: f32,
+        height: f32,
+        row_h: f32,
+        match_idx: usize,
+        shuffle: bool,
+        mistake_count: usize,
+    },
+}
+
+impl MatchListItem {
+    pub(crate) fn y(&self) -> f32 {
+        match self {
+            MatchListItem::DayHeader { y, .. } | MatchListItem::MatchRow { y, .. } => *y,
+        }
+    }
+
+    pub(crate) fn height(&self) -> f32 {
+        match self {
+            MatchListItem::DayHeader { height, .. } | MatchListItem::MatchRow { height, .. } => {
+                *height
+            }
+        }
+    }
+}
+
+pub(crate) struct MatchesCache {
+    pub key: MatchesCacheKey,
+    pub shelf_items: Vec<(Shelf, String, usize)>,
+    pub spec_record: engine::Score,
+    pub spec_record_title: String,
+    pub specs: Vec<String>,
+    pub maps: Vec<String>,
+    pub visible: Vec<usize>,
+    pub items: Vec<MatchListItem>,
+    pub total_height: f32,
+    pub recomputes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TrendsCacheKey {
+    pub report_gen: u64,
+    pub matches_len: usize,
+    pub first_id: Option<String>,
+    pub last_id: Option<String>,
+    pub log_modes: LogModes,
+    pub spec: Option<String>,
+    pub bracket: Option<String>,
+    pub window: engine::TimeWindow,
+    pub now_bucket: i64,
+}
+
+pub(crate) struct TrendsCache {
+    pub key: TrendsCacheKey,
+    pub specs: Vec<String>,
+    pub filtered_indices: Vec<usize>,
+    pub records: engine::Records,
+    pub insights: engine::Insights,
+    pub unused_points: Vec<(usize, f64, String)>,
+    pub cc_points: Vec<(usize, f64, String)>,
+    pub recomputes: u64,
+}
+
 pub struct App {
     pub data: PathBuf,
     pub report: Report,
+    pub(crate) report_gen: u64,
     pub sel: Option<usize>,
     pub round: usize,
     pub page: Page,
     pub tab: ReviewTab,
     pub cd_filter: &'static str,
+    /// Show all casts in the ±3 s window instead of the prioritized subset.
+    pub all_casts: bool,
+    /// Last `(round_id, at_ms, all_casts)` scrolled to center the focused cast row.
+    pub(crate) casts_scroll_key: Option<(String, u32, bool)>,
+    /// Match navigation order carried into Review when opened from Trends.
+    pub(crate) review_list: Option<Vec<usize>>,
     /// Show other players' death findings too.
     pub lobby: bool,
     pub focus: Option<Focus>,
@@ -167,11 +262,16 @@ pub struct App {
     pub importing: Option<(usize, usize)>,
     pub status: String,
     pub error: Option<String>,
+    pub settings_notice: Option<String>,
+    pub(crate) pending_reset: bool,
+    pub(crate) reset_failed: bool,
     pub confirm_reset: bool,
     /// Match whose "not every round logged" strip was closed.
     pub(crate) strip_closed: Option<String>,
     /// The log lines of the round on screen, read once.
     pub(crate) snapshot: Option<(String, Result<Rc<Timelines>, String>)>,
+    pub(crate) matches_cache: Option<Rc<MatchesCache>>,
+    pub(crate) trends_cache: Option<Rc<TrendsCache>>,
     pub(crate) zoom: Option<f32>,
     pub(crate) worker: Worker,
     pub updater: Updater,
@@ -208,7 +308,7 @@ impl App {
         started: Instant,
     ) -> Self {
         install(&cc.egui_ctx);
-        let mut settings = Settings::load(&data);
+        let (mut settings, settings_notice) = Settings::load_with_notice(&data);
         let logs = args
             .logs
             .clone()
@@ -244,12 +344,16 @@ impl App {
         let logger_status = logger_addon::detect_status(addons_dir.as_deref(), logger_skipped);
         let t = Instant::now();
         let db = data.join("coach.sqlite");
-        let (report, error) = match engine::load(&db) {
-            Ok(r) => (r, None),
-            Err(e) => (
-                Report::default(),
-                Some(format!("Saved results could not be read: {e}")),
-            ),
+        let (report, error) = if db.exists() {
+            match engine::load(&db) {
+                Ok(r) => (r, None),
+                Err(e) => (
+                    Report::default(),
+                    Some(format!("Saved results could not be read: {e}")),
+                ),
+            }
+        } else {
+            (Report::default(), None)
         };
         let load_ms = t.elapsed().as_secs_f64() * 1000.0;
         let known = report
@@ -272,11 +376,15 @@ impl App {
         let (export_tx, export_rx) = mpsc::channel();
         let mut app = Self {
             data,
+            report_gen: 0,
             sel: None,
             round: 0,
             page: Page::Matches,
             tab: ReviewTab::Mistakes,
             cd_filter: "all",
+            all_casts: false,
+            casts_scroll_key: None,
+            review_list: None,
             lobby: args.lobby,
             focus: None,
             filters: Filters {
@@ -310,9 +418,14 @@ impl App {
             importing: None,
             status: String::new(),
             error,
+            settings_notice,
+            pending_reset: false,
+            reset_failed: false,
             confirm_reset: false,
             strip_closed: None,
             snapshot: None,
+            matches_cache: None,
+            trends_cache: None,
             zoom: args.zoom,
             worker,
             updater,
@@ -488,6 +601,323 @@ impl App {
             out.reverse();
         }
         out
+    }
+
+    fn matches_cache_valid(&self) -> bool {
+        let Some(cache) = &self.matches_cache else {
+            return false;
+        };
+        let k = &cache.key;
+        k.report_gen == self.report_gen
+            && k.matches_len == self.report.matches.len()
+            && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
+            && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
+            && k.log_modes == self.log_modes
+            && k.shelf == self.filters.shelf
+            && k.spec == self.filters.spec
+            && k.map == self.filters.map
+            && k.result == self.filters.result
+            && k.mistakes_only == self.filters.mistakes_only
+            && k.oldest_first == self.filters.oldest_first
+            && k.starred == self.starred
+    }
+
+    pub(crate) fn ensure_matches_cache(&mut self) -> Rc<MatchesCache> {
+        if self.matches_cache_valid() {
+            return Rc::clone(self.matches_cache.as_ref().unwrap());
+        }
+        let recomputes = self.matches_cache.as_ref().map_or(0, |c| c.recomputes) + 1;
+        let key = MatchesCacheKey {
+            report_gen: self.report_gen,
+            matches_len: self.report.matches.len(),
+            first_id: self.report.matches.first().map(|m| m.id.clone()),
+            last_id: self.report.matches.last().map(|m| m.id.clone()),
+            log_modes: self.log_modes,
+            shelf: self.filters.shelf.clone(),
+            spec: self.filters.spec.clone(),
+            map: self.filters.map.clone(),
+            result: self.filters.result,
+            mistakes_only: self.filters.mistakes_only,
+            oldest_first: self.filters.oldest_first,
+            starred: self.starred.clone(),
+        };
+
+        let mut specs: Vec<String> = self.report.records.own_spec.keys().cloned().collect();
+        specs.sort();
+
+        let mut maps_set: BTreeSet<&str> = BTreeSet::new();
+        let mut spec_refs: Vec<&Match> = Vec::new();
+        let mut bracket_counts: HashMap<&str, usize> = HashMap::new();
+        let mut starred_count = 0usize;
+
+        for m in &self.report.matches {
+            if !self.log_modes.allows_bracket(&m.bracket) {
+                continue;
+            }
+            maps_set.insert(m.map.as_str());
+            if self
+                .filters
+                .spec
+                .as_ref()
+                .is_none_or(|s| m.own.label() == *s)
+            {
+                spec_refs.push(m);
+                *bracket_counts.entry(m.bracket.as_str()).or_insert(0) += 1;
+                if self.starred.contains(&m.id) {
+                    starred_count += 1;
+                }
+            }
+        }
+        let maps: Vec<String> = maps_set.into_iter().map(str::to_string).collect();
+
+        let mut shelf_items = vec![(Shelf::All, "All Matches".to_string(), spec_refs.len())];
+        for b in ["Shuffle", "3v3", "2v2"] {
+            shelf_items.push((
+                Shelf::Bracket(b.into()),
+                bracket_name(b),
+                bracket_counts.get(b).copied().unwrap_or(0),
+            ));
+        }
+        let mut rest: Vec<&str> = bracket_counts
+            .keys()
+            .copied()
+            .filter(|b| !["Shuffle", "3v3", "2v2"].contains(b))
+            .collect();
+        rest.sort_unstable();
+        for b in rest {
+            shelf_items.push((
+                Shelf::Bracket(b.into()),
+                bracket_name(b),
+                bracket_counts.get(b).copied().unwrap_or(0),
+            ));
+        }
+        shelf_items.push((Shelf::Starred, "Starred".into(), starred_count));
+
+        let spec_record = engine::records(&spec_refs).overall;
+        let spec_record_title = match spec_refs.first() {
+            Some(m) if self.filters.spec.is_some() => format!("{} RECORD", short_label(&m.own)),
+            _ => "RECORD".into(),
+        };
+
+        let f = &self.filters;
+        let mut shown_with_counts: Vec<(usize, usize)> = Vec::new();
+        for (i, m) in self.report.matches.iter().enumerate() {
+            if !self.log_modes.allows_bracket(&m.bracket) {
+                continue;
+            }
+            let shelf_ok = match &f.shelf {
+                Shelf::All => true,
+                Shelf::Bracket(b) => &m.bracket == b,
+                Shelf::Starred => self.starred.contains(&m.id),
+            };
+            if !shelf_ok
+                || f.result.is_some_and(|want| outcome(m) != want)
+                || f.spec.as_ref().is_some_and(|s| m.own.label() != *s)
+                || f.map.as_ref().is_some_and(|x| &m.map != x)
+            {
+                continue;
+            }
+            let n = model::count(m);
+            if f.mistakes_only && n == 0 {
+                continue;
+            }
+            shown_with_counts.push((i, n));
+        }
+        if !f.oldest_first {
+            shown_with_counts.reverse();
+        }
+        let visible: Vec<usize> = shown_with_counts.iter().map(|&(i, _)| i).collect();
+
+        // Precompute per-day match counts and scored W-L totals in O(N) without cloning Match.
+        let mut day_totals: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+        for &(i, _) in &shown_with_counts {
+            let m = &self.report.matches[i];
+            let d = m.date.split(' ').next().unwrap_or("");
+            let entry = day_totals.entry(d).or_insert((0, 0, 0));
+            entry.0 += 1;
+            for r in &m.rounds {
+                if r.complete {
+                    match r.result {
+                        Outcome::Win => entry.1 += 1,
+                        Outcome::Loss => entry.2 += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut items = Vec::with_capacity(shown_with_counts.len() + day_totals.len());
+        let mut last_day = "";
+        let mut y = 0.0f32;
+        for (i, mistake_count) in shown_with_counts {
+            let m = &self.report.matches[i];
+            let d = m.date.split(' ').next().unwrap_or("");
+            if d != last_day {
+                let (cnt, wins, losses) = day_totals.get(d).copied().unwrap_or((0, 0, 0));
+                let s = if cnt == 1 { "match" } else { "matches" };
+                let height = 36.0;
+                items.push(MatchListItem::DayHeader {
+                    y,
+                    height,
+                    heading: day_heading(&m.date),
+                    summary: format!("{cnt} {s} · {wins}–{losses}"),
+                });
+                y += height;
+                last_day = d;
+            }
+            let shuffle = is_shuffle(m);
+            let row_h = if shuffle {
+                SHUFFLE_ROW_H - 2.0
+            } else {
+                ROW_H - 2.0
+            };
+            let height = row_h + 9.0;
+            items.push(MatchListItem::MatchRow {
+                y,
+                height,
+                row_h,
+                match_idx: i,
+                shuffle,
+                mistake_count,
+            });
+            y += height;
+        }
+
+        let cache = Rc::new(MatchesCache {
+            key,
+            shelf_items,
+            spec_record,
+            spec_record_title,
+            specs,
+            maps,
+            visible,
+            items,
+            total_height: y,
+            recomputes,
+        });
+        self.matches_cache = Some(Rc::clone(&cache));
+        cache
+    }
+
+    fn trends_cache_valid(&self, now_bucket: i64) -> bool {
+        let Some(cache) = &self.trends_cache else {
+            return false;
+        };
+        let k = &cache.key;
+        k.report_gen == self.report_gen
+            && k.matches_len == self.report.matches.len()
+            && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
+            && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
+            && k.log_modes == self.log_modes
+            && k.spec == self.rec_spec
+            && k.bracket == self.rec_bracket
+            && k.window == self.rec_window
+            && k.now_bucket == now_bucket
+    }
+
+    pub(crate) fn ensure_trends_cache(&mut self, now_ms: i64) -> Rc<TrendsCache> {
+        let now_bucket = match self.rec_window {
+            engine::TimeWindow::All => 0,
+            engine::TimeWindow::Last7Days => now_ms / 60_000,
+        };
+        if self.trends_cache_valid(now_bucket) {
+            return Rc::clone(self.trends_cache.as_ref().unwrap());
+        }
+        let recomputes = self.trends_cache.as_ref().map_or(0, |c| c.recomputes) + 1;
+        let key = TrendsCacheKey {
+            report_gen: self.report_gen,
+            matches_len: self.report.matches.len(),
+            first_id: self.report.matches.first().map(|m| m.id.clone()),
+            last_id: self.report.matches.last().map(|m| m.id.clone()),
+            log_modes: self.log_modes,
+            spec: self.rec_spec.clone(),
+            bracket: self.rec_bracket.clone(),
+            window: self.rec_window,
+            now_bucket,
+        };
+
+        let mut specs: Vec<String> = self.report.records.own_spec.keys().cloned().collect();
+        specs.sort();
+
+        let allowed_refs: Vec<&Match> = self
+            .report
+            .matches
+            .iter()
+            .filter(|m| self.log_modes.allows_bracket(&m.bracket))
+            .collect();
+        let filtered: Vec<(usize, &Match)> = engine::filter_matches(
+            &self.report.matches,
+            self.rec_spec.as_deref(),
+            self.rec_bracket.as_deref(),
+            self.rec_window,
+            now_ms,
+        )
+        .into_iter()
+        .filter(|(_, m)| self.log_modes.allows_bracket(&m.bracket))
+        .collect();
+        let filtered_indices: Vec<usize> = filtered.iter().map(|(i, _)| *i).collect();
+        let filtered_refs: Vec<&Match> = filtered.iter().map(|(_, m)| *m).collect();
+        let records = engine::records(&filtered_refs);
+        let insights = engine::insights(
+            &allowed_refs,
+            self.rec_spec.as_deref(),
+            self.rec_bracket.as_deref(),
+            self.rec_window,
+            now_ms,
+        );
+
+        let mut unused_points = Vec::with_capacity(filtered.len());
+        let mut cc_points = Vec::with_capacity(filtered.len());
+        for (index, m) in filtered {
+            let (day, _, time) = date_parts(&m.date);
+            let what = format!("{} · {day} {time}", m.map);
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for r in &m.rounds {
+                if let Some((share, _)) = unused_share(r) {
+                    sum += share;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let v = sum / cnt as f64;
+                unused_points.push((
+                    index,
+                    v,
+                    format!("{what}\n{v:.0}% of the time ready and unused"),
+                ));
+            }
+            let dur: u64 = m.rounds.iter().map(|r| u64::from(r.duration_ms)).sum();
+            if dur > 0 {
+                let taken: u64 = m.rounds.iter().map(|r| u64::from(r.control_ms)).sum();
+                let v = 100.0 * taken as f64 / dur as f64;
+                cc_points.push((
+                    index,
+                    v,
+                    format!("{what}\n{v:.0}% of the match in crowd control"),
+                ));
+            }
+        }
+
+        let cache = Rc::new(TrendsCache {
+            key,
+            specs,
+            filtered_indices,
+            records,
+            insights,
+            unused_points,
+            cc_points,
+            recomputes,
+        });
+        self.trends_cache = Some(Rc::clone(&cache));
+        cache
+    }
+
+    /// Clear a cached failed/missing-log timeline snapshot so restored logs load on refresh.
+    pub(crate) fn clear_failed_snapshot(&mut self) {
+        if self.snapshot.as_ref().is_some_and(|(_, r)| r.is_err()) {
+            self.snapshot = None;
+        }
     }
 
     pub fn toggle_star(&mut self, id: &str) {

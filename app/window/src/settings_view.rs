@@ -52,6 +52,18 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         });
 }
 
+fn path_box(ui: &mut Ui, path: &str) {
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            wrapped(ui, path, mono(13.0), INK2);
+        });
+}
+
 fn folder(app: &mut App, ui: &mut Ui) {
     card(ui, |ui| {
         heading(ui, "World of Warcraft logs");
@@ -59,7 +71,8 @@ fn folder(app: &mut App, ui: &mut Ui) {
             .logs
             .as_ref()
             .map_or("Not found".into(), |p| p.display().to_string());
-        ui.label(RichText::new(path).font(mono(13.0)).color(INK2));
+        path_box(ui, &path);
+        ui.add_space(2.0);
         let ok = app.folder != Folder::Missing;
         let text = if ok {
             format!("Watching this folder. {} log files.", app.log_files)
@@ -94,20 +107,19 @@ fn status_pill(ui: &mut Ui, status: &AddonStatus) {
         AddonStatus::NotInstalled => ("Not installed", GOLD, INK, NEUTRAL_BG, BORDER_HI, None),
         AddonStatus::Skipped => ("Skipped", MUTED, INK2, NEUTRAL_BG, BORDER, None),
     };
-    let resp = Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.5, dot);
-                ui.label(RichText::new(label).font(semi(12.0)).color(fg));
-            });
-        })
-        .response;
+    let g = ui.painter().layout_no_wrap(label.into(), semi(12.0), fg);
+    let pill_w = 10.0 + 7.0 + 6.0 + g.size().x + 10.0;
+    let pill_h = (g.size().y + 8.0).max(22.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 11.0, bg);
+    p.rect_stroke(rect, 11.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    p.circle_filled(pos2(rect.left() + 13.5, rect.center().y), 3.5, dot);
+    p.galley(
+        pos2(rect.left() + 23.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
     if let Some(tip) = hover {
         resp.on_hover_text(tip);
     }
@@ -220,15 +232,7 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
             .addons_dir
             .as_ref()
             .map_or_else(|| "WoW AddOns folder not found".into(), |p| p.display().to_string());
-        Frame::new()
-            .fill(WELL)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(path_text).font(mono(13.0)).color(INK2));
-            });
+        path_box(ui, &path_text);
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
@@ -326,15 +330,32 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
 
         divider(ui);
 
-        state(
-            ui,
-            last_info.as_ref().map(|_| true),
-            "Combat logging: handled automatically by NemPvPLogger above, or use your own combat logger.",
-        );
+        let log_state_text = if is_installed {
+            "Combat logging: managed automatically by NemPvPLogger."
+        } else if last_info.is_some() {
+            "Combat logging: logs detected from another logger (or install NemPvPLogger above)."
+        } else {
+            "Combat logging: no logs detected yet. Install NemPvPLogger above or enable a combat logger."
+        };
+        let acl_state_text = match (is_installed, last_info.as_ref().map(|(has_acl, _)| *has_acl)) {
+            (true, _) => {
+                "Advanced Combat Logging: turned on automatically by NemPvPLogger. Needed for spec, health, and cooldowns."
+            }
+            (false, Some(true)) => {
+                "Advanced Combat Logging: detected in your latest logged round. Needed for spec, health, and cooldowns."
+            }
+            (false, Some(false)) => {
+                "Advanced Combat Logging: missing in your latest round. Install NemPvPLogger above or enable it in WoW Options -> Network."
+            }
+            (false, None) => {
+                "Advanced Combat Logging: install NemPvPLogger above or enable it in WoW Options -> Network."
+            }
+        };
+        state(ui, last_info.as_ref().map(|_| true), log_state_text);
         state(
             ui,
             last_info.as_ref().map(|(has_acl, _)| *has_acl),
-            "Advanced Combat Logging: turned on automatically by NemPvPLogger (or enable in WoW Options -> Network). Needed for your spec, health, and cooldowns.",
+            acl_state_text,
         );
         if let Some((_, date)) = &last_info {
             let (day, _, time) = date_parts(date);
@@ -353,15 +374,14 @@ fn data(app: &mut App, ui: &mut Ui) {
     let notes = app.notes();
     card(ui, |ui| {
         heading(ui, "Saved data");
+        path_box(ui, &app.data.display().to_string());
+        ui.add_space(2.0);
         ui.label(
-            RichText::new(app.data.display().to_string())
-                .font(mono(13.0))
-                .color(INK2),
-        );
-        ui.label(
-            RichText::new("Your logs are only read. Nothing is sent anywhere.")
-                .font(body(13.5))
-                .color(INK2),
+            RichText::new(
+                "Your combat logs stay local and are never uploaded. Only release-version checks contact GitHub.",
+            )
+            .font(body(13.5))
+            .color(INK2),
         );
         let busy = matches!(app.updater.status, UpdateStatus::Checking { .. });
         let mut check_clicked = false;

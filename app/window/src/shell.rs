@@ -38,6 +38,8 @@ impl App {
             self.logs = Some(logs.clone());
             self.folder = Folder::Unknown;
             self.error = None;
+            self.pending_reset = false;
+            self.reset_failed = false;
             self.worker_seen = false;
             self.export_source_cache = None;
             let _ = self.worker.tx.send(Cmd::SetLogs(logs));
@@ -47,29 +49,38 @@ impl App {
     pub fn refresh(&mut self) {
         self.status = "Checking for new matches…".into();
         self.manual_refresh = true;
+        self.pending_reset = false;
+        self.reset_failed = false;
         self.export_source_cache = None;
+        self.clear_failed_snapshot();
         let _ = self.worker.tx.send(Cmd::Refresh);
     }
 
     /// Forget the saved results and build them again from the logs that still exist.
+    /// Keeps existing saved results visible until the worker confirms deletion succeeded.
     pub fn reset_database(&mut self) {
-        self.report = Default::default();
-        self.sel = None;
-        self.snapshot = None;
-        self.export_source_cache = None;
-        self.news = None;
+        self.status = "Resetting saved results…".into();
+        self.error = None;
+        self.pending_reset = true;
+        self.reset_failed = false;
         let _ = self.worker.tx.send(Cmd::Reset);
     }
 
     pub(crate) fn keyboard(&mut self, ctx: &egui::Context) {
-        if ctx.memory(|m| m.focused().is_some()) {
+        if egui::Popup::is_any_open(ctx) {
             return;
         }
+        let any_focus = ctx.memory(|m| m.focused().is_some());
         let key = |k| ctx.input(|i| i.key_pressed(k));
-        let (up, down) = (key(Key::ArrowUp), key(Key::ArrowDown));
+        let (up, down) = (!any_focus && key(Key::ArrowUp), !any_focus && key(Key::ArrowDown));
         match self.page {
             Page::Matches => {
-                let list = self.visible();
+                let enter = !any_focus && key(Key::Enter);
+                if !(up || down || enter) {
+                    return;
+                }
+                let cache = self.ensure_matches_cache();
+                let list = &cache.visible;
                 if list.is_empty() {
                     return;
                 }
@@ -81,28 +92,52 @@ impl App {
                     _ => None,
                 };
                 if let Some(p) = next {
-                    self.select(list[p]);
+                    let target = list[p];
+                    self.select(target);
                 }
-                if key(Key::Enter) && here.is_some() {
+                if enter && here.is_some() {
+                    self.review_list = None;
                     self.page = Page::Review;
                 }
             }
             Page::Review => {
-                // Up and Down walk the listed matches, Left and Right the Shuffle rounds.
-                let list = self.visible();
-                if let Some(p) = list.iter().position(|&i| Some(i) == self.sel) {
-                    if up && p > 0 {
-                        self.select(list[p - 1]);
-                    }
-                    if down && p + 1 < list.len() {
-                        self.select(list[p + 1]);
+                // Up and Down walk the active match sequence (Trends list when opened from Trends,
+                // else Matches list, else all allowed matches); Left and Right walk Shuffle rounds.
+                if up || down {
+                    let list: Vec<usize> = if let Some(rl) = &self.review_list
+                        && self.sel.is_some_and(|s| rl.contains(&s))
+                    {
+                        rl.clone()
+                    } else {
+                        let cache = self.ensure_matches_cache();
+                        if self.sel.is_some_and(|s| cache.visible.contains(&s)) {
+                            cache.visible.clone()
+                        } else {
+                            (0..self.report.matches.len())
+                                .rev()
+                                .filter(|&i| {
+                                    self.log_modes
+                                        .allows_bracket(&self.report.matches[i].bracket)
+                                })
+                                .collect()
+                        }
+                    };
+                    if let Some(p) = list.iter().position(|&i| Some(i) == self.sel) {
+                        if up && p > 0 {
+                            let target = list[p - 1];
+                            self.select(target);
+                        }
+                        if down && p + 1 < list.len() {
+                            let target = list[p + 1];
+                            self.select(target);
+                        }
                     }
                 }
                 let rounds = self.current().map_or(1, |m| m.rounds.len());
-                if key(Key::ArrowLeft) && self.round > 0 {
+                if !any_focus && key(Key::ArrowLeft) && self.round > 0 {
                     self.set_round(self.round - 1);
                 }
-                if key(Key::ArrowRight) && self.round + 1 < rounds {
+                if !any_focus && key(Key::ArrowRight) && self.round + 1 < rounds {
                     self.set_round(self.round + 1);
                 }
                 if key(Key::Escape) {
@@ -147,6 +182,14 @@ impl App {
                     ORANGE,
                 );
             }
+            if resp.has_focus() {
+                p.rect_stroke(
+                    r.shrink2(vec2(3.0, 6.0)),
+                    4.0,
+                    Stroke::new(1.5, ORANGE_HI),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let color = if on || resp.hovered() { INK } else { INK2 };
             p.text(r.center(), Align2::CENTER_CENTER, name, semi(14.0), color);
             if resp.clicked() {
@@ -166,7 +209,10 @@ impl App {
         p.rect_stroke(
             button,
             5.0,
-            Stroke::new(1.0, BORDER),
+            Stroke::new(
+                if resp.has_focus() { 1.5 } else { 1.0 },
+                if resp.has_focus() { ORANGE_HI } else { BORDER },
+            ),
             egui::StrokeKind::Inside,
         );
         p.text(
@@ -632,70 +678,109 @@ impl App {
                 }
             }
         }
-        while let Ok(msg) = self.worker.rx.try_recv() {
-            self.worker_seen = true;
-            match msg {
-                Msg::Progress { done, total } => {
-                    self.importing = Some((done, total));
-                    self.folder = Folder::Ok;
-                }
-                Msg::Report {
-                    report,
-                    changed,
-                    auto,
-                    files,
-                } => {
-                    // The very first import of a folder has nothing to compare with.
-                    let first = self.report.matches.is_empty() && !auto && !self.manual_refresh;
-                    let prev = self.current().map(|m| m.id.clone());
-                    let had_default = self.filters.spec == self.default_spec()
-                        && self.rec_spec == self.default_spec();
-                    self.report = *report;
-                    self.log_files = files;
-                    self.folder = Folder::Ok;
-                    self.importing = None;
-                    self.error = None;
-                    let n = self.report.matches.len();
-                    self.sel = prev
-                        .as_ref()
-                        .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
-                        .or(n.checked_sub(1));
-                    if had_default {
-                        self.reset_specs();
+        loop {
+            match self.worker.rx.try_recv() {
+                Ok(msg) => {
+                    self.worker_seen = true;
+                    match msg {
+                        Msg::Progress { done, total } => {
+                            self.importing = Some((done, total));
+                            self.folder = Folder::Ok;
+                        }
+                        Msg::Report {
+                            report,
+                            changed,
+                            auto,
+                            files,
+                        } => {
+                            // The very first import of a folder has nothing to compare with.
+                            let first =
+                                self.report.matches.is_empty() && !auto && !self.manual_refresh;
+                            let prev = self.current().map(|m| m.id.clone());
+                            let had_default = self.filters.spec == self.default_spec()
+                                && self.rec_spec == self.default_spec();
+                            self.report = *report;
+                            self.report_gen = self.report_gen.wrapping_add(1);
+                            self.log_files = files;
+                            self.folder = Folder::Ok;
+                            self.importing = None;
+                            self.error = None;
+                            self.pending_reset = false;
+                            self.reset_failed = false;
+                            let n = self.report.matches.len();
+                            self.sel = prev
+                                .as_ref()
+                                .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
+                                .or(n.checked_sub(1));
+                            if had_default {
+                                self.reset_specs();
+                            }
+                            // A round still being written has new lines to read.
+                            self.snapshot = None;
+                            self.export_source_cache = None;
+                            self.status = watching(files);
+                            let told = !first && self.announce(&changed, prev.as_deref(), now);
+                            if !told && self.manual_refresh {
+                                self.toast = Some(Toast::info("No new matches", now));
+                            }
+                            self.manual_refresh = false;
+                            self.apply_args();
+                        }
+                        Msg::Idle { files } => {
+                            self.folder = Folder::Ok;
+                            self.log_files = files;
+                            self.importing = None;
+                            self.export_source_cache = None;
+                            self.clear_failed_snapshot();
+                            self.status = watching(files);
+                            if self.manual_refresh {
+                                self.toast = Some(Toast::info("No new matches", now));
+                            }
+                            self.manual_refresh = false;
+                        }
+                        Msg::ResetCleared => {
+                            self.report = Default::default();
+                            self.report_gen = self.report_gen.wrapping_add(1);
+                            self.sel = None;
+                            self.snapshot = None;
+                            self.export_source_cache = None;
+                            self.news = None;
+                            self.pending_reset = false;
+                            self.reset_failed = false;
+                            self.error = None;
+                        }
+                        Msg::NoFolder => {
+                            self.folder = Folder::Missing;
+                            self.importing = None;
+                            self.pending_reset = false;
+                            self.status = "No WoW folder chosen".into();
+                            self.manual_refresh = false;
+                        }
+                        Msg::Error(e) => {
+                            self.error = Some(e);
+                            self.importing = None;
+                            if self.pending_reset {
+                                self.pending_reset = false;
+                                self.reset_failed = true;
+                            }
+                            self.status = "Import failed".into();
+                            self.manual_refresh = false;
+                        }
                     }
-                    // A round still being written has new lines to read.
-                    self.snapshot = None;
-                    self.export_source_cache = None;
-                    self.status = watching(files);
-                    let told = !first && self.announce(&changed, prev.as_deref(), now);
-                    if !told && self.manual_refresh {
-                        self.toast = Some(Toast::info("No new matches", now));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.worker_seen = true;
+                    self.importing = None;
+                    self.manual_refresh = false;
+                    if self.error.is_none() {
+                        self.error = Some(
+                            "The background log importer stopped unexpectedly. Restart the app to resume watching logs."
+                                .into(),
+                        );
                     }
-                    self.manual_refresh = false;
-                    self.apply_args();
-                }
-                Msg::Idle { files } => {
-                    self.folder = Folder::Ok;
-                    self.log_files = files;
-                    self.importing = None;
-                    self.export_source_cache = None;
-                    self.status = watching(files);
-                    if self.manual_refresh {
-                        self.toast = Some(Toast::info("No new matches", now));
-                    }
-                    self.manual_refresh = false;
-                }
-                Msg::NoFolder => {
-                    self.folder = Folder::Missing;
-                    self.importing = None;
-                    self.status = "No WoW folder chosen".into();
-                    self.manual_refresh = false;
-                }
-                Msg::Error(e) => {
-                    self.error = Some(e);
-                    self.importing = None;
-                    self.status = "Import failed".into();
-                    self.manual_refresh = false;
+                    self.status = "Import thread stopped".into();
+                    break;
                 }
             }
         }
@@ -819,6 +904,8 @@ impl App {
     }
 
     /// Non-blocking first-run onboarding banner for NemPvPLogger (hidden on Settings).
+    /// Full 2-line bar on Matches; slim single-line strip on Review and Trends so tight
+    /// 1180x720 viewports keep maximum vertical room for Arena State and Trends cards.
     pub(crate) fn onboarding_banner(&mut self, ui: &mut Ui, now: f64) {
         if self.page == Page::Settings || self.logger_status != AddonStatus::NotInstalled {
             return;
@@ -826,88 +913,123 @@ impl App {
         let mut install_clicked = false;
         let mut browse_clicked = false;
         let mut skip_clicked = false;
-        let path_note = self.addons_dir.as_ref().map(|p| {
-            let s = p.display().to_string();
-            logger_addon::truncate_path(&s, 56)
-        });
+        let full_path = self.addons_dir.as_ref().map(|p| p.display().to_string());
+        let max_path_chars = ((ui.available_width() - 560.0) / 7.2).clamp(36.0, 96.0) as usize;
+        let path_note = full_path
+            .as_deref()
+            .map(|s| logger_addon::truncate_path(s, max_path_chars));
         let has_addons_dir = self.addons_dir.is_some();
+        let slim = self.page != Page::Matches;
 
-        let resp = Frame::new()
-            .fill(ORANGE_BG)
-            .stroke(Stroke::new(1.0, ORANGE))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new("Auto-log PvP matches")
-                                .font(semi(14.0))
-                                .color(INK),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Install the lightweight NemPvPLogger addon to automatically record your PvP combat logs and turn on Advanced Combat Logging.",
-                            )
-                            .font(body(12.5))
-                            .color(INK2),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Already logging PvP with Archon, WarcraftLogs, or another addon? Click Skip.",
-                            )
-                            .font(body(12.0))
-                            .color(INK2),
-                        );
-                        if let Some(p) = &path_note {
-                            ui.label(RichText::new(p).font(mono(12.0)).color(MUTED));
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let skip_btn = egui::Button::new(
-                            RichText::new("Skip, I already log PvP")
-                                .font(body(12.5))
-                                .color(MUTED),
-                        )
-                        .frame(false);
-                        if ui
-                            .add(skip_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            skip_clicked = true;
-                        }
-                        if !has_addons_dir && chip(ui, "Browse WoW folder…", false) {
-                            browse_clicked = true;
-                        }
-                        let cta = egui::Button::new(
-                            RichText::new("Install NemPvPLogger")
-                                .font(semi(13.5))
-                                .color(BG),
-                        )
-                        .fill(ORANGE)
-                        .corner_radius(CornerRadius::same(5));
-                        if ui
-                            .add(cta)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            install_clicked = true;
-                        }
-                    });
-                });
+        Frame::new()
+            .inner_margin(Margin {
+                left: 16,
+                right: 16,
+                top: if slim { 6 } else { 8 },
+                bottom: 2,
             })
-            .response;
-        // 3px solid ORANGE left accent bar on inner left edge.
-        let bar = Rect::from_min_size(
-            pos2(resp.rect.left() + 1.0, resp.rect.top() + 1.0),
-            vec2(3.0, (resp.rect.height() - 2.0).max(0.0)),
-        );
-        ui.painter().rect_filled(bar, 2.0, ORANGE);
-        ui.add_space(6.0);
+            .show(ui, |ui| {
+                let resp = Frame::new()
+                    .fill(ORANGE_BG)
+                    .stroke(Stroke::new(1.0, ORANGE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(14, if slim { 6 } else { 8 }))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if slim {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new("Auto-log PvP matches")
+                                        .font(semi(13.0))
+                                        .color(INK),
+                                );
+                                let sub = ui.label(
+                                    RichText::new(
+                                        "· Install NemPvPLogger for automatic PvP logs & Advanced Combat Logging.",
+                                    )
+                                    .font(body(12.0))
+                                    .color(INK2),
+                                );
+                                if let Some(p) = &full_path {
+                                    sub.on_hover_text(format!("Installs into: {p}"));
+                                }
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new("Auto-log PvP matches")
+                                                .font(semi(13.5))
+                                                .color(INK),
+                                        );
+                                        if let Some(p) = &path_note {
+                                            let lbl = ui.label(
+                                                RichText::new(p).font(mono(11.5)).color(MUTED),
+                                            );
+                                            if let Some(full) = &full_path {
+                                                lbl.on_hover_text(full);
+                                            }
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Install NemPvPLogger to auto-record PvP logs & ACL. Already logging PvP with Archon, WarcraftLogs, or another addon? Click Skip.",
+                                        )
+                                        .font(body(12.0))
+                                        .color(INK2),
+                                    );
+                                });
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let skip_label = if slim {
+                                    "Skip"
+                                } else {
+                                    "Skip, I already log PvP"
+                                };
+                                let skip_btn = egui::Button::new(
+                                    RichText::new(skip_label).font(body(12.0)).color(MUTED),
+                                )
+                                .frame(false);
+                                if ui
+                                    .add(skip_btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Hide this prompt (already logging PvP)")
+                                    .clicked()
+                                {
+                                    skip_clicked = true;
+                                }
+                                if !has_addons_dir && chip(ui, "Browse WoW folder…", false) {
+                                    browse_clicked = true;
+                                }
+                                let cta = egui::Button::new(
+                                    RichText::new("Install NemPvPLogger")
+                                        .font(semi(12.5))
+                                        .color(BG),
+                                )
+                                .fill(ORANGE)
+                                .corner_radius(CornerRadius::same(5));
+                                if ui
+                                    .add(cta)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    install_clicked = true;
+                                }
+                            });
+                        });
+                    })
+                    .response;
+                // 3px solid ORANGE left accent bar inset cleanly inside the rounded corners.
+                let bar = Rect::from_min_size(
+                    pos2(resp.rect.left() + 1.0, resp.rect.top() + 5.0),
+                    vec2(3.0, (resp.rect.height() - 10.0).max(0.0)),
+                );
+                ui.painter().rect_filled(bar, 1.5, ORANGE);
+            });
+        ui.add_space(if slim { 2.0 } else { 4.0 });
 
         if install_clicked {
             self.install_or_update_logger(now);
@@ -915,6 +1037,31 @@ impl App {
             self.choose_addons_folder();
         } else if skip_clicked {
             self.skip_logger();
+        }
+    }
+
+    pub(crate) fn settings_notice_banner(&mut self, ui: &mut Ui) {
+        let Some(notice) = self.settings_notice.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        Frame::new()
+            .fill(NEUTRAL_BG)
+            .stroke(Stroke::new(1.0, GOLD))
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings notice").font(semi(14.0)).color(GOLD));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        dismiss = ui.button("Dismiss").clicked();
+                    });
+                });
+                wrapped(ui, &notice, body(13.5), INK);
+            });
+        ui.add_space(8.0);
+        if dismiss {
+            self.settings_notice = None;
         }
     }
 
@@ -931,7 +1078,11 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Try again").clicked() {
                             self.error = None;
-                            self.refresh();
+                            if self.reset_failed {
+                                self.reset_database();
+                            } else {
+                                self.refresh();
+                            }
                         }
                     });
                 });
@@ -981,6 +1132,7 @@ impl eframe::App for App {
                 self.update_drawer(ui);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 self.onboarding_banner(ui, now);
+                self.settings_notice_banner(ui);
                 self.error_banner(ui);
                 self.news_banner(ui, now);
                 let body = ui.available_rect_before_wrap();
@@ -1751,7 +1903,8 @@ mod tests {
         assert!(app.visible().is_empty(), "{:?}", visible_brackets(&app));
 
         // Enable each single mode in isolation and verify exact filtering.
-        let single_checks: [(&str, fn(&mut crate::paths::LogModes), &[&str]); 6] = [
+        type ModeCheck<'a> = (&'a str, fn(&mut crate::paths::LogModes), &'a [&'a str]);
+        let single_checks: [ModeCheck<'_>; 6] = [
             ("2v2", |m| m.arena_2v2 = true, &["2v2", "Skirmish"]),
             ("3v3", |m| m.arena_3v3 = true, &["3v3", "Skirmish"]),
             ("Shuffle", |m| m.solo_shuffle = true, &["Shuffle"]),
@@ -2105,6 +2258,772 @@ mod tests {
         let prev_txt = frame(&mut app, &ctx, size);
         assert!(prev_txt.contains("SURVIVAL") && prev_txt.contains("CRITICAL"), "{prev_txt}");
         assert!(prev_txt.contains("Pain Suppression"), "{prev_txt}");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_caches_recompute_only_on_key_change_and_2000_match_budget() {
+        let dir = std::env::temp_dir().join(format!("mc-p1-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        let mk_spec = |id, class: &str, name: &str| engine::Spec {
+            id,
+            class: class.into(),
+            name: name.into(),
+        };
+        let own = mk_spec(254, "Hunter", "Marksmanship");
+        let enemies = vec![
+            mk_spec(64, "Mage", "Frost"),
+            mk_spec(259, "Rogue", "Assassination"),
+            mk_spec(256, "Priest", "Discipline"),
+        ];
+        let base_round = engine::Round {
+            id: "r".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "Shuffle".into(),
+            map: "Nagrand Arena".into(),
+            map_id: 1505,
+            duration_ms: 95_000,
+            active_ms: 90_000,
+            complete: true,
+            has_end: true,
+            result: Outcome::Win,
+            own: own.clone(),
+            enemies,
+            replay: engine::Replay {
+                build: "12.1.7".into(),
+                ..Default::default()
+            },
+            kicks: vec![engine::Kick {
+                at_ms: 15_000,
+                spell: "Counter Shot".into(),
+                landed: true,
+                reason: "Interrupted Fear.".into(),
+                ..Default::default()
+            }],
+            cooldowns: vec![engine::Cooldown {
+                id: 213691,
+                spell: "Scatter Shot".into(),
+                category: "control".into(),
+                ready_unused_ms: Some(45_000),
+                cd_ms: 30_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut matches = Vec::with_capacity(2000);
+        for i in 0..2000usize {
+            let day = 1 + (i % 14);
+            let date = format!("12/{day}/2026 12:00:00.000-8");
+            let mut rounds = Vec::with_capacity(6);
+            for ri in 0..6usize {
+                let mut r = base_round.clone();
+                r.id = format!("m-{i}-r-{ri}");
+                r.date = date.clone();
+                r.result = if (i + ri) % 2 == 0 {
+                    Outcome::Win
+                } else {
+                    Outcome::Loss
+                };
+                rounds.push(r);
+            }
+            matches.push(Match {
+                id: format!("m-{i}"),
+                date,
+                bracket: "Shuffle".into(),
+                map: "Nagrand Arena".into(),
+                own: own.clone(),
+                duration_ms: 570_000,
+                complete: true,
+                result: Outcome::Draw,
+                rounds,
+                ..Default::default()
+            });
+        }
+        app.report.records = engine::records(&matches);
+        app.report.matches = matches;
+        app.report_gen = app.report_gen.wrapping_add(1);
+        app.sel = Some(1999);
+
+        let size = egui::vec2(1440.0, 900.0);
+
+        // 1. Matches tab: first frame builds cache, second frame hits cache with 0 recomputes.
+        app.page = Page::Matches;
+        let t_cold_matches = std::time::Instant::now();
+        let _ = frame(&mut app, &ctx, size);
+        let cold_matches_ms = t_cold_matches.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(app.matches_cache.as_ref().unwrap().recomputes, 1);
+
+        let t_hit_matches = std::time::Instant::now();
+        let _ = app.ensure_matches_cache();
+        let cache_hit_matches_us = t_hit_matches.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(app.matches_cache.as_ref().unwrap().recomputes, 1);
+
+        let t_warm_matches = std::time::Instant::now();
+        let _ = frame(&mut app, &ctx, size);
+        let warm_matches_ms = t_warm_matches.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            app.matches_cache.as_ref().unwrap().recomputes,
+            1,
+            "idle Matches frame must not recompute cache"
+        );
+        assert!(
+            cache_hit_matches_us < 1000.0,
+            "cached Matches lookup must be sub-millisecond, got {cache_hit_matches_us:.1} us"
+        );
+
+        // Changing a filter invalidates Matches cache exactly once.
+        app.filters.oldest_first = true;
+        let _ = frame(&mut app, &ctx, size);
+        assert_eq!(app.matches_cache.as_ref().unwrap().recomputes, 2);
+        let _ = frame(&mut app, &ctx, size);
+        assert_eq!(app.matches_cache.as_ref().unwrap().recomputes, 2);
+
+        // 2. Trends tab: first frame builds cache, second frame hits cache with 0 recomputes.
+        app.page = Page::Trends;
+        let t_cold_trends = std::time::Instant::now();
+        let _ = frame(&mut app, &ctx, size);
+        let cold_trends_ms = t_cold_trends.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(app.trends_cache.as_ref().unwrap().recomputes, 1);
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let t_hit_trends = std::time::Instant::now();
+        let _ = app.ensure_trends_cache(now_ms);
+        let cache_hit_trends_us = t_hit_trends.elapsed().as_secs_f64() * 1_000_000.0;
+        assert_eq!(app.trends_cache.as_ref().unwrap().recomputes, 1);
+
+        let t_warm_trends = std::time::Instant::now();
+        let _ = frame(&mut app, &ctx, size);
+        let warm_trends_ms = t_warm_trends.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            app.trends_cache.as_ref().unwrap().recomputes,
+            1,
+            "idle Trends frame must not recompute cache"
+        );
+        assert!(
+            cache_hit_trends_us < 1000.0,
+            "cached Trends lookup must be sub-millisecond, got {cache_hit_trends_us:.1} us"
+        );
+
+        // Changing a Trends filter invalidates Trends cache once.
+        app.rec_bracket = Some("Shuffle".into());
+        let _ = frame(&mut app, &ctx, size);
+        assert_eq!(app.trends_cache.as_ref().unwrap().recomputes, 2);
+        let _ = frame(&mut app, &ctx, size);
+        assert_eq!(app.trends_cache.as_ref().unwrap().recomputes, 2);
+
+        // Changing log_modes invalidates both caches.
+        let mut modes = app.log_modes;
+        modes.arena_2v2 = false;
+        app.set_log_modes(modes);
+        app.page = Page::Matches;
+        let _ = frame(&mut app, &ctx, size);
+        assert_eq!(app.matches_cache.as_ref().unwrap().recomputes, 3);
+        app.page = Page::Trends;
+        let _ = frame(&mut app, &ctx, size);
+        assert_eq!(app.trends_cache.as_ref().unwrap().recomputes, 3);
+
+        eprintln!(
+            "P1 2000-match timing: matches cold={cold_matches_ms:.2}ms warm_frame={warm_matches_ms:.2}ms cache_hit={cache_hit_matches_us:.1}us | trends cold={cold_trends_ms:.2}ms warm_frame={warm_trends_ms:.2}ms cache_hit={cache_hit_trends_us:.1}us"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p5_trends_ui_surfaces_unsupported_build_exclusion_notice() {
+        let dir = std::env::temp_dir().join(format!("mc-p5-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        let own = engine::Spec {
+            id: 254,
+            class: "Hunter".into(),
+            name: "Marksmanship".into(),
+        };
+        let mut matches = Vec::new();
+        for i in 0..10 {
+            matches.push(Match {
+                id: format!("sup-{i}"),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: own.clone(),
+                complete: true,
+                result: Outcome::Loss,
+                rounds: vec![engine::Round {
+                    id: format!("sup-r-{i}"),
+                    date: "12/14/2026 12:00:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    complete: true,
+                    has_end: true,
+                    result: Outcome::Loss,
+                    own: own.clone(),
+                    replay: engine::Replay {
+                        build: "12.1.7".into(),
+                        ..Default::default()
+                    },
+                    findings: vec![engine::Finding {
+                        round: 1,
+                        at_ms: 90_000,
+                        fact: "No Scatter Shot cast was logged in 90 s of combat.".into(),
+                        confidence: "High".into(),
+                        tip: "Review Scatter.".into(),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        for i in 0..10 {
+            matches.push(Match {
+                id: format!("unsup-{i}"),
+                date: "12/14/2026 13:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: own.clone(),
+                complete: true,
+                result: Outcome::Loss,
+                rounds: vec![engine::Round {
+                    id: format!("unsup-r-{i}"),
+                    date: "12/14/2026 13:00:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    complete: true,
+                    has_end: true,
+                    result: Outcome::Loss,
+                    own: own.clone(),
+                    replay: engine::Replay {
+                        build: "12.2.0".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        app.report.records = engine::records(&matches);
+        app.report.matches = matches;
+        app.report_gen = app.report_gen.wrapping_add(1);
+        app.page = Page::Trends;
+        let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        assert!(
+            txt.contains("10 scored rounds from unsupported WoW builds excluded"),
+            "Trends UI must announce excluded unsupported-build rounds: {txt}"
+        );
+        assert!(
+            !txt.contains("Improving"),
+            "Trends UI must not report false Improving verdict: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p6_startup_with_corrupt_settings_preserves_bad_file_and_shows_notice() {
+        let dir = std::env::temp_dir().join(format!("mc-p6-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt = b"not valid json { starred: [1, 2, ";
+        std::fs::write(dir.join("settings.json"), corrupt).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        // Simulate startup with folder detection enabled (`no_detect: false`) or explicit save.
+        let args = crate::Args {
+            no_detect: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        // Original corrupt bytes must be preserved in settings.json.bad.
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.bad")).unwrap(),
+            corrupt
+        );
+        assert!(
+            app.settings_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("settings.json.bad")),
+            "expected startup settings notice, got {:?}",
+            app.settings_notice
+        );
+
+        // Notice is rendered visibly in the UI.
+        let txt = frame(&mut app, &ctx, egui::vec2(1280.0, 800.0));
+        assert!(
+            txt.contains("Settings notice") && txt.contains("settings.json.bad"),
+            "settings notice must render in UI: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p9_disconnected_worker_surfaces_visible_error() {
+        let dir = std::env::temp_dir().join(format!("mc-p9-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        // Replace worker with a channel whose sender is immediately dropped.
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        drop(msg_tx);
+        app.worker = crate::worker::Worker {
+            tx: cmd_tx,
+            rx: msg_rx,
+        };
+        app.folder = Folder::Ok;
+        app.importing = Some((0, 3));
+
+        app.poll(1.0);
+        assert!(app.importing.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("stopped unexpectedly")),
+            "expected visible disconnect error, got {:?}",
+            app.error
+        );
+        let txt = frame(&mut app, &ctx, egui::vec2(1280.0, 800.0));
+        assert!(
+            txt.contains("Import failed")
+                && txt.contains("Import error")
+                && txt.contains("stopped unexpectedly"),
+            "UI must display worker disconnect error: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p16_restored_log_clears_failed_snapshot_on_idle_refresh() {
+        use crate::worker::testlog::{death, line, round_start};
+        let dir = std::env::temp_dir().join(format!("mc-p16-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("WoWCombatLog.txt");
+        let log_text = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        ) + &round_start(10, 0)
+            + &death(60, 0, true)
+            + &line(70, "ARENA_MATCH_END,0,60,0,0");
+        std::fs::write(&log_path, &log_text).unwrap();
+        engine::import(&logs, dir.join("coach.sqlite")).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs.clone()),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        let round = app.report.matches[0].rounds[0].clone();
+
+        // Remove the log so timelines() caches a failed snapshot.
+        std::fs::remove_file(&log_path).unwrap();
+        assert!(app.timelines(&round).is_err());
+        assert!(app.snapshot.as_ref().is_some_and(|(_, r)| r.is_err()));
+
+        // Restore the log and deliver Msg::Idle as happens when Refresh finds no changed manifest entry.
+        std::fs::write(&log_path, &log_text).unwrap();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        app.worker = crate::worker::Worker {
+            tx: cmd_tx,
+            rx: msg_rx,
+        };
+        msg_tx.send(Msg::Idle { files: 1 }).unwrap();
+        app.poll(2.0);
+
+        assert!(
+            app.snapshot.is_none(),
+            "Msg::Idle must clear cached failed snapshot"
+        );
+        assert!(
+            app.timelines(&round).is_ok(),
+            "restored log must load immediately after Idle refresh"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n1_failed_reset_preserves_results_and_retry_resends_reset() {
+        let dir = std::env::temp_dir().join(format!("mc-n1-reset-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.report.matches.push(Match {
+            id: "m-keep".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            complete: true,
+            result: Outcome::Win,
+            ..Default::default()
+        });
+        app.report_gen = app.report_gen.wrapping_add(1);
+        app.sel = Some(0);
+        app.folder = Folder::Ok;
+
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        app.worker = crate::worker::Worker {
+            tx: cmd_tx,
+            rx: msg_rx,
+        };
+
+        // Triggering Reset must NOT clear visible matches before the worker confirms deletion.
+        app.reset_database();
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Reset)));
+        assert_eq!(app.report.matches.len(), 1);
+
+        // Worker reports a delete failure: saved results remain shown and reset_failed is set.
+        msg_tx
+            .send(Msg::Error("Could not remove coach.sqlite: locked".into()))
+            .unwrap();
+        app.poll(1.0);
+        assert_eq!(
+            app.report.matches.len(),
+            1,
+            "failed Reset must keep existing saved results visible"
+        );
+        assert!(app.reset_failed);
+
+        let txt = frame(&mut app, &ctx, egui::vec2(1280.0, 800.0));
+        assert!(txt.contains("Nagrand Arena"), "existing match must stay shown: {txt}");
+        assert!(txt.contains("Import error") && txt.contains("Saved results are still shown"), "{txt}");
+
+        // Clicking "Try again" after a failed Reset must retry Cmd::Reset, not Cmd::Refresh.
+        let mut retry_rect = None;
+        let run_banner = |events: Vec<egui::Event>, rect_out: &mut Option<egui::Rect>, app: &mut App| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Default::default(),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.error_banner(ui);
+            });
+            out.textures_delta.clear();
+            fn find_try_again(shape: &egui::Shape, out: &mut Option<egui::Rect>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Try again" => {
+                        *out = Some(egui::Rect::from_min_size(t.pos, t.galley.size()));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find_try_again(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|s| find_try_again(&s.shape, rect_out));
+        };
+        run_banner(vec![], &mut retry_rect, &mut app);
+        let pos = retry_rect.expect("Try again button must render").center();
+        run_banner(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut retry_rect,
+            &mut app,
+        );
+        run_banner(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut retry_rect,
+            &mut app,
+        );
+        assert!(
+            matches!(cmd_rx.try_recv(), Ok(Cmd::Reset)),
+            "Try again after failed Reset must send Cmd::Reset"
+        );
+
+        // Once the worker confirms ResetCleared, the UI clears old results cleanly.
+        msg_tx.send(Msg::ResetCleared).unwrap();
+        app.poll(2.0);
+        assert!(app.report.matches.is_empty());
+        assert!(!app.reset_failed);
+        assert!(app.error.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n1_startup_missing_db_with_stale_manifest_still_reimports_logs() {
+        let dir = std::env::temp_dir().join(format!("mc-n1-missing-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("WoWCombatLog-01.txt");
+        let body = "12/1/2026 01:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n\
+                    12/1/2026 01:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+                    12/1/2026 01:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n";
+        std::fs::write(&log_path, body).unwrap();
+
+        // Create a stale imported-files.json matching the log's exact (size, modified),
+        // while coach.sqlite does NOT exist on disk.
+        let listed = crate::paths::list_logs(&logs);
+        assert_eq!(listed.len(), 1);
+        let (p, size, modified) = &listed[0];
+        let stale_manifest = serde_json::json!({
+            "rule": engine::RULE_VERSION,
+            "data": engine::DATA_REVISION,
+            "files": {
+                p.to_string_lossy().to_string(): [size, modified]
+            }
+        });
+        std::fs::write(
+            dir.join("imported-files.json"),
+            serde_json::to_string(&stale_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(!dir.join("coach.sqlite").exists());
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        let start = std::time::Instant::now();
+        while app.report.matches.is_empty() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.poll(start.elapsed().as_secs_f64());
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            app.report.matches.len(),
+            1,
+            "startup with missing coach.sqlite must not recreate an empty DB before worker invalidates stale manifest"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_review_1180_fits_all_six_players_and_matches_narrow_overflow() {
+        use crate::worker::testlog::line;
+        let dir = std::env::temp_dir().join(format!("mc-v2-1180-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let mut text = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        );
+        text += &line(10, "ARENA_MATCH_START,1505,42,Rated Solo Shuffle,1");
+        // 6 distinct specs (3 allies + 3 enemies) so every row in ARENA STATE is uniquely verifiable.
+        let specs = [
+            (0, 0, 254), // MM Hunter (owner)
+            (1, 0, 260), // Outlaw Rogue (ally)
+            (2, 0, 264), // Resto Shaman (ally)
+            (3, 1, 103), // Feral Druid (enemy)
+            (4, 1, 267), // Destro Warlock (enemy)
+            (5, 1, 256), // Disc Priest (enemy — 6th player!)
+        ];
+        for (i, team, spec) in specs {
+            text += &line(
+                10,
+                &format!("COMBATANT_INFO,Player-{i},{team},{}{spec},[]", "0,".repeat(22)),
+            );
+        }
+        // Owner casts + health samples for all 6 players, then enemy dies to finish R1 (1 of 6 partial Shuffle).
+        text += &line(
+            20,
+            "SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,Player-4,\"P4\",0x548,0,147362,\"Counter Shot\",0x1,Player-0,0,88,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+        );
+        text += &line(
+            70,
+            "UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Player-3,\"P3\",0x548,0x0,0",
+        );
+        text += &line(75, "ARENA_MATCH_END,0,65,0,0");
+
+        std::fs::write(logs.join("WoWCombatLog.txt"), text).unwrap();
+        engine::import(&logs, dir.join("coach.sqlite")).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.logger_status = AddonStatus::NotInstalled;
+        let size = egui::vec2(1180.0, 720.0);
+
+        // Matches at 1180x720: partial 1-of-6 Shuffle with 0 findings shows "No findings" (not "Clean match"),
+        // and enemy roster never silently drops players (either Disc Priest renders or a +N badge renders).
+        app.page = Page::Matches;
+        frame(&mut app, &ctx, size);
+        let matches_seen = frame(&mut app, &ctx, size);
+        assert!(matches_seen.contains("Feral Druid"), "{matches_seen}");
+        assert!(
+            matches_seen.contains("Disc Priest")
+                || matches_seen.contains("+1")
+                || matches_seen.contains("+2"),
+            "narrow Matches row must show all enemies or a +N overflow badge: {matches_seen}"
+        );
+        if app.report.matches[0].rounds[0].findings.is_empty() {
+            assert!(
+                !matches_seen.contains("Clean match"),
+                "partial Shuffle row must not claim Clean match: {matches_seen}"
+            );
+        }
+
+        // Review at 1180x720 with BOTH onboarding banner AND partial-lobby strip open:
+        // collect drawn text along with its clip-intersected vertical bounds and prove all 6 players fit!
+        app.page = Page::Review;
+        frame(&mut app, &ctx, size);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+            ..Default::default()
+        };
+        let mut host = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut host));
+        out.textures_delta.clear();
+
+        let mut visible_texts: Vec<String> = Vec::new();
+        fn collect_visible(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    if r.top() >= clip.top() - 2.0 && r.bottom() <= clip.bottom() + 2.0 {
+                        out.push(t.galley.text().to_string());
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_visible(s, clip, out)),
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            collect_visible(&cs.shape, cs.clip_rect, &mut visible_texts);
+        }
+        let joined = visible_texts.join("\n");
+        for expected in [
+            "MM Hunter (You)",
+            "Outlaw Rogue",
+            "Resto Shaman",
+            "Feral Druid",
+            "Destro Warlock",
+            "Disc Priest",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "1180x720 Review with banners clipped player {expected:?}; visible texts:\n{joined}"
+            );
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_review_arrows_follow_trends_list_outside_matches_filters() {
+        let dir = std::env::temp_dir().join(format!("mc-v3-nav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let line = |h: u32, body: &str| format!("12/1/2026 {h:02}:00:00.000-8  {body}\r\n");
+        let mut text = line(
+            1,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        );
+        for h in [1, 2, 3] {
+            text += &line(h, "ARENA_MATCH_START,1505,42,3v3,1");
+            text += &line(h, "ARENA_MATCH_END,0,40,0,0");
+        }
+        std::fs::write(logs.join("WoWCombatLog.txt"), text).unwrap();
+        engine::import(&logs, dir.join("coach.sqlite")).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        // Filter Matches to Starred (empty), while Trends opens match index 2 with list [2, 1, 0].
+        app.filters.shelf = crate::app::Shelf::Starred;
+        assert!(app.visible().is_empty());
+        app.review_list = Some(vec![2, 1, 0]);
+        app.open(2);
+        assert_eq!(app.page, Page::Review);
+        assert_eq!(app.sel, Some(2));
+
+        press(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.sel, Some(1), "ArrowDown in Review must walk Trends list");
+        press(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.sel, Some(0));
+        press(&mut app, &ctx, Key::ArrowUp);
+        assert_eq!(app.sel, Some(1));
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

@@ -75,7 +75,15 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
         .interact(back, ui.scope_id().with("back"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     p.rect_filled(back, 5.0, if resp.hovered() { SURFACE2 } else { SURFACE });
-    p.rect_stroke(back, 5.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.rect_stroke(
+        back,
+        5.0,
+        Stroke::new(
+            if resp.has_focus() { 1.5 } else { 1.0 },
+            if resp.has_focus() { ORANGE_HI } else { BORDER },
+        ),
+        StrokeKind::Inside,
+    );
     p.text(
         back.center(),
         Align2::CENTER_CENTER,
@@ -114,7 +122,9 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
     } else {
         SURFACE
     };
-    let export_stroke = if source_ok && export_resp.hovered() {
+    let export_stroke = if export_resp.has_focus() {
+        ORANGE_HI
+    } else if source_ok && export_resp.hovered() {
         BORDER_HI
     } else {
         BORDER
@@ -123,7 +133,7 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
     p.rect_stroke(
         export_rect,
         5.0,
-        Stroke::new(1.0, export_stroke),
+        Stroke::new(if export_resp.has_focus() { 1.5 } else { 1.0 }, export_stroke),
         StrokeKind::Inside,
     );
     p.text(
@@ -259,25 +269,42 @@ fn partial_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match) {
         pos2(rect.right() - 86.0, rect.top() + 3.0),
         vec2(62.0, 22.0),
     );
+    let partial_msg = if app.logger_status == crate::logger_addon::AddonStatus::NotInstalled {
+        format!(
+            "{} of 6 rounds logged, so there is no lobby result. Complete 6-round lobbies record automatically once NemPvPLogger is active.",
+            m.rounds.len()
+        )
+    } else {
+        format!(
+            "{} of 6 rounds logged, so there is no lobby result. Check your combat logger or Settings if rounds were missed.",
+            m.rounds.len()
+        )
+    };
     text_fit(
         &p,
         pos2(rect.left() + 24.0, rect.center().y),
         Align2::LEFT_CENTER,
-        &format!(
-            "{} of 6 rounds logged, so there is no lobby result. Install NemPvPLogger in Settings to auto-log every round, or check your combat logger.",
-            m.rounds.len()
-        ),
+        &partial_msg,
         body(12.5),
         GOLD,
         close.left() - rect.left() - 36.0,
     );
-    let resp = ui.interact(close, ui.scope_id().with("dismiss"), Sense::click());
+    let resp = ui
+        .interact(close, ui.scope_id().with("dismiss"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.has_focus() {
+        p.rect_stroke(close, 4.0, Stroke::new(1.5, ORANGE_HI), StrokeKind::Inside);
+    }
     p.text(
         close.center(),
         Align2::CENTER_CENTER,
         "Dismiss",
         body(12.0),
-        if resp.hovered() { INK } else { INK2 },
+        if resp.hovered() || resp.has_focus() {
+            INK
+        } else {
+            INK2
+        },
     );
     if resp.clicked() {
         app.strip_closed = Some(m.id.clone());
@@ -435,10 +462,13 @@ fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: 
             );
         })
         .response;
-    let bar = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
+    let bar = Rect::from_min_size(
+        pos2(resp.rect.left() + 1.0, resp.rect.top() + 5.0),
+        vec2(3.0, (resp.rect.height() - 10.0).max(0.0)),
+    );
     ui.painter().rect_filled(
         bar,
-        2.0,
+        1.5,
         if on {
             ORANGE
         } else {
@@ -450,6 +480,14 @@ fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: 
         ui.scope_id().with(("card", m.at_ms, &m.text)),
         Sense::click(),
     );
+    if click.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            7.0,
+            Stroke::new(1.5, ORANGE_HI),
+            StrokeKind::Inside,
+        );
+    }
     if click
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -765,20 +803,22 @@ fn stage(
     at_ms: u32,
     now: f64,
 ) {
-    let timeline_h = (main.height() * 0.32).clamp(172.0, 228.0);
+    let compact = main.height() < 560.0;
+    let gap = if compact { 10.0 } else { 12.0 };
+    let timeline_h = (main.height() * 0.30).clamp(150.0, 224.0);
     let timeline = Rect::from_min_size(main.min, vec2(main.width(), timeline_h));
     let ri = app.round;
     card_in(ui, timeline, true, |ui| {
         crate::timeline::show(app, ui, r, ri, mistakes, on, at_ms, now);
     });
     let selected = mistakes.iter().find(|m| on == Some(m.key().as_str()));
-    let verdict_h = if main.height() < 600.0 { 66.0 } else { 80.0 };
+    let verdict_h = if compact { 64.0 } else { 80.0 };
     let verdict = Rect::from_min_size(
-        pos2(main.left(), timeline.bottom() + 12.0),
+        pos2(main.left(), timeline.bottom() + gap),
         vec2(main.width(), verdict_h),
     );
     verdict_strip(ui, verdict, selected, at_ms);
-    let top = verdict.bottom() + 12.0;
+    let top = verdict.bottom() + gap;
     let half = (main.width() - 16.0) / 2.0;
     let left = Rect::from_min_max(
         pos2(main.left(), top),
@@ -788,7 +828,7 @@ fn stage(
     let t = app.timelines(r);
     card_in(ui, left, false, |ui| arena_card(ui, &t, at_ms));
     card_in(ui, right, false, |ui| {
-        casts_card(ui, &t, r, selected, at_ms)
+        casts_card(app, ui, &t, r, selected, at_ms)
     });
 }
 
@@ -797,8 +837,11 @@ fn verdict_strip(ui: &mut Ui, rect: Rect, selected: Option<&Mistake>, at_ms: u32
     p.rect_filled(rect, 7.0, SURFACE);
     p.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
     p.rect_filled(
-        Rect::from_min_size(rect.min, vec2(4.0, rect.height())),
-        2.0,
+        Rect::from_min_size(
+            pos2(rect.left() + 1.0, rect.top() + 5.0),
+            vec2(3.5, (rect.height() - 10.0).max(0.0)),
+        ),
+        1.5,
         ORANGE,
     );
     let clock_box = Rect::from_min_size(
@@ -899,90 +942,122 @@ fn arena_card(ui: &mut Ui, t: &Result<Rc<Timelines>, String>, at_ms: u32) {
         }
     };
     let allies = units.iter().filter(|u| u.ally).count();
-    let row_h = ((ui.available_height() - 44.0) / units.len().max(1) as f32).clamp(19.0, 27.0);
-    for (i, u) in units.iter().enumerate() {
-        if i == 0 || i == allies {
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-            ui.painter().text(
-                r.left_center(),
-                Align2::LEFT_CENTER,
-                if u.ally { "ALLY TEAM" } else { "ENEMY TEAM" },
-                semi(11.5),
-                MUTED,
-            );
-        }
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
-        let p = ui.painter();
-        let y = r.center().y;
-        let color = class_color(&u.spec.class);
-        let name_w = (r.width() * 0.34).clamp(104.0, 150.0);
-        let you = if u.you { " (You)" } else { "" };
-        text_fit(
-            p,
-            pos2(r.left(), y),
-            Align2::LEFT_CENTER,
-            &format!("{}{you}", short_label(&u.spec)),
-            semi(12.5),
-            color,
-            name_w - 6.0,
-        );
-        let aura_w = (r.width() * 0.27).clamp(84.0, 112.0);
-        let pct_x = r.right() - aura_w - 10.0;
-        let bar = Rect::from_min_max(
-            pos2(r.left() + name_w, y - 3.5),
-            pos2((pct_x - 40.0).max(r.left() + name_w + 20.0), y + 3.5),
-        );
-        p.rect_filled(bar, 3.5, WELL);
-        p.rect_stroke(bar, 3.5, Stroke::new(1.0, BORDER), StrokeKind::Outside);
-        if let Some(h) = u.health.filter(|h| *h > 0.0) {
-            p.rect_filled(
-                Rect::from_min_size(bar.min, vec2(bar.width() * h, bar.height())),
-                3.5,
-                color,
-            );
-        }
-        let pct = u
-            .health
-            .map_or("–".to_string(), |h| format!("{:.0}%", h * 100.0));
-        p.text(pos2(pct_x, y), Align2::RIGHT_CENTER, pct, monob(12.0), INK2);
-        let box_r = Rect::from_min_max(pos2(r.right() - aura_w, y - 9.5), pos2(r.right(), y + 9.5));
-        let mut tip = None;
-        if u.dead {
-            pill(p, box_r, "Dead", semi(11.5), LOSS, LOSS_BG, LOSS_BORDER);
-        } else if let Some((name, left)) = &u.aura {
-            let text = match left {
-                Some(ms) => format!("{name} · {}", secs1(*ms)),
-                None => name.clone(),
-            };
-            p.rect_filled(box_r, 3.0, ORANGE_BG);
-            p.rect_stroke(
-                box_r,
-                3.0,
-                Stroke::new(1.0, ORANGE.gamma_multiply(0.5)),
-                StrokeKind::Inside,
-            );
+    let teams = usize::from(allies > 0) + usize::from(allies < units.len());
+    let avail_h = ui.available_height();
+    let tall = avail_h > 300.0;
+    let header_h = if avail_h < 185.0 { 16.0 } else { 20.0 };
+    let team_gap = if tall && teams > 1 { 10.0 } else { 0.0 };
+    let max_row_h = if tall { 34.0 } else { 27.0 };
+    let units_avail = (avail_h - teams as f32 * header_h - team_gap - 4.0).max(0.0);
+    let row_h = (units_avail / units.len().max(1) as f32).clamp(18.0, max_row_h);
+    let needed_h = teams as f32 * header_h + team_gap + units.len() as f32 * row_h;
+    let half_box = (row_h * 0.42).clamp(7.5, 10.0);
+    let draw_units = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (i, u) in units.iter().enumerate() {
+            if i == allies && team_gap > 0.0 {
+                ui.add_space(team_gap);
+            }
+            if i == 0 || i == allies {
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
+                ui.painter().text(
+                    r.left_center(),
+                    Align2::LEFT_CENTER,
+                    if u.ally { "ALLY TEAM" } else { "ENEMY TEAM" },
+                    semi(11.5),
+                    MUTED,
+                );
+            }
+            let (r, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+            let p = ui.painter();
+            let y = r.center().y;
+            let color = class_color(&u.spec.class);
+            let name_w = (r.width() * 0.34).clamp(104.0, 150.0);
+            let you = if u.you { " (You)" } else { "" };
             text_fit(
                 p,
-                box_r.center(),
-                Align2::CENTER_CENTER,
-                &text,
-                semi(11.5),
-                ORANGE_HI,
-                box_r.width() - 6.0,
+                pos2(r.left(), y),
+                Align2::LEFT_CENTER,
+                &format!("{}{you}", short_label(&u.spec)),
+                semi(12.5),
+                color,
+                name_w - 6.0,
             );
-            tip = Some(text);
-        } else {
-            p.text(
-                box_r.center(),
-                Align2::CENTER_CENTER,
-                "Free",
-                body(11.5),
-                MUTED,
+            let aura_w = (r.width() * 0.27).clamp(84.0, 112.0);
+            let pct_x = r.right() - aura_w - 10.0;
+            let bar = Rect::from_min_max(
+                pos2(r.left() + name_w, y - 3.5),
+                pos2((pct_x - 40.0).max(r.left() + name_w + 20.0), y + 3.5),
             );
+            p.rect_filled(bar, 3.5, WELL);
+            p.rect_stroke(bar, 3.5, Stroke::new(1.0, BORDER), StrokeKind::Outside);
+            if let Some(h) = u.health.filter(|h| *h > 0.0) {
+                p.rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * h, bar.height())),
+                    3.5,
+                    color,
+                );
+            }
+            let pct = u
+                .health
+                .map_or("–".to_string(), |h| format!("{:.0}%", h * 100.0));
+            p.text(pos2(pct_x, y), Align2::RIGHT_CENTER, pct, monob(12.0), INK2);
+            let box_r = Rect::from_min_max(
+                pos2(r.right() - aura_w, y - half_box),
+                pos2(r.right(), y + half_box),
+            );
+            let mut tip = None;
+            if u.dead {
+                pill(p, box_r, "Dead", semi(11.5), LOSS, LOSS_BG, LOSS_BORDER);
+            } else if let Some((name, left, is_immune)) = &u.aura {
+                let text = match left {
+                    Some(ms) => format!("{name} · {}", secs1(*ms)),
+                    None => name.clone(),
+                };
+                let (bg, bd, fg) = if *is_immune {
+                    (INFO.gamma_multiply(0.14), INFO.gamma_multiply(0.55), INFO)
+                } else {
+                    (ORANGE_BG, ORANGE.gamma_multiply(0.5), ORANGE_HI)
+                };
+                p.rect_filled(box_r, 3.0, bg);
+                p.rect_stroke(box_r, 3.0, Stroke::new(1.0, bd), StrokeKind::Inside);
+                text_fit(
+                    p,
+                    box_r.center(),
+                    Align2::CENTER_CENTER,
+                    &text,
+                    semi(11.5),
+                    fg,
+                    box_r.width() - 6.0,
+                );
+                tip = Some(if *is_immune {
+                    format!("{text} (CC immunity)")
+                } else {
+                    text
+                });
+            } else {
+                p.text(
+                    box_r.center(),
+                    Align2::CENTER_CENTER,
+                    "Free",
+                    body(11.5),
+                    MUTED,
+                );
+            }
+            if let Some(t) = tip {
+                resp.on_hover_text(t);
+            }
         }
-        if let Some(t) = tip {
-            resp.on_hover_text(t);
-        }
+    };
+    if needed_h > avail_h + 1.0 {
+        egui::ScrollArea::vertical()
+            .id_salt(("arena-units", at_ms))
+            .auto_shrink([false, false])
+            .show(ui, draw_units);
+    } else {
+        draw_units(ui);
     }
 }
 
@@ -1004,6 +1079,9 @@ fn row_job(row: &Row, own_buff: bool) -> egui::text::LayoutJob {
     if row.you {
         add("You", semi(12.5), class_color(&row.who.class));
     } else {
+        if row.mirror {
+            add(if row.ally { "ally " } else { "enemy " }, body(12.0), INK2);
+        }
         add(
             &short_label(&row.who),
             semi(12.5),
@@ -1019,18 +1097,23 @@ fn row_job(row: &Row, own_buff: bool) -> egui::text::LayoutJob {
     };
     add(verb, body(12.5), INK2);
     add(&row.spell, semi(12.5), INK);
-    if let Some((spec, ally)) = row.target.as_ref().filter(|_| !own_buff) {
-        let who = format!(
-            " on {} {}",
-            if *ally { "ally" } else { "enemy" },
-            short_label(spec)
-        );
-        add(&who, body(12.5), INK2);
+    if let Some((spec, ally, is_you)) = row.target.as_ref().filter(|_| !own_buff) {
+        if *is_you {
+            add(" on you", body(12.5), INK2);
+        } else {
+            let who = format!(
+                " on {} {}",
+                if *ally { "ally" } else { "enemy" },
+                short_label(spec)
+            );
+            add(&who, body(12.5), INK2);
+        }
     }
     j
 }
 
 fn casts_card(
+    app: &mut App,
     ui: &mut Ui,
     t: &Result<Rc<Timelines>, String>,
     r: &Round,
@@ -1038,14 +1121,14 @@ fn casts_card(
     at_ms: u32,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    card_title(
-        ui,
-        &format!("CASTS AROUND {}", clock(at_ms)),
-        "3 seconds either side",
-    );
     let t = match t {
         Ok(t) if !t.is_empty() => t,
         _ => {
+            card_title(
+                ui,
+                &format!("CASTS AROUND {}", clock(at_ms)),
+                "3 seconds either side",
+            );
             wrapped(
                 ui,
                 "Casts and cooldowns need the round's log lines.",
@@ -1055,49 +1138,172 @@ fn casts_card(
             return;
         }
     };
-    let area = ui.available_rect_before_wrap();
-    let grid_h = 82.0_f32.min(area.height() * 0.45);
-    let fit = (((area.height() - grid_h - 4.0) / 29.0) as usize).max(1);
-    let rows = t.around(at_ms, fit.min(8));
-    if rows.is_empty() {
-        wrapped(ui, "No casts logged in these seconds.", body(13.0), INK2);
-    }
     let spell = selected
         .filter(|m| m.who.is_none())
         .and_then(|m| m.spell.as_deref());
-    for row in &rows {
-        let (rect, resp) = ui.allocate_exact_size(vec2(area.width(), 26.0), Sense::hover());
-        ui.add_space(3.0);
-        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        let hot = row.you && spell == Some(row.spell.as_str());
-        p.rect_filled(rect, 4.0, if hot { ORANGE_BG } else { WELL });
-        if hot {
-            p.rect_stroke(rect, 4.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
-        }
-        let y = rect.center().y;
-        p.text(
-            pos2(rect.left() + 9.0, y),
-            Align2::LEFT_CENTER,
-            offset_text(row.offset),
-            monob(11.5),
-            if hot { ORANGE_HI } else { MUTED },
+    let focus_text = selected.map(|m| m.text.as_str());
+    let curated_cap = 12usize;
+    let limit = if app.all_casts {
+        usize::MAX
+    } else {
+        curated_cap
+    };
+    let (rows, total_near) = t.around_for(at_ms, limit, spell, focus_text);
+
+    // Header row with clickable "Key / All" toggle whenever ±3s has more casts than the key subset.
+    let (hdr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let p = ui.painter().clone();
+    let title_r = p.text(
+        hdr.left_center(),
+        Align2::LEFT_CENTER,
+        format!("CASTS AROUND {}", clock(at_ms)),
+        semi(13.0),
+        INK,
+    );
+    if total_near > curated_cap {
+        let toggle_text = if app.all_casts {
+            format!("All {total_near} · Key only")
+        } else {
+            format!("Key {} of {total_near} · Show all", rows.len())
+        };
+        let tg = p.layout_no_wrap(toggle_text, semi(11.5), ORANGE_HI);
+        let tr = Rect::from_min_size(
+            pos2(hdr.right() - tg.size().x - 10.0, hdr.center().y - 10.0),
+            vec2(tg.size().x + 10.0, 20.0),
         );
-        // The log names your current target on a self-cast defensive. That is noise.
-        let own_buff = row.you
-            && r.cooldowns
-                .iter()
-                .any(|c| c.id == row.id && matches!(c.category.as_str(), "defense" | "trinket"));
-        let mut job = row_job(row, own_buff);
-        job.wrap.max_width = rect.width() - 76.0;
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        let text = job.text.clone();
-        let g = p.layout_job(job);
-        p.galley(pos2(rect.left() + 68.0, y - g.size().y / 2.0), g, INK);
-        resp.on_hover_text(format!("{text} (spell {})", row.id));
+        if tr.left() > title_r.right() + 8.0 {
+            let resp = ui
+                .interact(tr, ui.scope_id().with("casts-toggle"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if app.all_casts {
+                    "Switch back to the prioritized key casts around this moment"
+                } else {
+                    "Show every cast logged within ±3 seconds (scrollable)"
+                });
+            if resp.hovered() {
+                p.rect_filled(tr, 4.0, ORANGE_BG);
+            }
+            if resp.has_focus() {
+                p.rect_stroke(tr, 4.0, Stroke::new(1.5, ORANGE_HI), StrokeKind::Inside);
+            }
+            p.galley(tr.center() - tg.size() / 2.0, tg, ORANGE_HI);
+            if resp.clicked() {
+                app.all_casts = !app.all_casts;
+            }
+        }
+    } else if hdr.right() - title_r.right() > 90.0 {
+        text_fit(
+            &p,
+            hdr.right_center(),
+            Align2::RIGHT_CENTER,
+            "3 seconds either side",
+            body(12.0),
+            MUTED,
+            hdr.right() - title_r.right() - 12.0,
+        );
+    }
+    p.hline(hdr.x_range(), hdr.bottom(), Stroke::new(1.0, BORDER));
+    ui.add_space(5.0);
+
+    let area = ui.available_rect_before_wrap();
+    let grid_h = 84.0_f32.min((area.height() * 0.46).max(74.0));
+    let raw_list_h = (area.height() - grid_h - 6.0).max(29.0);
+    let visible_rows = (raw_list_h / 29.0).floor().max(1.0) as usize;
+    let list_h = (visible_rows as f32 * 29.0).min(raw_list_h);
+    let list_rect = Rect::from_min_size(area.min, vec2(area.width(), list_h));
+    let scroll_key = (r.id.clone(), at_ms, app.all_casts);
+    let mut should_align = app.casts_scroll_key.as_ref() != Some(&scroll_key);
+    let center_idx = rows
+        .iter()
+        .position(|row| row.you && spell == Some(row.spell.as_str()) && row.offset.abs() <= 250)
+        .or_else(|| rows.iter().position(|row| row.offset >= 0))
+        .unwrap_or(0);
+    let before = (visible_rows / 2).max(1);
+    let anchor_idx = center_idx
+        .saturating_sub(before)
+        .min(rows.len().saturating_sub(visible_rows));
+
+    at(ui, list_rect, |ui| {
+        if rows.is_empty() {
+            wrapped(ui, "No casts logged in these seconds.", body(13.0), INK2);
+            return;
+        }
+        let needs_scroll = rows.len() > visible_rows;
+        let mut draw_rows = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let row_w = (ui.available_width() - if needs_scroll { 8.0 } else { 0.0 }).max(40.0);
+            for (idx, row) in rows.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::hover());
+                if needs_scroll && should_align && idx == anchor_idx {
+                    resp.scroll_to_me(Some(egui::Align::TOP));
+                    should_align = false;
+                }
+                ui.add_space(3.0);
+                let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let hot = row.you && spell == Some(row.spell.as_str()) && row.offset.abs() <= 250;
+                let causal = !hot
+                    && !row.spell.is_empty()
+                    && focus_text.is_some_and(|ft| ft.contains(row.spell.as_str()))
+                    && row.offset.abs() <= 1500;
+                p.rect_filled(
+                    rect,
+                    4.0,
+                    if hot {
+                        ORANGE_BG
+                    } else if causal {
+                        SURFACE2
+                    } else {
+                        WELL
+                    },
+                );
+                if hot {
+                    p.rect_stroke(rect, 4.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
+                } else if causal {
+                    p.rect_stroke(rect, 4.0, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
+                }
+                let y = rect.center().y;
+                p.text(
+                    pos2(rect.left() + 7.0, y),
+                    Align2::LEFT_CENTER,
+                    offset_text(row.offset),
+                    monob(11.5),
+                    if hot {
+                        ORANGE_HI
+                    } else if causal {
+                        INK2
+                    } else {
+                        MUTED
+                    },
+                );
+                // The log names your current target on a self-cast defensive. That is noise.
+                let own_buff = row.you
+                    && r.cooldowns.iter().any(|c| {
+                        c.id == row.id && matches!(c.category.as_str(), "defense" | "trinket")
+                    });
+                let mut job = row_job(row, own_buff);
+                job.wrap.max_width = (rect.width() - 62.0).max(24.0);
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let text = job.text.clone();
+                let g = p.layout_job(job);
+                p.galley(pos2(rect.left() + 58.0, y - g.size().y / 2.0), g, INK);
+                resp.on_hover_text(format!("{text} (spell {})", row.id));
+            }
+        };
+        if needs_scroll {
+            egui::ScrollArea::vertical()
+                .id_salt(("casts-scroll", &r.id, at_ms, app.all_casts))
+                .auto_shrink([false, false])
+                .show(ui, draw_rows);
+        } else {
+            draw_rows(ui);
+        }
+    });
+    if !rows.is_empty() {
+        app.casts_scroll_key = Some(scroll_key);
     }
 
-    // Key cooldowns, pinned to the bottom of the card.
+    // Key cooldowns, pinned to the bottom of the card with readable cell height.
     let grid = Rect::from_min_max(pos2(area.left(), area.bottom() - grid_h), area.max);
     let p = ui.painter().clone();
     p.hline(grid.x_range(), grid.top(), Stroke::new(1.0, BORDER));
@@ -1109,12 +1315,12 @@ fn casts_card(
         MUTED,
     );
     let cell_w = (grid.width() - 8.0) / 2.0;
-    let cell_h = ((grid_h - 26.0) / 2.0 - 3.0).clamp(15.0, 26.0);
+    let cell_h = ((grid_h - 24.0) / 2.0 - 3.0).clamp(21.0, 26.0);
     for (i, c) in key_cooldowns(r, spell).iter().enumerate() {
         let cell = Rect::from_min_size(
             pos2(
                 grid.left() + (i % 2) as f32 * (cell_w + 8.0),
-                grid.top() + 24.0 + (i / 2) as f32 * (cell_h + 5.0),
+                grid.top() + 23.0 + (i / 2) as f32 * (cell_h + 4.0),
             ),
             vec2(cell_w, cell_h),
         );

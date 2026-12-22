@@ -108,7 +108,7 @@ fn parse_log_timestamp_ms(date: &str) -> Option<i64> {
     Some(t.and_utc().timestamp_millis() - offset * 3600000)
 }
 
-fn bracket_from_start_fields<'a>(label: &str, rated: Option<&'a str>) -> Option<&'static str> {
+fn bracket_from_start_fields(label: &str, rated: Option<&str>) -> Option<&'static str> {
     match label {
         "Rated Solo Shuffle" | "Solo Shuffle" => Some("Shuffle"),
         "3v3" if rated != Some("0") => Some("3v3"),
@@ -940,7 +940,7 @@ fn verify_zip_buffer(zip_bytes: &[u8], expected_entries: u16) -> io::Result<()> 
         ));
     }
     let eocd_pos = zip_bytes.len() - 22;
-    let sig_ok = &zip_bytes[eocd_pos..eocd_pos + 4] == &0x06054b50u32.to_le_bytes();
+    let sig_ok = zip_bytes[eocd_pos..eocd_pos + 4] == 0x06054b50u32.to_le_bytes();
     let count = u16::from_le_bytes([zip_bytes[eocd_pos + 10], zip_bytes[eocd_pos + 11]]);
     let cd_size = u32::from_le_bytes(
         zip_bytes[eocd_pos + 12..eocd_pos + 16]

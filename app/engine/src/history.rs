@@ -1,6 +1,19 @@
 use super::*;
 use parse::Stored;
 use rusqlite::{Connection, params};
+use std::borrow::Borrow;
+
+#[cfg(test)]
+thread_local! {
+    static READ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Result of writing one or more log files into SQLite without loading the full `Report`.
+#[derive(Default, Clone, Debug)]
+pub struct ImportSummary {
+    pub files: usize,
+    pub warnings: Vec<String>,
+}
 fn list(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -23,12 +36,9 @@ fn connect(db: &Path) -> Result<Connection> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS rounds(id TEXT,version INTEGER,quality INTEGER,data TEXT,PRIMARY KEY(id,version))")?;
     Ok(c)
 }
-/// Refresh the database from a Logs tree or one file. Read errors appear in warnings.
-pub fn import(logs: impl AsRef<Path>, db: impl AsRef<Path>) -> Result<Report> {
-    let mut c = connect(db.as_ref())?;
+fn import_into(c: &mut Connection, root: &Path) -> Result<ImportSummary> {
     let mut files = vec![];
     let mut warnings = vec![];
-    let root = logs.as_ref();
     if root.is_file() {
         files.push(root.to_path_buf())
     } else if let Err(e) = list(root, &mut files) {
@@ -52,13 +62,33 @@ pub fn import(logs: impl AsRef<Path>, db: impl AsRef<Path>) -> Result<Report> {
                 + (i64::from(r.complete) << 51)
                 + (i64::from(r.own.id != 0) << 50)
                 + (r.replay.end - r.replay.start) as i64;
-            tx.execute("INSERT INTO rounds VALUES(?1,?2,?3,?4) ON CONFLICT(id,version) DO UPDATE SET quality=excluded.quality,data=excluded.data WHERE excluded.quality>=rounds.quality",params![r.id,RULE_VERSION,quality,serde_json::to_string(&s)?])?;
+            tx.execute(
+                "INSERT INTO rounds VALUES(?1,?2,?3,?4) ON CONFLICT(id,version) DO UPDATE SET quality=excluded.quality,data=excluded.data WHERE excluded.quality>=rounds.quality",
+                params![r.id, RULE_VERSION, quality, serde_json::to_string(&s)?],
+            )?;
         }
     }
     tx.commit()?;
+    Ok(ImportSummary {
+        files: scanned,
+        warnings,
+    })
+}
+
+/// Parse and persist logs into the database without reading back the full `Report`.
+/// Multi-file callers can write all changed logs first and perform a single `load` at the end.
+pub fn import_to_db(logs: impl AsRef<Path>, db: impl AsRef<Path>) -> Result<ImportSummary> {
+    let mut c = connect(db.as_ref())?;
+    import_into(&mut c, logs.as_ref())
+}
+
+/// Refresh the database from a Logs tree or one file. Read errors appear in warnings.
+pub fn import(logs: impl AsRef<Path>, db: impl AsRef<Path>) -> Result<Report> {
+    let mut c = connect(db.as_ref())?;
+    let summary = import_into(&mut c, logs.as_ref())?;
     let mut report = read(&c)?;
-    report.files = scanned;
-    report.warnings.extend(warnings);
+    report.files = summary.files;
+    report.warnings.extend(summary.warnings);
     Ok(report)
 }
 /// Load previously imported matches without accessing the log files.
@@ -66,10 +96,16 @@ pub fn load(db: impl AsRef<Path>) -> Result<Report> {
     read(&connect(db.as_ref())?)
 }
 fn read(c: &Connection) -> Result<Report> {
+    #[cfg(test)]
+    READ_CALLS.with(|n| n.set(n.get() + 1));
     let mut query = c.prepare("SELECT data FROM rounds WHERE version=?1")?;
     let mut rows = vec![];
+    let mut skipped = 0usize;
     for row in query.query_map([RULE_VERSION], |r| r.get::<_, String>(0))? {
-        rows.push(serde_json::from_str::<Stored>(&row?)?)
+        match row.ok().and_then(|s| serde_json::from_str::<Stored>(&s).ok()) {
+            Some(stored) => rows.push(stored),
+            None => skipped += 1,
+        }
     }
     rows.sort_by_key(|r| r.start);
     let mut matches: Vec<Match> = vec![];
@@ -150,6 +186,10 @@ fn read(c: &Connection) -> Result<Report> {
     }
     let records = records(&matches);
     let mut warnings = vec![];
+    if skipped > 0 {
+        let word = if skipped == 1 { "row" } else { "rows" };
+        warnings.push(format!("Skipped {skipped} unreadable database {word}."));
+    }
     for r in matches.iter().flat_map(|m| &m.rounds) {
         if r.own.id == 0 {
             warnings.push(format!("{} {} lacks local COMBATANT_INFO or player identity. Check advanced combat logging.",r.date,r.map));
@@ -219,10 +259,22 @@ impl Records {
         rows
     }
 }
+fn add_map_score(map: &mut BTreeMap<String, Score>, key: &str, o: Outcome) {
+    if let Some(s) = map.get_mut(key) {
+        s.add(o);
+    } else {
+        map.entry(key.to_string()).or_default().add(o);
+    }
+}
+
 /// Recompute records after filtering matches. Shuffle scoring uses individual rounds.
-pub fn records(matches: &[Match]) -> Records {
+/// Accepts owned slices (`&[Match]`) or borrowed reference slices (`&[&Match]`).
+pub fn records<M: Borrow<Match>>(matches: &[M]) -> Records {
     let mut a = Records::default();
+    let mut enemy_classes: BTreeSet<&str> = BTreeSet::new();
+    let mut enemy_specs: BTreeSet<String> = BTreeSet::new();
     for m in matches {
+        let m = m.borrow();
         let mut p = Point {
             id: m.id.clone(),
             duration_ms: m.duration_ms,
@@ -235,19 +287,21 @@ pub fn records(matches: &[Match]) -> Records {
                 Outcome::Unknown
             };
             a.overall.add(o);
-            a.bracket.entry(r.bracket.clone()).or_default().add(o);
-            a.map.entry(r.map.clone()).or_default().add(o);
-            a.own_spec.entry(r.own.label()).or_default().add(o);
-            for k in r
-                .enemies
-                .iter()
-                .map(|s| s.class.clone())
-                .collect::<BTreeSet<_>>()
-            {
-                a.enemy_class.entry(k).or_default().add(o)
+            add_map_score(&mut a.bracket, &r.bracket, o);
+            add_map_score(&mut a.map, &r.map, o);
+            let own_label = r.own.label();
+            add_map_score(&mut a.own_spec, &own_label, o);
+            enemy_classes.clear();
+            enemy_specs.clear();
+            for s in &r.enemies {
+                enemy_classes.insert(s.class.as_str());
+                enemy_specs.insert(s.label());
             }
-            for k in r.enemies.iter().map(Spec::label).collect::<BTreeSet<_>>() {
-                a.enemy_spec.entry(k).or_default().add(o)
+            for k in &enemy_classes {
+                add_map_score(&mut a.enemy_class, k, o);
+            }
+            for k in &enemy_specs {
+                add_map_score(&mut a.enemy_spec, k, o);
             }
             p.landed += r.kicks.iter().filter(|k| k.landed).count();
             p.attempts += r.kicks.len();
@@ -275,5 +329,105 @@ mod tests {
         }
         score.add(Outcome::Unknown);
         assert_eq!(score.n, 10);
+    }
+
+    fn sample_log(hour: u32) -> String {
+        format!(
+            "12/1/2026 {hour:02}:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n\
+             12/1/2026 {hour:02}:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+             12/1/2026 {hour:02}:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n"
+        )
+    }
+
+    #[test]
+    fn p2_corrupt_row_is_skipped_in_load_and_import_with_warning() {
+        let dir = std::env::temp_dir().join(format!("nem-p2-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("coach.sqlite");
+        let log1 = dir.join("WoWCombatLog-01.txt");
+        let log2 = dir.join("WoWCombatLog-02.txt");
+        let log3 = dir.join("WoWCombatLog-03.txt");
+        std::fs::write(&log1, sample_log(1)).unwrap();
+        std::fs::write(&log2, sample_log(2)).unwrap();
+        std::fs::write(&log3, sample_log(3)).unwrap();
+
+        let initial = import(&dir, &db).unwrap();
+        assert_eq!(initial.matches.len(), 3);
+        let victim_id = initial.matches[1].id.clone();
+
+        // Truncate one stored JSON payload directly in SQLite.
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "UPDATE rounds SET data = substr(data, 1, 24) WHERE id = ?1 AND version = ?2",
+            params![victim_id, RULE_VERSION],
+        )
+        .unwrap();
+        drop(c);
+
+        // `load` must preserve the other 2 valid rounds and emit a skipped-row warning.
+        let loaded = load(&db).unwrap();
+        assert_eq!(loaded.matches.len(), 2);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("Skipped 1 unreadable database row")),
+            "expected skipped-row warning from load, got {:?}",
+            loaded.warnings
+        );
+
+        // `import` of another log must also preserve all valid rounds and emit the skipped-row warning.
+        let log4 = dir.join("WoWCombatLog-04.txt");
+        std::fs::write(&log4, sample_log(4)).unwrap();
+        let after_import = import(&log4, &db).unwrap();
+        assert_eq!(after_import.matches.len(), 3);
+        assert!(
+            after_import
+                .warnings
+                .iter()
+                .any(|w| w.contains("Skipped 1 unreadable database row")),
+            "expected skipped-row warning from import, got {:?}",
+            after_import.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p8_multi_file_import_to_db_performs_one_read_at_end() {
+        let dir = std::env::temp_dir().join(format!("nem-p8-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("coach.sqlite");
+        let files: Vec<PathBuf> = (1..=4)
+            .map(|h| {
+                let p = dir.join(format!("WoWCombatLog-{h:02}.txt"));
+                std::fs::write(&p, sample_log(h)).unwrap();
+                p
+            })
+            .collect();
+
+        let before = READ_CALLS.with(std::cell::Cell::get);
+        for p in &files {
+            let summary = import_to_db(p, &db).unwrap();
+            assert_eq!(summary.files, 1);
+        }
+        let after_writes = READ_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_writes, before,
+            "import_to_db must not perform full DB reads"
+        );
+
+        let report = load(&db).unwrap();
+        let after_load = READ_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            after_load - before,
+            1,
+            "multi-file write + final load must perform exactly one read"
+        );
+        assert_eq!(report.matches.len(), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-## Interface: 120107, 120200
+## Interface: 120200, 120107
 ## Title: Nem PvP Logger
 ## Notes: Automatically records PvP combat logs for Nem PvP Coach.
 ## Author: Nemreaper

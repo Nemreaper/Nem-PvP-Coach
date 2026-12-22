@@ -103,18 +103,6 @@ pub fn unused(fact: &str) -> Option<(&str, &str)> {
     Some((spell, rest.split(' ').next().unwrap_or("")))
 }
 
-/// Summaries that mostly praise are not mistakes: `4 of 5 kicks interrupted a cast.`
-fn filler(fact: &str) -> bool {
-    let Some((n, rest)) = fact.split_once(" of ") else {
-        return false;
-    };
-    let m = rest.split(' ').next().and_then(|v| v.parse::<u32>().ok());
-    match (n.trim().parse::<u32>(), m) {
-        (Ok(n), Some(m)) if rest.contains("kicks interrupted") => n * 4 >= m * 3,
-        _ => false,
-    }
-}
-
 /// A round total: `2 of 3 kicks interrupted a cast.` The engine dates it at a kick that
 /// worked, so it is never shown as a moment.
 fn summary(fact: &str) -> bool {
@@ -203,26 +191,34 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         .filter(|d| d.actor.side == Side::Owner)
         .map(|d| mistake(r, &d.finding, Some(d)))
         .collect();
+    let mut emitted_kicks = vec![false; r.kicks.len()];
     for f in &r.findings {
         let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact);
         // Medallion findings without a tip only state that it was used.
         let bare = f.fact.contains("Medallion") && f.tip.is_empty();
         // Plain death damage recaps are summaries, not preventable mistakes.
         let recap = death_recap(&f.fact);
-        if summary(&f.fact) {
-            // Flag each miss the engine gave no finding of its own, once.
-            if !filler(&f.fact) {
-                for k in r.kicks.iter().filter(|k| !k.landed) {
-                    let own = r.findings.iter().any(|f| {
-                        !summary(&f.fact) && f.at_ms == k.at_ms && f.fact.contains(&k.spell)
-                    });
-                    if !own {
-                        out.push(missed(k, String::new()));
-                    }
-                }
-            }
-        } else if !listed && !bare && !recap {
+        if summary(&f.fact) || listed || bare || recap {
+            continue;
+        }
+        if let Some((ki, k)) = r.kicks.iter().enumerate().find(|(ki, k)| {
+            !emitted_kicks[*ki] && !k.landed && k.at_ms == f.at_ms && f.fact.contains(&k.spell)
+        }) {
+            emitted_kicks[ki] = true;
+            out.push(missed(k, f.tip.clone()));
+        } else {
             out.push(mistake(r, f, None));
+        }
+    }
+    let total_kicks = r.kicks.len();
+    let landed_kicks = r.kicks.iter().filter(|k| k.landed).count();
+    let low_kick_accuracy = total_kicks > 0 && landed_kicks * 4 < total_kicks * 3;
+    for (ki, k) in r.kicks.iter().enumerate() {
+        if k.landed || emitted_kicks[ki] {
+            continue;
+        }
+        if low_kick_accuracy || k.precognition || k.reason.contains("late by ") {
+            out.push(missed(k, String::new()));
         }
     }
     if lobby {
@@ -437,6 +433,56 @@ mod tests {
         assert_eq!(
             found.iter().map(|m| m.at_ms).collect::<Vec<_>>(),
             [2000, 3000, 4000]
+        );
+    }
+
+    #[test]
+    fn p3_zero_of_four_and_truncated_findings_derive_missed_kicks_from_r_kicks() {
+        // 0 of 4 kicks with NO summary finding at all still yields 4 missed-kick mistakes.
+        let r_zero = Round {
+            kicks: vec![
+                kick(1000, false),
+                kick(2000, false),
+                kick(3000, false),
+                kick(4000, false),
+            ],
+            findings: vec![],
+            ..Default::default()
+        };
+        let found = mistakes(&r_zero, false);
+        assert_eq!(found.len(), 4);
+        assert_eq!(found.len(), engine::actionable_mistakes(&r_zero).len());
+        assert_eq!(
+            found.iter().map(|m| m.at_ms).collect::<Vec<_>>(),
+            [1000, 2000, 3000, 4000]
+        );
+
+        // Round with 3 unrelated findings (simulating rows.truncate(3) dropping kick summary)
+        // still counts all missed kicks accurately.
+        let r_crowded = Round {
+            kicks: vec![
+                kick(10_000, true),
+                kick(20_000, false),
+                kick(30_000, false),
+                kick(40_000, false),
+            ],
+            findings: vec![
+                finding(15_000, "No Scatter Shot cast was logged in 90 s of combat."),
+                finding(25_000, "Kidney Shot ended at Medallion use."),
+                finding(35_000, "No Binding Shot cast was logged in 90 s of combat."),
+            ],
+            ..Default::default()
+        };
+        let found_crowded = mistakes(&r_crowded, false);
+        let kick_times: Vec<u32> = found_crowded
+            .iter()
+            .filter(|m| m.cat == Cat::Interrupt)
+            .map(|m| m.at_ms)
+            .collect();
+        assert_eq!(kick_times, [20_000, 30_000, 40_000]);
+        assert_eq!(
+            found_crowded.len(),
+            engine::actionable_mistakes(&r_crowded).len()
         );
     }
 

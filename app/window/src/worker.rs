@@ -34,6 +34,8 @@ pub enum Msg {
     Idle {
         files: usize,
     },
+    /// Database and manifest were deleted; a fresh sync follows.
+    ResetCleared,
     NoFolder,
     Error(String),
 }
@@ -59,6 +61,8 @@ struct Watch {
     changed: Instant,
     /// Since when a death or preparation aura has waited for an import.
     pending: Option<Instant>,
+    /// Whether the scanner is currently between ARENA_MATCH_START and ARENA_MATCH_END.
+    in_arena: bool,
 }
 
 /// The parts of a round that make a later import news: finished, ended, result.
@@ -88,6 +92,8 @@ struct State {
     known: HashMap<String, Sig>,
     watch: HashMap<PathBuf, Watch>,
     retry: Option<Instant>,
+    #[cfg(test)]
+    db_loads: usize,
 }
 
 pub fn spawn(
@@ -123,6 +129,8 @@ pub fn spawn(
         known,
         watch: HashMap::new(),
         retry: None,
+        #[cfg(test)]
+        db_loads: 0,
     };
     std::thread::Builder::new()
         .name("import".into())
@@ -141,14 +149,7 @@ pub fn spawn(
                         st.reset_watch();
                         st.sync(false);
                     }
-                    Ok(Cmd::Reset) => {
-                        let _ = std::fs::remove_file(&st.db);
-                        let _ = std::fs::remove_file(&st.manifest_path);
-                        st.manifest.files.clear();
-                        st.known.clear();
-                        st.reset_watch();
-                        st.sync(false);
-                    }
+                    Ok(Cmd::Reset) => st.reset(),
                     Err(RecvTimeoutError::Timeout) => {
                         if watch {
                             st.tick()
@@ -162,10 +163,75 @@ pub fn spawn(
     Worker { tx, rx }
 }
 
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic".to_string()
+    }
+}
+
+fn import_file_isolated<F>(path: &Path, f: F) -> Result<engine::ImportSummary, String>
+where
+    F: FnOnce() -> engine::Result<engine::ImportSummary>,
+{
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(summary)) if summary.files == 0 => Err(format!(
+            "Could not read {name}: {}",
+            summary
+                .warnings
+                .last()
+                .map(|w| w.trim_start_matches(&format!("{}: ", path.display())))
+                .unwrap_or_default()
+        )),
+        Ok(Ok(summary)) => Ok(summary),
+        Ok(Err(e)) => Err(format!("Could not import {name}: {e}")),
+        Err(payload) => Err(format!(
+            "Importer panicked while reading {name}: {}",
+            panic_payload_message(payload)
+        )),
+    }
+}
+
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl State {
     fn send(&self, m: Msg) {
         let _ = self.out.send(m);
         self.ctx.request_repaint();
+    }
+
+    fn reset(&mut self) {
+        // Delete the import manifest BEFORE the database so a partial failure can never
+        // delete `coach.sqlite` while leaving a stale `imported-files.json` behind.
+        if let Err(e) = remove_if_exists(&self.manifest_path) {
+            self.send(Msg::Error(format!(
+                "Could not remove {}: {e}",
+                self.manifest_path.display()
+            )));
+            return;
+        }
+        self.manifest.files.clear();
+        if let Err(e) = remove_if_exists(&self.db) {
+            self.send(Msg::Error(format!(
+                "Could not remove {}: {e}",
+                self.db.display()
+            )));
+            return;
+        }
+        self.known.clear();
+        self.send(Msg::ResetCleared);
+        self.reset_watch();
+        self.sync(false);
     }
 
     /// Import every log whose size or date changed since the last import.
@@ -188,38 +254,39 @@ impl State {
             return;
         }
         let total = changed.len();
-        let mut last = None;
+        let mut imported_any = false;
         let mut errors = vec![];
         for (i, (path, size, modified)) in changed.iter().enumerate() {
             self.send(Msg::Progress { done: i, total });
-            match engine::import(path, &self.db) {
-                // The engine reports an unreadable file as a warning; keep it for a retry.
-                Ok(r) if r.files == 0 => errors.push(format!(
-                    "Could not read {}: {}",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    r.warnings
-                        .last()
-                        .map(|w| w.trim_start_matches(&format!("{}: ", path.display())))
-                        .unwrap_or_default()
-                )),
-                Ok(r) => {
+            let db = &self.db;
+            match import_file_isolated(path, || engine::import_to_db(path, db)) {
+                Ok(summary) => {
                     self.manifest
                         .files
                         .insert(path.to_string_lossy().to_string(), (*size, *modified));
-                    last = Some(r);
+                    errors.extend(summary.warnings);
+                    imported_any = true;
                 }
-                Err(e) => errors.push(format!(
-                    "Could not import {}: {e}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )),
+                Err(msg) => errors.push(msg),
             }
         }
         if let Ok(s) = serde_json::to_string(&self.manifest) {
-            let _ = std::fs::write(&self.manifest_path, s);
+            let _ = crate::logger_addon::write_atomic(&self.manifest_path, &s);
         }
         self.retry = (!errors.is_empty()).then(|| Instant::now() + RETRY);
-        match last {
-            Some(mut report) => {
+        if !imported_any {
+            self.send(Msg::Error(errors.join("\n")));
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.db_loads += 1;
+        }
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine::load(&self.db)
+        }));
+        match loaded {
+            Ok(Ok(mut report)) => {
                 let mut fresh = vec![];
                 for r in report.matches.iter().flat_map(|m| &m.rounds) {
                     let sig = signature(r);
@@ -236,7 +303,17 @@ impl State {
                     files: files.len(),
                 });
             }
-            None => self.send(Msg::Error(errors.join("\n"))),
+            Ok(Err(e)) => {
+                errors.push(format!("Could not read saved results: {e}"));
+                self.send(Msg::Error(errors.join("\n")));
+            }
+            Err(payload) => {
+                errors.push(format!(
+                    "Importer panicked while reading saved results: {}",
+                    panic_payload_message(payload)
+                ));
+                self.send(Msg::Error(errors.join("\n")));
+            }
         }
     }
 
@@ -251,6 +328,7 @@ impl State {
                         seen: size,
                         changed: Instant::now(),
                         pending: None,
+                        in_arena: false,
                     },
                 );
             }
@@ -271,16 +349,19 @@ impl State {
                 seen: 0,
                 changed: now,
                 pending: Some(now),
+                in_arena: false,
             });
             if size < w.seen {
                 w.at = 0;
                 w.seen = 0;
+                w.in_arena = false;
             }
             if size > w.seen {
                 w.seen = size;
                 w.changed = now;
-                let found = scan(&p, w.at, size);
+                let found = scan(&p, w.at, size, w.in_arena);
                 w.at = found.end;
+                w.in_arena = found.in_arena;
                 ready |= found.now;
                 if found.later {
                     w.pending.get_or_insert(now);
@@ -306,16 +387,19 @@ struct Found {
     end: u64,
     /// A match end or a round start.
     now: bool,
-    /// A death or an Arena Preparation aura.
+    /// A death inside an arena or an Arena Preparation aura.
     later: bool,
+    /// Whether the scanner ended between ARENA_MATCH_START and ARENA_MATCH_END.
+    in_arena: bool,
 }
 
 /// Look for markers in the complete lines of a byte range.
-fn scan(path: &Path, from: u64, to: u64) -> Found {
+fn scan(path: &Path, from: u64, to: u64, in_arena: bool) -> Found {
     let mut found = Found {
         end: from,
         now: false,
         later: false,
+        in_arena,
     };
     let Ok(mut f) = File::open(path) else {
         return found;
@@ -341,8 +425,20 @@ fn scan(path: &Path, from: u64, to: u64) -> Found {
             continue;
         };
         let lines = &carry[..cut];
-        found.now |= has(lines, b"ARENA_MATCH_END") || has(lines, b"ARENA_MATCH_START");
-        found.later |= has(lines, b"UNIT_DIED") || has(lines, b",32727,");
+        for line in lines.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if has(line, b"ARENA_MATCH_START") {
+                found.now = true;
+                found.in_arena = true;
+            } else if has(line, b"ARENA_MATCH_END") {
+                found.now = true;
+                found.in_arena = false;
+            } else if has(line, b",32727,") || (found.in_arena && has(line, b"UNIT_DIED")) {
+                found.later = true;
+            }
+        }
         found.end += cut as u64;
         carry.drain(..cut);
     }
@@ -412,15 +508,215 @@ mod tests {
         .unwrap();
         let held = File::open(&p).unwrap();
         let len = std::fs::metadata(&p).unwrap().len();
-        let all = scan(&p, 0, len);
+        let all = scan(&p, 0, len, false);
         assert!(all.now && !all.later && all.end == len);
         // An unfinished line is left for the next look.
-        let cut = scan(&p, 0, len - 3);
+        let cut = scan(&p, 0, len - 3, false);
         assert!(!cut.now && cut.end == 5);
         // The file stays writable and deletable while we hold it open.
         std::fs::OpenOptions::new().append(true).open(&p).unwrap();
         drop(held);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn p10_unit_died_only_sets_later_between_arena_markers() {
+        let p = std::env::temp_dir().join(format!("mc-scan-p10-{}.txt", std::process::id()));
+        // Outside arena (before start and after end): UNIT_DIED must leave `later == false`.
+        let outside = line(1, "UNIT_DIED,0,nil,0,0,Creature-0,\"Mob\",0x10a48,0,0");
+        std::fs::write(&p, &outside).unwrap();
+        let len = std::fs::metadata(&p).unwrap().len();
+        let f_out = scan(&p, 0, len, false);
+        assert!(!f_out.later, "UNIT_DIED outside arena must not set later");
+        assert!(!f_out.in_arena);
+
+        // Start arena -> inside arena -> UNIT_DIED sets `later == true`.
+        let inside = line(10, "ARENA_MATCH_START,1505,42,3v3,1")
+            + &line(20, "UNIT_DIED,0,nil,0,0,Player-1,\"P1\",0x548,0,0");
+        std::fs::write(&p, &inside).unwrap();
+        let len2 = std::fs::metadata(&p).unwrap().len();
+        let f_in = scan(&p, 0, len2, false);
+        assert!(f_in.now && f_in.later && f_in.in_arena);
+
+        // Incremental scan continuing while `in_arena == true` sees UNIT_DIED as due.
+        let death_only = line(30, "UNIT_DIED,0,nil,0,0,Player-2,\"P2\",0x548,0,0");
+        std::fs::write(&p, &death_only).unwrap();
+        let len3 = std::fs::metadata(&p).unwrap().len();
+        let f_inc = scan(&p, 0, len3, true);
+        assert!(f_inc.later && f_inc.in_arena);
+
+        // After ARENA_MATCH_END, subsequent UNIT_DIED outside arena leaves `later == false`.
+        let after_end = line(40, "ARENA_MATCH_END,0,30,0,0")
+            + &line(50, "UNIT_DIED,0,nil,0,0,Creature-0,\"Mob\",0x10a48,0,0");
+        std::fs::write(&p, &after_end).unwrap();
+        let len4 = std::fs::metadata(&p).unwrap().len();
+        let f_after = scan(&p, 0, len4, true);
+        assert!(f_after.now && !f_after.later && !f_after.in_arena);
+
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn p8_worker_multi_file_sync_performs_one_db_load() {
+        let dir = std::env::temp_dir().join(format!("mc-worker-p8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for h in 1..=3u32 {
+            let body = format!(
+                "12/1/2026 {h:02}:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n\
+                 12/1/2026 {h:02}:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+                 12/1/2026 {h:02}:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n"
+            );
+            std::fs::write(logs.join(format!("WoWCombatLog-{h:02}.txt")), body).unwrap();
+        }
+
+        let (mut st, rx) = state(&dir);
+        st.sync(false);
+        assert_eq!(
+            st.db_loads, 1,
+            "sync across 3 changed files must perform exactly one DB load"
+        );
+        let reports = drain(&rx);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].1.matches.len(), 3);
+        assert!(st.manifest_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p9_import_file_isolated_catches_panics_per_file() {
+        let bad_path = Path::new("WoWCombatLog-bad.txt");
+        let err = import_file_isolated(bad_path, || panic!("simulated parser bug"))
+            .expect_err("panic must be captured as Err");
+        assert!(err.contains("WoWCombatLog-bad.txt"));
+        assert!(err.contains("simulated parser bug"));
+
+        let good_path = Path::new("WoWCombatLog-good.txt");
+        let ok = import_file_isolated(good_path, || {
+            Ok(engine::ImportSummary {
+                files: 1,
+                warnings: vec![],
+            })
+        })
+        .expect("subsequent file must still succeed");
+        assert_eq!(ok.files, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p14_reset_reports_remove_file_error_when_db_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mc-worker-p14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+
+        let (mut st, rx) = state(&dir);
+        std::fs::write(&st.db, b"locked-db").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&st.db)
+            .unwrap();
+
+        st.reset();
+        let err_msg = rx
+            .try_iter()
+            .find_map(|m| match m {
+                Msg::Error(e) => Some(e),
+                _ => None,
+            })
+            .expect("locked database on Reset must emit Msg::Error");
+        assert!(
+            err_msg.contains("Could not remove"),
+            "unexpected reset error: {err_msg}"
+        );
+
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn n1_reset_deletes_manifest_before_db_and_recovers_on_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mc-worker-n1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let body = "12/1/2026 01:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n\
+                    12/1/2026 01:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+                    12/1/2026 01:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n";
+        std::fs::write(logs.join("WoWCombatLog-01.txt"), body).unwrap();
+
+        let (mut st, rx) = state(&dir);
+        st.sync(false);
+        assert_eq!(drain(&rx).len(), 1);
+        assert!(st.db.is_file() && st.manifest_path.is_file());
+
+        // 1. If manifest removal fails, DB must remain intact on disk (no orphaned manifest).
+        let manifest_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&st.manifest_path)
+            .unwrap();
+        st.reset();
+        let err1 = rx
+            .try_iter()
+            .find_map(|m| match m {
+                Msg::Error(e) => Some(e),
+                _ => None,
+            })
+            .expect("locked manifest on Reset must emit Msg::Error");
+        assert!(err1.contains("imported-files.json"), "{err1}");
+        assert!(st.db.is_file(), "DB must not be deleted when manifest delete fails");
+        drop(manifest_lock);
+
+        // 2. If DB removal fails after manifest removal, manifest is already gone & cleared
+        // in memory while DB stays intact.
+        let db_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&st.db)
+            .unwrap();
+        st.reset();
+        let err2 = rx
+            .try_iter()
+            .find_map(|m| match m {
+                Msg::Error(e) => Some(e),
+                _ => None,
+            })
+            .expect("locked DB on Reset must emit Msg::Error");
+        assert!(err2.contains("coach.sqlite"), "{err2}");
+        assert!(!st.manifest_path.exists(), "manifest must be deleted before DB");
+        assert!(st.manifest.files.is_empty());
+        assert!(st.db.is_file());
+        drop(db_lock);
+
+        // 3. Once unlocked, retrying Reset clears DB, emits ResetCleared, and re-imports logs.
+        st.reset();
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(m, Msg::ResetCleared)),
+            "successful Reset must emit Msg::ResetCleared"
+        );
+        let report = msgs
+            .into_iter()
+            .find_map(|m| match m {
+                Msg::Report { report, .. } => Some(report),
+                _ => None,
+            })
+            .expect("successful Reset must re-import logs");
+        assert_eq!(report.matches.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn state(dir: &Path) -> (State, Receiver<Msg>) {
@@ -435,6 +731,7 @@ mod tests {
             known: HashMap::new(),
             watch: HashMap::new(),
             retry: None,
+            db_loads: 0,
         };
         (st, rx)
     }

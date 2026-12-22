@@ -17,7 +17,8 @@ pub const ROW_LINE: Color32 = Color32::from_rgb(0x1F, 0x26, 0x32);
 pub const GRID: Color32 = Color32::from_rgb(0x22, 0x2A, 0x38);
 pub const INK: Color32 = Color32::from_rgb(0xF5, 0xF7, 0xFA);
 pub const INK2: Color32 = Color32::from_rgb(0xA6, 0xB1, 0xC2);
-pub const MUTED: Color32 = Color32::from_rgb(0x6F, 0x7C, 0x91);
+/// Passes WCAG AA (>= 4.5:1) on BG, RAIL, SURFACE, and SURFACE2.
+pub const MUTED: Color32 = Color32::from_rgb(0x83, 0x91, 0xA8);
 /// Muted ink for small-sample rows.
 pub const INK3: Color32 = Color32::from_rgb(0x96, 0xA0, 0xB2);
 /// Nem Blaze Orange: only the active focal point.

@@ -88,8 +88,8 @@ pub fn pill(
     bg: Color32,
     border: Color32,
 ) {
-    p.rect_filled(rect, 1.0, bg);
-    p.rect_stroke(rect, 1.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    p.rect_filled(rect, 4.0, bg);
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
     p.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
 }
 

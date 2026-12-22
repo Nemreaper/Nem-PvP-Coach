@@ -671,6 +671,7 @@ pub(super) fn run(s: &mut Segment) {
     }
 }
 const MIN_UNUSED_MS: u32 = 60_000;
+pub(crate) const MEDALLION_FOLLOWUP_MS: u32 = 6_000;
 fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
     let mut rows = vec![];
     let mut add = |at_ms, fact, tip, confidence: &str| {
@@ -765,7 +766,7 @@ fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
         );
     }
     let landed = r.kicks.iter().filter(|k| k.landed).count();
-    if let Some(hit) = r.kicks.iter().find(|k| k.landed) {
+    if let Some(anchor) = r.kicks.iter().find(|k| k.landed).or_else(|| r.kicks.first()) {
         let tip = if let Some(miss) = r.kicks.iter().find(|k| !k.landed) {
             let time = miss.at_ms / 1000;
             if r.kicks.len() - landed == 1 {
@@ -798,7 +799,7 @@ fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             }
         };
         add(
-            hit.at_ms,
+            anchor.at_ms,
             format!("{landed} of {} kicks interrupted a cast.", r.kicks.len()),
             tip,
             "High",
@@ -806,7 +807,17 @@ fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
     }
     if let Some(t) = r.trinkets.iter().find(|t| !t.removed.is_empty()) {
         let removed = t.removed.join(", ");
-        let tip=r.control.iter().find(|c|c.at_ms>t.at_ms).map_or_else(String::new,|c|format!("Before pressing Medallion, check for their next control. {} hit you {:.1} s after you broke {removed}.",c.spell,(c.at_ms-t.at_ms) as f64/1000.));
+        let tip = r
+            .control
+            .iter()
+            .find(|c| c.at_ms > t.at_ms && c.at_ms - t.at_ms <= MEDALLION_FOLLOWUP_MS)
+            .map_or_else(String::new, |c| {
+                format!(
+                    "Before pressing Medallion, check for their next control. {} hit you {:.1} s after you broke {removed}.",
+                    c.spell,
+                    (c.at_ms - t.at_ms) as f64 / 1000.
+                )
+            });
         add(
             t.at_ms,
             format!("{removed} ended at Medallion use."),
@@ -989,7 +1000,7 @@ mod tests {
         s.me = "Player-0".into();
         s.owners
             .insert("Pet-0-Felhunter".into(), "Player-0".into());
-        let events = vec![
+        let events = [
             Event {
                 at: 4100,
                 kind: "SPELL_CAST_SUCCESS".into(),
@@ -1391,6 +1402,163 @@ mod review_tests {
             findings(&r, &[])[0]
                 .tip
                 .contains("Mortal Coil hit you 0.1 s after you broke Maim")
+        );
+    }
+
+    #[test]
+    fn p4_medallion_followup_uses_six_second_window() {
+        let mut r_within = Round {
+            trinkets: vec![Trinket {
+                at_ms: 10_000,
+                removed: vec!["Kidney Shot".into()],
+            }],
+            control: vec![Control {
+                spell: "Blind".into(),
+                at_ms: 13_000, // +3s
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        r_within.findings = findings(&r_within, &[]);
+        assert!(
+            r_within.findings[0]
+                .tip
+                .contains("Blind hit you 3.0 s after you broke Kidney Shot"),
+            "control at +3s must populate Medallion tip: {:?}",
+            r_within.findings
+        );
+        assert_eq!(
+            crate::actionable_mistakes(&r_within)
+                .iter()
+                .filter(|m| m.kind == "Medallion, then new control")
+                .count(),
+            1
+        );
+
+        let mut r_far = Round {
+            trinkets: vec![Trinket {
+                at_ms: 10_000,
+                removed: vec!["Kidney Shot".into()],
+            }],
+            control: vec![Control {
+                spell: "Blind".into(),
+                at_ms: 100_000, // +90s
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        r_far.findings = findings(&r_far, &[]);
+        assert!(
+            r_far.findings[0].tip.is_empty(),
+            "control at +90s must NOT populate Medallion tip: {:?}",
+            r_far.findings
+        );
+        assert_eq!(
+            crate::actionable_mistakes(&r_far)
+                .iter()
+                .filter(|m| m.kind == "Medallion, then new control")
+                .count(),
+            0
+        );
+
+        // Exact boundary: +6.0s counts, +6.001s does not.
+        r_far.control[0].at_ms = 16_000;
+        assert!(!findings(&r_far, &[])[0].tip.is_empty());
+        r_far.control[0].at_ms = 16_001;
+        assert!(findings(&r_far, &[])[0].tip.is_empty());
+    }
+
+    #[test]
+    fn p3_zero_of_four_kicks_and_truncated_findings_still_count_missed_kicks() {
+        let mk_miss = |at_ms| Kick {
+            at_ms,
+            spell: "Counter Shot".into(),
+            landed: false,
+            reason: "No cast was interrupted.".into(),
+            ..Default::default()
+        };
+        let mut r = Round {
+            kicks: vec![mk_miss(1000), mk_miss(2000), mk_miss(3000), mk_miss(4000)],
+            ..Default::default()
+        };
+        r.findings = findings(&r, &[]);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.fact == "0 of 4 kicks interrupted a cast."),
+            "0 of 4 should produce summary finding: {:?}",
+            r.findings
+        );
+        let mistakes = crate::actionable_mistakes(&r);
+        assert_eq!(mistakes.len(), 4, "0 of 4 kicks must yield 4 mistakes");
+
+        // Even with >3 findings pushing the kick summary out of `rows.truncate(3)`,
+        // all missed kicks are still counted directly from `r.kicks`.
+        let mut crowded = Round {
+            complete: true,
+            active_ms: 90_000,
+            duration_ms: 90_000,
+            replay: Replay {
+                build: SUPPORTED_BUILD.into(),
+                ..Default::default()
+            },
+            death: Some(Death {
+                at_ms: 85_000,
+                damage: BTreeMap::from([("Frost Mage · Glacial Spike".into(), 200_000)]),
+                ..Default::default()
+            }),
+            cooldowns: vec![Cooldown {
+                id: 213691,
+                spell: "Scatter Shot".into(),
+                cd_ms: 30_000,
+                longest_unused_ms: 85_000,
+                ..Default::default()
+            }],
+            trinkets: vec![Trinket {
+                at_ms: 20_000,
+                removed: vec!["Kidney Shot".into()],
+            }],
+            control: vec![Control {
+                spell: "Blind".into(),
+                at_ms: 22_000,
+                ..Default::default()
+            }],
+            kicks: vec![
+                Kick {
+                    at_ms: 10_000,
+                    spell: "Counter Shot".into(),
+                    landed: false,
+                    precognition: true,
+                    reason: "The kick was late by 30 ms after Fear completed.".into(),
+                    ..Default::default()
+                },
+                mk_miss(30_000),
+                mk_miss(50_000),
+                mk_miss(70_000),
+            ],
+            ..Default::default()
+        };
+        crowded.findings = findings(
+            &crowded,
+            &[Some("Check kick timing.".into()), None, None, None],
+        );
+        assert_eq!(crowded.findings.len(), 3, "engine caps findings at 3");
+        assert!(
+            !crowded
+                .findings
+                .iter()
+                .any(|f| f.fact.contains("kicks interrupted a cast")),
+            "kick summary was truncated out: {:?}",
+            crowded.findings
+        );
+        let kick_mistakes: Vec<_> = crate::actionable_mistakes(&crowded)
+            .into_iter()
+            .filter(|m| m.kind.starts_with("Kick "))
+            .collect();
+        assert_eq!(
+            kick_mistakes.len(),
+            4,
+            "all 4 missed kicks must still be counted when findings are truncated"
         );
     }
 }

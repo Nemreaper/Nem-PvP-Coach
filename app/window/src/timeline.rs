@@ -222,15 +222,32 @@ fn legend(p: &egui::Painter, right: f32, y: f32, items: &[(Option<Shape_>, Color
         let g = p.layout_no_wrap(text.clone(), body(12.5), INK2);
         x -= g.size().x;
         p.galley(pos2(x, y - g.size().y / 2.0), g, INK2);
-        x -= 10.0;
+        x -= if matches!(shape, Some(Shape_::Flag(_))) {
+            13.0
+        } else {
+            10.0
+        };
         match shape {
             Some(s) => draw(p, pos2(x, y), *s, false),
             None => {
-                p.rect_filled(
-                    Rect::from_center_size(pos2(x - 1.0, y), vec2(12.0, 7.0)),
-                    2.0,
-                    *color,
-                );
+                // Multi-color 3-segment swatch signals that CC bars are color-coded by caster class.
+                let segs = [
+                    class_color("Mage"),
+                    class_color("Warlock"),
+                    class_color("Druid"),
+                ];
+                let left = x - 8.0;
+                for (si, seg_col) in segs.into_iter().enumerate() {
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(left + si as f32 * 4.5, y - 3.5),
+                            vec2(3.8, 7.0),
+                        ),
+                        1.0,
+                        seg_col,
+                    );
+                }
+                let _ = color;
             }
         }
         x -= 22.0;
@@ -260,7 +277,7 @@ pub fn show(
     );
     let landed = r.kicks.iter().filter(|k| k.landed).count();
     let missed = r.kicks.len() - landed;
-    let items = [
+    let mut items = vec![
         (Some(Shape_::Landed), WIN, format!("Kick landed ({landed})")),
         (Some(Shape_::Missed), ORANGE, format!("Missed ({missed})")),
         (
@@ -274,8 +291,19 @@ pub fn show(
             format!("Trinket ({})", r.trinkets.len()),
         ),
     ];
+    let other_flags = mistakes
+        .iter()
+        .filter(|m| !matches!(m.cat, Cat::Interrupt))
+        .count();
+    if other_flags > 0 && area.width() >= 680.0 {
+        items.push((
+            Some(Shape_::Flag(Cat::Control)),
+            INFO,
+            format!("Finding ({other_flags})"),
+        ));
+    }
     // The hint gives way to the legend on a narrow window.
-    if area.width() > 760.0 {
+    if area.width() > 860.0 || (other_flags == 0 && area.width() > 760.0) {
         p.text(
             pos2(title.right() + 14.0, head_y),
             Align2::LEFT_CENTER,
@@ -298,28 +326,59 @@ pub fn show(
         .find(|s| (right - left) * (*s as f32 * 1000.0) / dur as f32 >= 60.0)
         .unwrap_or(600);
     let line_y = well.top() + RULER_H;
+    // Compute playhead tag bounds first so overlapping ruler ticks are cleanly suppressed.
+    let head = x(moment);
+    let tag = mistakes
+        .iter()
+        .find(|m| on_key == Some(m.key().as_str()) && m.at_ms == moment && !m.tag.is_empty());
+    let tag_text = match tag {
+        Some(m) => format!("{} {}", clock(moment), m.tag),
+        None => clock(moment),
+    };
+    let tag_g = p.layout_no_wrap(tag_text, monob(11.5), INK);
+    let tag_size = tag_g.size() + vec2(14.0, 6.0);
+    let tag_cx = head.clamp(left + tag_size.x / 2.0, right + 8.0 - tag_size.x / 2.0);
+    let r_tag = Rect::from_center_size(pos2(tag_cx, well.top() + RULER_H / 2.0), tag_size);
+    let tag_guard = r_tag.expand2(vec2(8.0, 2.0));
+
     let mut t = 0;
     while t * 1000 <= dur {
         let px = x(t * 1000);
-        // The last tick gives way to the round's end label.
+        // The last tick gives way to the round's end label; ticks under the playhead tag hide cleanly.
         if right - px > 40.0 {
-            p.text(
+            let lbl = clock(t * 1000);
+            let tick_w = p.layout_no_wrap(lbl.clone(), mono(11.5), MUTED).size().x;
+            let tick_r = Rect::from_center_size(
                 pos2(px, well.top() + RULER_H / 2.0),
-                Align2::CENTER_CENTER,
-                clock(t * 1000),
-                mono(11.5),
-                MUTED,
+                vec2(tick_w, RULER_H),
             );
+            if !tick_r.intersects(tag_guard) {
+                p.text(
+                    pos2(px, well.top() + RULER_H / 2.0),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    mono(11.5),
+                    MUTED,
+                );
+            }
         }
         t += step;
     }
-    p.text(
-        pos2(right + 8.0, well.top() + RULER_H / 2.0),
-        Align2::RIGHT_CENTER,
-        clock(dur),
-        mono(11.5),
-        INK2,
+    let end_lbl = clock(dur);
+    let end_w = p.layout_no_wrap(end_lbl.clone(), mono(11.5), INK2).size().x;
+    let end_r = Rect::from_min_size(
+        pos2(right + 8.0 - end_w, well.top()),
+        vec2(end_w, RULER_H),
     );
+    if !end_r.intersects(tag_guard) {
+        p.text(
+            pos2(right + 8.0, well.top() + RULER_H / 2.0),
+            Align2::RIGHT_CENTER,
+            end_lbl,
+            mono(11.5),
+            INK2,
+        );
+    }
 
     // A click on empty track selects that second. Markers are added after it, on top.
     let back = ui
@@ -380,8 +439,7 @@ pub fn show(
         }
     }
 
-    // The playhead runs under the markers.
-    let head = x(moment);
+    // The playhead runs cleanly from the ruler band down through all three tracks.
     let pulse = app
         .focus
         .as_ref()
@@ -389,14 +447,10 @@ pub fn show(
         .map_or(0.0, |f| (1.0 - (now - f.since) / 1.5) as f32);
     p.vline(
         head,
-        line_y + 8.0..=well.bottom() - 4.0,
+        line_y..=well.bottom() - 4.0,
         Stroke::new(8.0 + 6.0 * pulse, ORANGE.gamma_multiply(0.22)),
     );
-    p.vline(
-        head,
-        line_y + 8.0..=well.bottom() - 4.0,
-        Stroke::new(2.0, ORANGE),
-    );
+    p.vline(head, line_y..=well.bottom() - 4.0, Stroke::new(2.0, ORANGE));
 
     for (row, markers) in rows(r, mistakes).into_iter().enumerate() {
         for (i, group) in cluster(markers, min_gap).into_iter().enumerate() {
@@ -433,21 +487,10 @@ pub fn show(
         }
     }
 
-    // What the playhead stands on.
-    let tag = mistakes
-        .iter()
-        .find(|m| on_key == Some(m.key().as_str()) && m.at_ms == moment && !m.tag.is_empty());
-    let text = match tag {
-        Some(m) => format!("{} {}", clock(moment), m.tag),
-        None => clock(moment),
-    };
-    let g = p.layout_no_wrap(text, monob(11.5), INK);
-    let size = g.size() + vec2(14.0, 6.0);
-    let cx = head.clamp(left + size.x / 2.0, right + 8.0 - size.x / 2.0);
-    let r_tag = Rect::from_center_size(pos2(cx, line_y + 4.0), size);
+    // Playhead callout sits inside the ruler band so it never collides with Interrupts markers.
     p.rect_filled(r_tag, 3.0, ORANGE_BG);
     p.rect_stroke(r_tag, 3.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
-    p.galley(r_tag.center() - g.size() / 2.0, g, INK);
+    p.galley(r_tag.center() - tag_g.size() / 2.0, tag_g, INK);
     p.add(Shape::Noop);
 
     if let Some((at, pick)) = picked {

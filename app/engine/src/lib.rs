@@ -20,9 +20,9 @@ pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retail_\Logs";
 pub const RULE_VERSION: i32 = 5;
-/// Bump when spell data changes in a way that keeps stored rounds valid. The window
-/// reads the logs it still has again; rounds whose logs are gone stay visible.
-pub const DATA_REVISION: u32 = 1;
+/// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
+/// The window reads the logs it still has again; rounds whose logs are gone stay visible.
+pub const DATA_REVISION: u32 = 2;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Outcome {

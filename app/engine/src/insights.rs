@@ -1,5 +1,6 @@
 //! Aggregated coaching insights (I1–I6) computed from local combat-log rounds.
 use super::*;
+use std::borrow::Borrow;
 
 const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -87,6 +88,8 @@ pub struct HabitRow {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct HabitInsight {
     pub scored_rounds: usize,
+    #[serde(default)]
+    pub unsupported_rounds: usize,
     pub distinct_matches: usize,
     /// Highest impact-weighted habit with >= 2 distinct matches and >= 2 occurrences.
     pub top: Option<HabitRow>,
@@ -107,6 +110,8 @@ pub enum TrendVerdict {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct TrendInsight {
     pub scored_rounds: usize,
+    #[serde(default)]
+    pub unsupported_rounds: usize,
     pub total_mistakes: usize,
     /// Shown from 5 scored rounds.
     pub overall_rate: Option<f64>,
@@ -217,8 +222,9 @@ pub fn own_died_first(r: &Round) -> bool {
 }
 
 /// Filter matches by own spec, bracket, and time window. Returns original indices and refs.
-pub fn filter_matches<'a>(
-    matches: &'a [Match],
+/// Accepts owned slices (`&[Match]`) or borrowed reference slices (`&[&Match]`).
+pub fn filter_matches<'a, M: Borrow<Match>>(
+    matches: &'a [M],
     spec: Option<&str>,
     bracket: Option<&str>,
     window: TimeWindow,
@@ -229,32 +235,23 @@ pub fn filter_matches<'a>(
     matches
         .iter()
         .enumerate()
-        .filter(|(_, m)| {
-            spec.is_none_or(|s| m.own.label() == s)
+        .filter_map(|(i, m)| {
+            let m = m.borrow();
+            let keep = spec.is_none_or(|s| m.own.label() == s)
                 && bracket.is_none_or(|b| m.bracket == b)
                 && match window {
                     TimeWindow::All => true,
                     TimeWindow::Last7Days => {
                         parse_timestamp_ms(&m.date).is_some_and(|ts| ts >= cutoff && ts <= upper)
                     }
-                }
+                };
+            keep.then_some((i, m))
         })
         .collect()
 }
 
 fn kick_summary(fact: &str) -> bool {
     fact.contains(" kicks interrupted a cast")
-}
-
-fn kick_filler(fact: &str) -> bool {
-    let Some((n, rest)) = fact.split_once(" of ") else {
-        return false;
-    };
-    let m = rest.split(' ').next().and_then(|v| v.parse::<u32>().ok());
-    match (n.trim().parse::<u32>(), m) {
-        (Ok(n), Some(m)) if rest.contains("kicks interrupted") => n * 4 >= m * 3,
-        _ => false,
-    }
 }
 
 fn unused_spell(fact: &str) -> Option<(&str, &str)> {
@@ -334,24 +331,10 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
             example: d.finding.fact.clone(),
         });
     }
+    let mut emitted_kicks = vec![false; r.kicks.len()];
     for f in &r.findings {
         let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact);
-        if listed {
-            continue;
-        }
-        if kick_summary(&f.fact) {
-            if !kick_filler(&f.fact) {
-                for k in r.kicks.iter().filter(|k| !k.landed) {
-                    let has_own = r.findings.iter().any(|other| {
-                        !kick_summary(&other.fact)
-                            && other.at_ms == k.at_ms
-                            && other.fact.contains(&k.spell)
-                    });
-                    if !has_own {
-                        out.push(missed_kick_mistake(k));
-                    }
-                }
-            }
+        if listed || kick_summary(&f.fact) {
             continue;
         }
         // Plain death damage recaps are summaries, not preventable mistakes.
@@ -361,11 +344,17 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
         // Medallion findings without a tip only state that it was pressed.
         if f.fact.contains("Medallion") {
             if !f.tip.is_empty() {
+                let example = f
+                    .tip
+                    .strip_prefix("Before pressing Medallion, check for their next control. ")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| f.fact.clone());
                 out.push(ActionableMistake {
                     at_ms: f.at_ms,
                     kind: "Medallion, then new control".into(),
                     impact: MistakeImpact::Opportunity,
-                    example: f.fact.clone(),
+                    example,
                 });
             }
             continue;
@@ -379,11 +368,21 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
             });
             continue;
         }
-        if let Some(k) = r
-            .kicks
-            .iter()
-            .find(|k| !k.landed && k.at_ms == f.at_ms && f.fact.contains(&k.spell))
-        {
+        if let Some((ki, k)) = r.kicks.iter().enumerate().find(|(ki, k)| {
+            !emitted_kicks[*ki] && !k.landed && k.at_ms == f.at_ms && f.fact.contains(&k.spell)
+        }) {
+            emitted_kicks[ki] = true;
+            out.push(missed_kick_mistake(k));
+        }
+    }
+    let total_kicks = r.kicks.len();
+    let landed_kicks = r.kicks.iter().filter(|k| k.landed).count();
+    let low_kick_accuracy = total_kicks > 0 && landed_kicks * 4 < total_kicks * 3;
+    for (ki, k) in r.kicks.iter().enumerate() {
+        if k.landed || emitted_kicks[ki] {
+            continue;
+        }
+        if low_kick_accuracy || k.precognition || k.reason.contains("late by ") {
             out.push(missed_kick_mistake(k));
         }
     }
@@ -434,16 +433,17 @@ fn compute_verdict(recent_rate: f64, prior_rate: f64) -> TrendVerdict {
 
 /// Compute all six coaching insights (I1–I6) over the report's matches with the active filters.
 /// Passing the full match slice lets `Last7Days` compare against the prior 7-day window for I3.
-pub fn insights(
-    all_matches: &[Match],
+/// Accepts owned slices (`&[Match]`) or borrowed reference slices (`&[&Match]`).
+pub fn insights<M: Borrow<Match>>(
+    all_matches: &[M],
     spec: Option<&str>,
     bracket: Option<&str>,
     window: TimeWindow,
     now_ms: i64,
 ) -> Insights {
     let filtered = filter_matches(all_matches, spec, bracket, window, now_ms);
-    let owned_filtered: Vec<Match> = filtered.iter().map(|(_, m)| (*m).clone()).collect();
-    let rec = records(&owned_filtered);
+    let filtered_refs: Vec<&Match> = filtered.iter().map(|(_, m)| *m).collect();
+    let rec = records(&filtered_refs);
 
     let mut out = Insights {
         record: rec.overall.clone(),
@@ -473,9 +473,12 @@ pub fn insights(
     }
     let mut habit_map: BTreeMap<String, HabitAcc> = BTreeMap::new();
     let mut matches_with_scored: BTreeSet<String> = BTreeSet::new();
+    let mut supported_scored_rounds = 0usize;
+    let mut unsupported_habit_rounds = 0usize;
 
     // --- I3: Mistake Trend ---
     let mut scored_mistake_counts: Vec<usize> = Vec::new();
+    let mut unsupported_trend_rounds = 0usize;
 
     // --- I4: Toughest Matchup (by Enemy Spec) ---
     struct SpecAcc {
@@ -499,9 +502,6 @@ pub fn insights(
     for &(_, m) in &filtered {
         for (ri, r) in m.rounds.iter().enumerate() {
             let scored = is_scored_round(r);
-            if scored {
-                matches_with_scored.insert(m.id.clone());
-            }
 
             // I1: deaths (own_deaths / preventable counted across all logged deaths; first_deaths across scored rounds)
             if let Some(d) = &r.death {
@@ -575,49 +575,57 @@ pub fn insights(
                 continue;
             }
 
-            // I2 & I3: actionable mistakes per scored round
-            let mistakes = actionable_mistakes(r);
-            scored_mistake_counts.push(mistakes.len());
-            let mut round_kinds: BTreeMap<String, (MistakeImpact, usize, String, u32)> =
-                BTreeMap::new();
-            for x in mistakes {
-                let e = round_kinds
-                    .entry(x.kind)
-                    .or_insert((x.impact, 0, x.example.clone(), x.at_ms));
-                if x.impact > e.0 {
-                    e.0 = x.impact;
+            // I2 & I3: actionable mistakes per scored round (supported build only so unsupported
+            // builds with disabled death/cooldown rules cannot distort habits or trend verdicts).
+            if r.replay.build == SUPPORTED_BUILD {
+                supported_scored_rounds += 1;
+                matches_with_scored.insert(m.id.clone());
+                let mistakes = actionable_mistakes(r);
+                scored_mistake_counts.push(mistakes.len());
+                let mut round_kinds: BTreeMap<String, (MistakeImpact, usize, String, u32)> =
+                    BTreeMap::new();
+                for x in mistakes {
+                    let e = round_kinds
+                        .entry(x.kind)
+                        .or_insert((x.impact, 0, x.example.clone(), x.at_ms));
+                    if x.impact > e.0 {
+                        e.0 = x.impact;
+                    }
+                    e.1 += 1;
+                    e.2 = x.example;
+                    e.3 = x.at_ms;
                 }
-                e.1 += 1;
-                e.2 = x.example;
-                e.3 = x.at_ms;
-            }
-            for (title, (impact, occ, example, at_ms)) in round_kinds {
-                let acc = habit_map.entry(title).or_insert_with(|| HabitAcc {
-                    impact,
-                    rounds: 0,
-                    occurrences: 0,
-                    matches: BTreeSet::new(),
-                    score: 0,
-                    latest_example: String::new(),
-                    latest: RoundRef {
+                for (title, (impact, occ, example, at_ms)) in round_kinds {
+                    let acc = habit_map.entry(title).or_insert_with(|| HabitAcc {
+                        impact,
+                        rounds: 0,
+                        occurrences: 0,
+                        matches: BTreeSet::new(),
+                        score: 0,
+                        latest_example: String::new(),
+                        latest: RoundRef {
+                            match_id: m.id.clone(),
+                            round: ri,
+                            at_ms: Some(at_ms),
+                        },
+                    });
+                    if impact > acc.impact {
+                        acc.impact = impact;
+                    }
+                    acc.rounds += 1;
+                    acc.occurrences += occ;
+                    acc.matches.insert(m.id.clone());
+                    acc.score += impact.weight();
+                    acc.latest_example = example;
+                    acc.latest = RoundRef {
                         match_id: m.id.clone(),
                         round: ri,
                         at_ms: Some(at_ms),
-                    },
-                });
-                if impact > acc.impact {
-                    acc.impact = impact;
+                    };
                 }
-                acc.rounds += 1;
-                acc.occurrences += occ;
-                acc.matches.insert(m.id.clone());
-                acc.score += impact.weight();
-                acc.latest_example = example;
-                acc.latest = RoundRef {
-                    match_id: m.id.clone(),
-                    round: ri,
-                    at_ms: Some(at_ms),
-                };
+            } else {
+                unsupported_habit_rounds += 1;
+                unsupported_trend_rounds += 1;
             }
 
             // I5: kicks on scored rounds (r.possible excluded from accuracy math)
@@ -654,10 +662,10 @@ pub fn insights(
             // I6: control readiness (12.1.7 only) & Medallion -> CC within 6 s
             for t in &r.trinkets {
                 tempo.medallion_uses += 1;
-                if r.control
-                    .iter()
-                    .any(|c| c.at_ms > t.at_ms && c.at_ms - t.at_ms <= 6_000)
-                {
+                if r.control.iter().any(|c| {
+                    c.at_ms > t.at_ms
+                        && c.at_ms - t.at_ms <= crate::analyze::MEDALLION_FOLLOWUP_MS
+                }) {
                     tempo.medallion_cc_within_6s += 1;
                     tempo.latest_trinket_cc = Some(RoundRef {
                         match_id: m.id.clone(),
@@ -716,8 +724,8 @@ pub fn insights(
             rounds: a.rounds,
             occurrences: a.occurrences,
             matches: a.matches.len(),
-            round_pct: (out.scored_rounds >= 10)
-                .then(|| 100.0 * a.rounds as f64 / out.scored_rounds as f64),
+            round_pct: (supported_scored_rounds >= 10)
+                .then(|| 100.0 * a.rounds as f64 / supported_scored_rounds as f64),
             score: a.score,
             latest_example: a.latest_example,
             latest: a.latest,
@@ -734,14 +742,15 @@ pub fn insights(
     let top_habit = habit_rows.first().cloned();
     let distinct_matches = matches_with_scored.len();
     out.habits = HabitInsight {
-        scored_rounds: out.scored_rounds,
+        scored_rounds: supported_scored_rounds,
+        unsupported_rounds: unsupported_habit_rounds,
         distinct_matches,
         needs_matches: if top_habit.is_some() {
             0
         } else {
             2usize.saturating_sub(distinct_matches)
         },
-        needs_rounds_for_pct: 10usize.saturating_sub(out.scored_rounds),
+        needs_rounds_for_pct: 10usize.saturating_sub(supported_scored_rounds),
         top: top_habit,
         rows: habit_rows,
     };
@@ -752,6 +761,7 @@ pub fn insights(
         .then(|| total_mistakes as f64 / scored_mistake_counts.len() as f64);
     let mut trend = TrendInsight {
         scored_rounds: scored_mistake_counts.len(),
+        unsupported_rounds: unsupported_trend_rounds,
         total_mistakes,
         overall_rate,
         needs_rounds_for_rate: 5usize.saturating_sub(scored_mistake_counts.len()),
@@ -783,6 +793,7 @@ pub fn insights(
             let prior_end = now_ms - SEVEN_DAYS_MS;
             let mut prior_counts: Vec<usize> = Vec::new();
             for m in all_matches {
+                let m = m.borrow();
                 if spec.is_some_and(|s| m.own.label() != s)
                     || bracket.is_some_and(|b| m.bracket != b)
                 {
@@ -793,7 +804,11 @@ pub fn insights(
                 {
                     for r in &m.rounds {
                         if is_scored_round(r) {
-                            prior_counts.push(actionable_mistakes(r).len());
+                            if r.replay.build == SUPPORTED_BUILD {
+                                prior_counts.push(actionable_mistakes(r).len());
+                            } else {
+                                trend.unsupported_rounds += 1;
+                            }
                         }
                     }
                 }
@@ -1007,7 +1022,13 @@ mod tests {
             },
         });
         let m1 = mk_match("m1", "12/14/2026 12:00:00.000-8", "Shuffle", vec![r.clone()]);
-        let ins = insights(&[m1.clone()], None, None, TimeWindow::All, ref_now_ms());
+        let ins = insights(
+            std::slice::from_ref(&m1),
+            None,
+            None,
+            TimeWindow::All,
+            ref_now_ms(),
+        );
         assert_eq!(ins.deaths.own_deaths, 1);
         assert_eq!(ins.deaths.preventable_deaths, 1);
         assert_eq!(
@@ -1077,7 +1098,13 @@ mod tests {
             "Shuffle",
             vec![r1.clone(), r1.clone()],
         );
-        let one_match = insights(&[m1.clone()], None, None, TimeWindow::All, ref_now_ms());
+        let one_match = insights(
+            std::slice::from_ref(&m1),
+            None,
+            None,
+            TimeWindow::All,
+            ref_now_ms(),
+        );
         assert!(one_match.habits.top.is_none());
         assert_eq!(one_match.habits.needs_matches, 1);
 
@@ -1368,5 +1395,80 @@ mod tests {
         let (spell, pct) = ins.tempo.most_held_spell.as_ref().unwrap();
         assert_eq!(spell, "Scatter Shot");
         assert!((*pct - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn p5_unsupported_build_rounds_excluded_from_i2_and_i3_and_never_false_improve() {
+        let unused = Finding {
+            round: 1,
+            at_ms: 90_000,
+            fact: "No Scatter Shot cast was logged in 90 s of combat.".into(),
+            confidence: "High".into(),
+            tip: "Review Scatter.".into(),
+        };
+        let mut all = Vec::new();
+        // 10 supported 12.1.7 rounds with 2 mistakes each.
+        for i in 0..10 {
+            let mut r = mk_round("12/14/2026 12:00:00.000-8", "3v3", Outcome::Loss, vec![]);
+            r.findings.push(unused.clone());
+            r.findings.push(Finding {
+                round: 1,
+                at_ms: 40_000,
+                fact: "No Binding Shot cast was logged in 90 s of combat.".into(),
+                confidence: "High".into(),
+                tip: "Review Binding.".into(),
+            });
+            all.push(mk_match(
+                &format!("old-{i}"),
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                vec![r],
+            ));
+        }
+        // Followed by 10 identical-play 12.2.0 rounds where death/unused rules were disabled (0 mistakes).
+        for i in 0..10 {
+            let mut r = mk_round("12/14/2026 13:00:00.000-8", "3v3", Outcome::Loss, vec![]);
+            r.replay.build = "12.2.0".into();
+            all.push(mk_match(
+                &format!("new-{i}"),
+                "12/14/2026 13:00:00.000-8",
+                "3v3",
+                vec![r],
+            ));
+        }
+
+        let ins = insights(&all, None, None, TimeWindow::All, ref_now_ms());
+        assert_eq!(ins.scored_rounds, 20, "overall record still counts all 20 rounds");
+        assert_eq!(ins.habits.scored_rounds, 10);
+        assert_eq!(ins.habits.unsupported_rounds, 10);
+        assert_eq!(ins.trend.scored_rounds, 10);
+        assert_eq!(ins.trend.unsupported_rounds, 10);
+        assert_ne!(
+            ins.trend.verdict,
+            Some(TrendVerdict::Improving),
+            "unsupported 12.2.0 rounds must not produce a false Improving verdict"
+        );
+        assert!(
+            ins.trend.verdict.is_none(),
+            "only 10 supported rounds should keep trend verdict gated: {:?}",
+            ins.trend
+        );
+        assert_eq!(ins.trend.needs_rounds_for_verdict, 10);
+        assert!((ins.trend.overall_rate.unwrap() - 2.0).abs() < 1e-6);
+
+        // Borrowed slice &[&Match] yields identical results without cloning.
+        let refs: Vec<&Match> = all.iter().collect();
+        let ins_borrowed = insights(&refs, None, None, TimeWindow::All, ref_now_ms());
+        assert_eq!(ins_borrowed.scored_rounds, ins.scored_rounds);
+        assert_eq!(ins_borrowed.trend.scored_rounds, ins.trend.scored_rounds);
+        assert_eq!(
+            ins_borrowed.trend.unsupported_rounds,
+            ins.trend.unsupported_rounds
+        );
+        assert_eq!(ins_borrowed.trend.verdict, ins.trend.verdict);
+        let rec_owned = records(&all);
+        let rec_borrowed = records(&refs);
+        assert_eq!(rec_owned.overall.n, rec_borrowed.overall.n);
+        assert_eq!(rec_owned.overall.wins, rec_borrowed.overall.wins);
     }
 }

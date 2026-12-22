@@ -1,12 +1,15 @@
 //! The Trends tab: six calm insight cards (I1–I6), clickable recent matches with Shuffle
 //! round strips, and detailed sub-tabs hidden behind clicks.
 use crate::{
-    app::{App, ReviewTab, TrendTab, outcome},
+    app::{App, ReviewTab, TrendTab, TrendsCache, outcome},
     draw::*,
     theme::*,
     util::*,
 };
-use eframe::egui::{self, Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind,
+    Ui, pos2, vec2,
+};
 use engine::{
     HabitRow, Insights, Match, MatchupRow, MistakeImpact, Outcome, Score, TimeWindow, TrendVerdict,
 };
@@ -98,32 +101,8 @@ fn impact_color(impact: MistakeImpact) -> Color32 {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let allowed: Vec<Match> = app
-        .report
-        .matches
-        .iter()
-        .filter(|m| app.log_modes.allows_bracket(&m.bracket))
-        .cloned()
-        .collect();
-    let filtered: Vec<(usize, &Match)> = engine::filter_matches(
-        &app.report.matches,
-        app.rec_spec.as_deref(),
-        app.rec_bracket.as_deref(),
-        app.rec_window,
-        now_ms,
-    )
-    .into_iter()
-    .filter(|(_, m)| app.log_modes.allows_bracket(&m.bracket))
-    .collect();
-    let indices: Vec<usize> = filtered.iter().map(|(i, _)| *i).collect();
-    let matches: Vec<Match> = filtered.iter().map(|(_, m)| (*m).clone()).collect();
-    let ins = engine::insights(
-        &allowed,
-        app.rec_spec.as_deref(),
-        app.rec_bracket.as_deref(),
-        app.rec_window,
-        now_ms,
-    );
+    let cache = app.ensure_trends_cache(now_ms);
+    let ins = &cache.insights;
 
     egui::ScrollArea::vertical()
         .id_salt("trends")
@@ -139,9 +118,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                head(app, ui, &ins);
+                head(app, ui, &cache);
                 ui.add_space(8.0);
-                if matches.is_empty() {
+                if cache.filtered_indices.is_empty() {
                     card(ui, |ui| {
                         wrapped(
                             ui,
@@ -152,26 +131,50 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     });
                     return;
                 }
-                row_executive(app, ui, &ins);
+                let nav_list: Vec<usize> =
+                    cache.filtered_indices.iter().rev().copied().collect();
+                row_executive(app, ui, ins, &nav_list);
+                let excluded = ins
+                    .trend
+                    .unsupported_rounds
+                    .max(ins.habits.unsupported_rounds);
+                if excluded > 0 {
+                    let word = if excluded == 1 { "round" } else { "rounds" };
+                    ui.add_space(2.0);
+                    Frame::new()
+                        .fill(NEUTRAL_BG)
+                        .stroke(Stroke::new(1.0, BORDER_HI))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            wrapped(
+                                ui,
+                                &format!(
+                                    "{excluded} scored {word} from unsupported WoW builds excluded from Fix One Thing and Mistake Trend."
+                                ),
+                                body(12.5),
+                                GOLD,
+                            );
+                        });
+                }
                 ui.add_space(6.0);
-                row_execution(app, ui, &ins);
+                row_execution(app, ui, ins, &nav_list);
                 ui.add_space(6.0);
-                recent(app, ui, &indices, &matches);
+                recent(app, ui, &cache.filtered_indices, &nav_list);
                 ui.add_space(8.0);
-                tabs(app, ui, &indices, &matches, &ins);
+                tabs(app, ui, &cache, &nav_list);
                 ui.add_space(20.0);
             });
         });
 }
 
-fn head(app: &mut App, ui: &mut Ui, ins: &Insights) {
-    let mut specs: Vec<String> = app.report.records.own_spec.keys().cloned().collect();
-    specs.sort();
+fn head(app: &mut App, ui: &mut Ui, cache: &TrendsCache) {
     let title = match &app.rec_spec {
         Some(s) => format!("{} Trends", spec_name(s)),
         None => "All Specs Trends".into(),
     };
-    let rec = &ins.record;
+    let rec = &cache.insights.record;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -229,7 +232,7 @@ fn head(app: &mut App, ui: &mut Ui, ins: &Insights) {
                 .selected_text(RichText::new(label).font(semi(13.0)))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut app.rec_spec, None, "All Specs");
-                    for s in &specs {
+                    for s in &cache.specs {
                         ui.selectable_value(&mut app.rec_spec, Some(s.clone()), spec_name(s));
                     }
                 });
@@ -319,7 +322,7 @@ fn insight_card(
 }
 
 /// Row 1: Executive summary — I4 Toughest Matchup, I2 Fix One Thing, I3 Mistake Trend.
-fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
+fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize]) {
     let h = 108.0;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let w = (row.width() - 28.0) / 3.0;
@@ -331,15 +334,31 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
     };
 
     // I4: Toughest Matchup (by Enemy Spec)
-    let (m_val, m_col, m_note, m_note_col, m_tip) = match &ins.matchups.toughest {
+    let (m_title, m_val, m_col, m_note, m_note_col, m_tip) = match &ins.matchups.toughest {
         Some(t) => {
+            let winning = t.score.wins >= t.score.losses;
+            let title = if t.score.win_pct.is_none() {
+                "TOUGHEST MATCHUP · EARLY"
+            } else {
+                "TOUGHEST MATCHUP"
+            };
             let val = match t.score.win_pct {
                 Some(p) => format!("{} · {}–{} · {p:.0}%", t.spec, t.score.wins, t.score.losses),
                 None => format!("{} · {}–{}", t.spec, t.score.wins, t.score.losses),
             };
-            let note = match t.score.win_pct {
-                Some(_) => format!("You died first {} of {} rounds", t.first_deaths, t.score.n),
-                None => format!(
+            let note = match (t.score.win_pct.is_some(), winning) {
+                (true, true) => format!(
+                    "No losing spec yet · died first {} of {}",
+                    t.first_deaths, t.score.n
+                ),
+                (true, false) => format!("You died first {} of {} rounds", t.first_deaths, t.score.n),
+                (false, true) => format!(
+                    "No losing spec yet · died 1st {}/{} · % needs {}",
+                    t.first_deaths,
+                    t.score.n,
+                    rounds_need(t.needs_rounds_for_pct)
+                ),
+                (false, false) => format!(
                     "Died first {} of {} · win % needs {}",
                     t.first_deaths,
                     t.score.n,
@@ -347,12 +366,22 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
                 ),
             };
             let tip = format!(
-                "{}: {}W–{}L across {} scored rounds (you died first {} times).\nClick to open Matchups by spec.",
-                t.spec, t.score.wins, t.score.losses, t.score.n, t.first_deaths
+                "{}: {}W–{}L across {} scored rounds (you died first {} times).{}\nClick to open Matchups by spec.",
+                t.spec,
+                t.score.wins,
+                t.score.losses,
+                t.score.n,
+                t.first_deaths,
+                if winning {
+                    " Lowest win rate among specs with 5+ rounds (none are losing yet)."
+                } else {
+                    ""
+                }
             );
-            (val, class_color(&t.class), note, INK2, tip)
+            (title, val, class_color(&t.class), note, INK2, tip)
         }
         None => (
+            "TOUGHEST MATCHUP",
             "–".into(),
             MUTED,
             format!("Needs {} vs one spec", rounds_need(ins.matchups.needs_rounds)),
@@ -364,7 +393,7 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
         ui,
         "i4-matchup",
         at(0),
-        "TOUGHEST MATCHUP",
+        m_title,
         &m_val,
         m_col,
         &m_note,
@@ -377,8 +406,13 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
     }
 
     // I2: Fix One Thing (Top Repeat Habit)
-    let (h_val, h_col, h_note, h_note_col, h_tip) = match &ins.habits.top {
+    let (h_title, h_val, h_col, h_note, h_note_col, h_tip) = match &ins.habits.top {
         Some(h) => {
+            let title = match h.impact {
+                MistakeImpact::Critical => "FIX ONE THING · CRITICAL",
+                MistakeImpact::High => "FIX ONE THING · HIGH IMPACT",
+                MistakeImpact::Opportunity => "FIX ONE THING",
+            };
             let note = match h.round_pct {
                 Some(p) => format!(
                     "{} of {} rounds ({p:.0}%) · {} matches",
@@ -396,16 +430,22 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
             } else {
                 ORANGE_HI
             };
-            let tip = format!("Latest: {}\nClick to inspect in Review.", h.latest_example);
-            (h.title.clone(), col, note, INK2, tip)
+            let tip = format!(
+                "Ranked highest by impact.\nLatest: {}\nClick to inspect in Review.",
+                h.latest_example
+            );
+            (title, h.title.clone(), col, note, INK2, tip)
         }
         None => {
-            let note = if ins.habits.needs_matches > 0 {
+            let note = if ins.habits.scored_rounds == 0 && ins.habits.unsupported_rounds > 0 {
+                "Requires build 12.1.7 logs".into()
+            } else if ins.habits.needs_matches > 0 {
                 format!("Needs {}", matches_need(ins.habits.needs_matches))
             } else {
                 "No repeat mistake in 2+ matches yet".into()
             };
             (
+                "FIX ONE THING",
                 "None yet".into(),
                 MUTED,
                 note,
@@ -418,7 +458,7 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
         ui,
         "i2-habit",
         at(1),
-        "FIX ONE THING",
+        h_title,
         &h_val,
         h_col,
         &h_note,
@@ -427,6 +467,7 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
         true,
     ) {
         if let Some(h) = &ins.habits.top {
+            app.review_list = Some(nav_list.to_vec());
             app.open_ref(&h.latest, ReviewTab::Mistakes);
         } else {
             app.trend_tab = TrendTab::Repeats;
@@ -459,7 +500,19 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
             )
         }
         None => {
-            let (note, tip) = trend_sample_copy(t);
+            let (mut note, mut tip) = trend_sample_copy(t);
+            if t.overall_rate.is_none() && t.scored_rounds == 0 && t.unsupported_rounds > 0 {
+                note = "Requires build 12.1.7 logs".into();
+                tip = format!(
+                    "{} scored rounds from unsupported WoW builds were excluded from Mistake Trend.",
+                    t.unsupported_rounds
+                );
+            } else if t.unsupported_rounds > 0 {
+                tip.push_str(&format!(
+                    "\n{} scored rounds from unsupported WoW builds excluded.",
+                    t.unsupported_rounds
+                ));
+            }
             match t.overall_rate {
                 Some(rate) => (format!("{rate:.1} / round"), INK, note, MUTED, tip),
                 None => ("–".into(), MUTED, note, MUTED, tip),
@@ -483,7 +536,7 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights) {
 }
 
 /// Row 2: Execution cards — I1 Preventable & First Deaths, I5 Counter Shot Discipline, I6 Control & Trinket Tempo.
-fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights) {
+fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize]) {
     let h = 102.0;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let w = (row.width() - 28.0) / 3.0;
@@ -588,6 +641,7 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights) {
         d_target.is_some(),
     ) && let Some(target) = d_target
     {
+        app.review_list = Some(nav_list.to_vec());
         app.open_ref(target, ReviewTab::Deaths);
     }
 
@@ -651,6 +705,7 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights) {
         k.latest_miss.is_some(),
     ) && let Some(target) = &k.latest_miss
     {
+        app.review_list = Some(nav_list.to_vec());
         app.open_ref(target, ReviewTab::Mistakes);
     }
 
@@ -785,7 +840,7 @@ fn shuffle_group_pips(
 }
 
 /// Oldest to newest: single W/L pills for 3v3/2v2, compact 6-pip grouped strips for Shuffle.
-fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match]) {
+fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], nav_list: &[usize]) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(row, 8.0, SURFACE);
@@ -812,7 +867,8 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match]) {
     let budget = (row.width() - 310.0).max(120.0);
     let mut take = 0usize;
     let mut used = 0.0f32;
-    for m in matches.iter().rev() {
+    for &orig in indices.iter().rev() {
+        let m = &app.report.matches[orig];
         let w = item_w(m);
         let add = if take == 0 { w } else { w + ITEM_GAP };
         if take > 0 && used + add > budget {
@@ -821,13 +877,13 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match]) {
         used += add;
         take += 1;
     }
-    let skip = matches.len().saturating_sub(take);
-    let shown = &matches[skip..];
+    let skip = indices.len().saturating_sub(take);
+    let shown = &indices[skip..];
     let mut x = row.right() - 20.0 - used;
     let mut open: Option<(usize, Option<usize>)> = None;
 
-    for (i, m) in shown.iter().enumerate() {
-        let orig = indices[skip + i];
+    for (i, &orig) in shown.iter().enumerate() {
+        let m = &app.report.matches[orig];
         let (day, _, time) = date_parts(&m.date);
         if is_shuffle(m) {
             let grp = Rect::from_min_size(pos2(x, row.center().y - 13.0), vec2(SHUFFLE_W, 26.0));
@@ -865,6 +921,7 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match]) {
         }
     }
     if let Some((i, ri)) = open {
+        app.review_list = Some(nav_list.to_vec());
         match ri {
             Some(r) => app.open_round(i, r),
             None => app.open(i),
@@ -872,7 +929,9 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match]) {
     }
 }
 
-fn tabs(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match], ins: &Insights) {
+fn tabs(app: &mut App, ui: &mut Ui, cache: &TrendsCache, nav_list: &[usize]) {
+    let ins = &cache.insights;
+    let rec = &cache.records;
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -898,9 +957,10 @@ fn tabs(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match], ins: &
             }
         });
         ui.add_space(8.0);
-        let rec = engine::records(matches);
         match app.trend_tab {
-            TrendTab::Repeats => repeat_list(app, ui, ins.habits.scored_rounds, &ins.habits.rows),
+            TrendTab::Repeats => {
+                repeat_list(app, ui, ins.habits.scored_rounds, &ins.habits.rows, nav_list)
+            }
             TrendTab::Matchups => {
                 if app.matchup_by_spec {
                     spec_table(app, ui, &ins.matchups.by_spec);
@@ -909,12 +969,18 @@ fn tabs(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match], ins: &
                 }
             }
             TrendTab::Maps => table(app, ui, "Map", &rec.map),
-            TrendTab::Charts => charts(app, ui, indices, matches),
+            TrendTab::Charts => charts(app, ui, &cache.unused_points, &cache.cc_points, nav_list),
         }
     });
 }
 
-fn repeat_list(app: &mut App, ui: &mut Ui, scored_rounds: usize, rows: &[HabitRow]) {
+fn repeat_list(
+    app: &mut App,
+    ui: &mut Ui,
+    scored_rounds: usize,
+    rows: &[HabitRow],
+    nav_list: &[usize],
+) {
     if rows.is_empty() {
         wrapped(
             ui,
@@ -936,8 +1002,11 @@ fn repeat_list(app: &mut App, ui: &mut Ui, scored_rounds: usize, rows: &[HabitRo
         };
         p.rect_filled(rect, 6.0, if resp.hovered() { SURFACE2 } else { WELL });
         p.rect_filled(
-            Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-            2.0,
+            Rect::from_min_size(
+                pos2(rect.left() + 1.0, rect.top() + 5.0),
+                vec2(3.0, (rect.height() - 10.0).max(0.0)),
+            ),
+            1.5,
             color,
         );
         let count = p.text(
@@ -959,15 +1028,30 @@ fn repeat_list(app: &mut App, ui: &mut Ui, scored_rounds: usize, rows: &[HabitRo
             MUTED,
         );
         let room = count.left() - rect.left() - 36.0;
-        text_fit(
+        let impact_label = match r.impact {
+            MistakeImpact::Critical => "CRITICAL",
+            MistakeImpact::High => "HIGH IMPACT",
+            MistakeImpact::Opportunity => "OPPORTUNITY",
+        };
+        let badge_g = p.layout_no_wrap(impact_label.into(), monob(10.5), color);
+        let badge_w = badge_g.size().x + 12.0;
+        let title_r = text_fit(
             p,
             pos2(rect.left() + 20.0, rect.center().y - 10.0),
             Align2::LEFT_CENTER,
             &r.title,
             semi(14.5),
             INK,
-            room,
+            (room - badge_w - 10.0).max(80.0),
         );
+        let badge_r = Rect::from_min_size(
+            pos2(title_r.right() + 10.0, title_r.center().y - 9.0),
+            vec2(badge_w, 18.0),
+        );
+        if badge_r.right() <= count.left() - 12.0 {
+            p.rect_filled(badge_r, 3.0, color.gamma_multiply(0.14));
+            p.galley(badge_r.center() - badge_g.size() / 2.0, badge_g, color);
+        }
         text_fit(
             p,
             pos2(rect.left() + 20.0, rect.center().y + 12.0),
@@ -986,6 +1070,7 @@ fn repeat_list(app: &mut App, ui: &mut Ui, scored_rounds: usize, rows: &[HabitRo
         }
     }
     if let Some(target) = open {
+        app.review_list = Some(nav_list.to_vec());
         app.open_ref(&target, ReviewTab::Mistakes);
     }
 }
@@ -993,8 +1078,14 @@ fn repeat_list(app: &mut App, ui: &mut Ui, scored_rounds: usize, rows: &[HabitRo
 /// Enemy spec matchups with first-death counts. Groups under five rounds stay collapsed.
 fn spec_table(app: &mut App, ui: &mut Ui, rows: &[MatchupRow]) {
     let low = rows.iter().filter(|r| r.score.n < LOW).count();
-    let line = |ui: &mut Ui, name: &str, record: &str, pct: &str, deaths: &str, color: Color32| {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let line = |ui: &mut Ui,
+                name: &str,
+                record: &str,
+                pct: &str,
+                deaths: &str,
+                color: Color32,
+                tip: Option<String>| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let p = ui.painter();
         let y = rect.center().y;
         p.hline(
@@ -1032,13 +1123,17 @@ fn spec_table(app: &mut App, ui: &mut Ui, rows: &[MatchupRow]) {
             mono(12.5),
             MUTED,
         );
+        if let Some(t) = tip {
+            resp.on_hover_text(t);
+        }
     };
     ui.spacing_mut().item_spacing.y = 0.0;
-    line(ui, "ENEMY SPEC", "W–L", "WON", "FIRST DEATH", MUTED);
+    line(ui, "ENEMY SPEC", "W–L", "WON", "FIRST DEATH", MUTED, None);
     let shown: Vec<&MatchupRow> = rows
         .iter()
         .filter(|r| app.show_low || r.score.n >= LOW)
         .collect();
+    let mut any_withheld = false;
     if shown.is_empty() {
         ui.add_space(6.0);
         wrapped(
@@ -1050,6 +1145,13 @@ fn spec_table(app: &mut App, ui: &mut Ui, rows: &[MatchupRow]) {
     } else {
         for r in shown {
             let pct = r.score.win_pct.map_or("–".into(), |p| format!("{p:.0}%"));
+            let tip = r.score.win_pct.is_none().then(|| {
+                any_withheld = true;
+                format!(
+                    "Win % unlocks at 10 scored rounds ({} more needed).",
+                    rounds_need(10usize.saturating_sub(r.score.n))
+                )
+            });
             line(
                 ui,
                 &r.spec,
@@ -1057,21 +1159,32 @@ fn spec_table(app: &mut App, ui: &mut Ui, rows: &[MatchupRow]) {
                 &pct,
                 &format!("{}/{}", r.first_deaths, r.score.n),
                 class_color(&r.class),
+                tip,
             );
         }
     }
     ui.add_space(8.0);
-    if low == 0 {
-        return;
-    }
-    let text = if app.show_low {
-        "Hide low-sample rows".to_string()
-    } else {
-        format!("Show low-sample ({low} under {LOW} rounds)")
-    };
-    if chip(ui, &text, app.show_low) {
-        app.show_low = !app.show_low;
-    }
+    ui.horizontal(|ui| {
+        if low > 0 {
+            let text = if app.show_low {
+                "Hide low-sample rows".to_string()
+            } else {
+                format!("Show low-sample ({low} under {LOW} rounds)")
+            };
+            if chip(ui, &text, app.show_low) {
+                app.show_low = !app.show_low;
+            }
+        }
+        if any_withheld {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Win % unlocks at 10 scored rounds.")
+                        .font(body(12.0))
+                        .color(MUTED),
+                );
+            });
+        }
+    });
 }
 
 /// Wins and losses per group. Groups under five rounds stay hidden until asked for.
@@ -1079,8 +1192,13 @@ fn table(app: &mut App, ui: &mut Ui, what: &str, rows: &BTreeMap<String, Score>)
     let mut list: Vec<(&String, &Score)> = rows.iter().collect();
     list.sort_by_key(|(_, s)| std::cmp::Reverse(s.n));
     let low = list.iter().filter(|(_, s)| s.n < LOW).count();
-    let line = |ui: &mut Ui, name: &str, record: &str, pct: &str, color| {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let line = |ui: &mut Ui,
+                name: &str,
+                record: &str,
+                pct: &str,
+                color,
+                tip: Option<String>| {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let p = ui.painter();
         let y = rect.center().y;
         p.hline(
@@ -1111,9 +1229,13 @@ fn table(app: &mut App, ui: &mut Ui, what: &str, rows: &BTreeMap<String, Score>)
             mono(12.5),
             INK2,
         );
+        if let Some(t) = tip {
+            resp.on_hover_text(t);
+        }
     };
     ui.spacing_mut().item_spacing.y = 0.0;
-    line(ui, &what.to_uppercase(), "W–L", "WON", MUTED);
+    line(ui, &what.to_uppercase(), "W–L", "WON", MUTED, None);
+    let mut any_withheld = false;
     for (name, s) in list.iter().filter(|(_, s)| app.show_low || s.n >= LOW) {
         let color = if what == "Enemy class" {
             class_color(name)
@@ -1121,20 +1243,44 @@ fn table(app: &mut App, ui: &mut Ui, what: &str, rows: &BTreeMap<String, Score>)
             INK
         };
         let pct = s.win_pct.map_or("–".into(), |p| format!("{p:.0}%"));
-        line(ui, name, &format!("{}–{}", s.wins, s.losses), &pct, color);
+        let tip = s.win_pct.is_none().then(|| {
+            any_withheld = true;
+            format!(
+                "Win % unlocks at 10 scored rounds ({} more needed).",
+                rounds_need(10usize.saturating_sub(s.n))
+            )
+        });
+        line(
+            ui,
+            name,
+            &format!("{}–{}", s.wins, s.losses),
+            &pct,
+            color,
+            tip,
+        );
     }
     ui.add_space(8.0);
-    if low == 0 {
-        return;
-    }
-    let text = if app.show_low {
-        "Hide low-sample rows".to_string()
-    } else {
-        format!("Show low-sample ({low} under {LOW} rounds)")
-    };
-    if chip(ui, &text, app.show_low) {
-        app.show_low = !app.show_low;
-    }
+    ui.horizontal(|ui| {
+        if low > 0 {
+            let text = if app.show_low {
+                "Hide low-sample rows".to_string()
+            } else {
+                format!("Show low-sample ({low} under {LOW} rounds)")
+            };
+            if chip(ui, &text, app.show_low) {
+                app.show_low = !app.show_low;
+            }
+        }
+        if any_withheld {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Win % unlocks at 10 scored rounds.")
+                        .font(body(12.0))
+                        .color(MUTED),
+                );
+            });
+        }
+    });
 }
 
 /// One dot per match, oldest to newest.
@@ -1188,51 +1334,28 @@ fn chart(ui: &mut Ui, title: &str, hint: &str, points: &[(usize, f64, String)]) 
     open
 }
 
-fn charts(app: &mut App, ui: &mut Ui, indices: &[usize], matches: &[Match]) {
-    let mut unused = vec![];
-    let mut cc = vec![];
-    for (&index, m) in indices.iter().zip(matches) {
-        let (day, _, time) = date_parts(&m.date);
-        let what = format!("{} · {day} {time}", m.map);
-        let shares: Vec<f64> = m
-            .rounds
-            .iter()
-            .filter_map(unused_share)
-            .map(|x| x.0)
-            .collect();
-        if !shares.is_empty() {
-            let v = shares.iter().sum::<f64>() / shares.len() as f64;
-            unused.push((
-                index,
-                v,
-                format!("{what}\n{v:.0}% of the time ready and unused"),
-            ));
-        }
-        let dur: u64 = m.rounds.iter().map(|r| u64::from(r.duration_ms)).sum();
-        if dur > 0 {
-            let taken: u64 = m.rounds.iter().map(|r| u64::from(r.control_ms)).sum();
-            let v = 100.0 * taken as f64 / dur as f64;
-            cc.push((
-                index,
-                v,
-                format!("{what}\n{v:.0}% of the match in crowd control"),
-            ));
-        }
-    }
+fn charts(
+    app: &mut App,
+    ui: &mut Ui,
+    unused: &[(usize, f64, String)],
+    cc: &[(usize, f64, String)],
+    nav_list: &[usize],
+) {
     let a = chart(
         ui,
         "Major cooldowns left ready",
         "Offense and control of 30 s or longer. Lower is better.",
-        &unused,
+        unused,
     );
     ui.add_space(10.0);
     let b = chart(
         ui,
         "Time in crowd control",
         "Share of each match. Lower is better.",
-        &cc,
+        cc,
     );
     if let Some(i) = a.or(b) {
+        app.review_list = Some(nav_list.to_vec());
         app.open(i);
     }
 }
