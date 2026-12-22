@@ -74,6 +74,8 @@ pub struct Mistake {
     pub spell: Option<String>,
     /// Set for another player's mistake.
     pub who: Option<String>,
+    /// Canonical Nem rule slug for calibration and grouping.
+    pub rule: Option<String>,
 }
 
 impl Mistake {
@@ -143,6 +145,7 @@ fn missed(k: &Kick, tip: String) -> Mistake {
         tag: kick_tag(&k.reason, k.precognition),
         spell: Some(k.spell.clone()),
         who: None,
+        rule: Some("kick.miss".into()),
     }
 }
 
@@ -156,12 +159,18 @@ fn mistake(r: &Round, f: &Finding, death: Option<&DeathFinding>) -> Mistake {
         tag: String::new(),
         spell: None,
         who: None,
+        rule: Some("other".into()),
     };
     if let Some(d) = death {
         out.cat = Cat::Survival;
         out.impact = Impact::Critical;
         out.tag = format!("{} READY", d.spell.to_uppercase());
         out.spell = Some(d.spell.clone());
+        out.rule = Some(match d.rule {
+            engine::DeathRule::D1 => "death.d1".into(),
+            engine::DeathRule::D2 => "death.d2".into(),
+            engine::DeathRule::D3 => "death.d3".into(),
+        });
         return out;
     }
     if let Some((spell, n)) = unused(&f.fact) {
@@ -169,6 +178,7 @@ fn mistake(r: &Round, f: &Finding, death: Option<&DeathFinding>) -> Mistake {
         out.text = format!("{spell} was never cast in {n} s of combat.");
         out.tag = format!("{} UNUSED", spell.to_uppercase());
         out.spell = Some(spell.into());
+        out.rule = Some("cd.unused".into());
     } else if let Some(k) = r
         .kicks
         .iter()
@@ -178,6 +188,7 @@ fn mistake(r: &Round, f: &Finding, death: Option<&DeathFinding>) -> Mistake {
     } else if f.fact.contains("Medallion") {
         out.cat = Cat::Trinket;
         out.tag = "TRINKET".into();
+        out.rule = Some("trk.followup".into());
     }
     out
 }
@@ -223,8 +234,12 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         }
     }
     for sl in &r.slips {
-        let cat = if sl.rule.starts_with("ctl.") {
+        let cat = if sl.rule.starts_with("ctl.") || sl.rule.starts_with("clr.") || sl.rule.starts_with("cd.") {
             Cat::Control
+        } else if sl.rule.starts_with("trk.") {
+            Cat::Trinket
+        } else if sl.rule.starts_with("sav.") {
+            Cat::Survival
         } else {
             Cat::Pressure
         };
@@ -236,8 +251,19 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         let tag = match sl.rule.as_str() {
             "ctl.walled" => "WALLED",
             "ctl.wakeup" => "WOKE CC",
+            "ctl.stacked" => "STACKED",
+            "ctl.empty" => "EMPTY CC",
+            "trk.calm" => "CALM TRINKET",
+            "clr.linger" => "NO CLEANSE",
+            "clr.slow" => "SLOW CLEANSE",
+            "clr.haven" => "SANCTUARY",
+            "sav.redline" => "LOW HP SAVE",
+            "sav.double" => "DOUBLE SAVE",
+            "cd.shelf" => "SHELVED CD",
             "brst.sealed" => "SEALED",
             "brst.bounce" => "REFLECTED",
+            "brst.evade" => "AVOIDED",
+            "brst.solo" => "SOLO BURST",
             _ => "SLIP",
         };
         out.push(Mistake {
@@ -249,6 +275,7 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
             tag: tag.into(),
             spell: None,
             who: None,
+            rule: Some(sl.rule.clone()),
         });
     }
     if lobby {

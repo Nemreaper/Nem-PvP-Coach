@@ -11,7 +11,8 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 use engine::{
-    HabitRow, Insights, Match, MatchupRow, MistakeImpact, Outcome, Score, TimeWindow, TrendVerdict,
+    HabitRow, Insights, Match, MatchupRow, MistakeImpact, Outcome, Score, ShuffleRepeat,
+    TimeWindow, TrendVerdict,
 };
 use std::collections::BTreeMap;
 
@@ -161,7 +162,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let excluded_rules = ins
                     .trend
                     .older_rule_rounds
-                    .max(ins.habits.older_rule_rounds);
+                    .max(ins.habits.older_rule_rounds)
+                    .max(ins.kicks.older_rule_rounds)
+                    .max(ins.tempo.older_rule_rounds);
                 if excluded_rules > 0 {
                     let word = if excluded_rules == 1 {
                         "round"
@@ -179,7 +182,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             wrapped(
                                 ui,
                                 &format!(
-                                    "{excluded_rules} scored {word} from older coaching rules excluded from Fix One Thing and Mistake Trend."
+                                    "{excluded_rules} scored {word} from older coaching rules excluded from Fix One Thing, Mistake Trend, Interrupt Discipline, and Control & Trinket Tempo."
                                 ),
                                 body(12.5),
                                 GOLD,
@@ -716,6 +719,12 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             kick_accuracy_need(k.needs_rounds, k.needs_attempts),
             MUTED,
         ),
+        None if k.attempts == 0 && k.older_rule_rounds > 0 => (
+            "–".into(),
+            MUTED,
+            format!("Requires v{} coaching rules", engine::RULE_VERSION),
+            MUTED,
+        ),
         None => (
             "–".into(),
             MUTED,
@@ -727,6 +736,12 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
         "{} of {} kicks interrupted a cast across {} rounds ({} gave Precognition).",
         k.landed, k.attempts, k.rounds_with_kicks, k.precog_misses
     );
+    if k.older_rule_rounds > 0 {
+        k_tip.push_str(&format!(
+            "\n{} scored rounds from older coaching rules excluded.",
+            k.older_rule_rounds
+        ));
+    }
     if k.possible_count > 0 {
         k_tip.push_str(&format!(
             "\n{} line-of-sight uncertain prompts kept out of accuracy.",
@@ -785,6 +800,12 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             "Requires build 12.1.7 readiness logs".into(),
             MUTED,
         ),
+        None if tp.valid_rounds == 0 && tp.older_rule_rounds > 0 => (
+            "–".into(),
+            MUTED,
+            format!("Requires v{} coaching rules", engine::RULE_VERSION),
+            MUTED,
+        ),
         None => (
             "–".into(),
             MUTED,
@@ -792,7 +813,7 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             MUTED,
         ),
     };
-    let tp_tip = match &tp.most_held_spell {
+    let mut tp_tip = match &tp.most_held_spell {
         Some((spell, sp)) => format!(
             "Core control spells sat ready unused for {:.0}% of active combat ({} valid rounds).\nMost held: {spell} ({sp:.0}%). {} of {} Medallions met new control within 6 s.\nClick to open Cooldown & CC Charts.",
             tp.avg_control_ready_pct.unwrap_or(0.0),
@@ -802,6 +823,12 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
         ),
         None => "Requires 5 scored rounds on build 12.1.7 with control cooldown estimates.".into(),
     };
+    if tp.older_rule_rounds > 0 {
+        tp_tip.push_str(&format!(
+            "\n{} scored rounds from older coaching rules excluded.",
+            tp.older_rule_rounds
+        ));
+    }
     if insight_card(
         ui,
         "i6-tempo",
@@ -1003,7 +1030,14 @@ fn tabs(app: &mut App, ui: &mut Ui, cache: &TrendsCache, nav_list: &[usize]) {
         ui.add_space(8.0);
         match app.trend_tab {
             TrendTab::Repeats => {
-                repeat_list(app, ui, ins.habits.scored_rounds, &ins.habits.rows, nav_list)
+                repeat_list(
+                    app,
+                    ui,
+                    ins.habits.scored_rounds,
+                    &ins.habits.rows,
+                    &ins.shuffle_repeats,
+                    nav_list,
+                )
             }
             TrendTab::Matchups => {
                 if app.matchup_by_spec {
@@ -1023,9 +1057,10 @@ fn repeat_list(
     ui: &mut Ui,
     scored_rounds: usize,
     rows: &[HabitRow],
+    shuffle_repeats: &[ShuffleRepeat],
     nav_list: &[usize],
 ) {
-    if rows.is_empty() {
+    if rows.is_empty() && shuffle_repeats.is_empty() {
         wrapped(
             ui,
             "Nothing has repeated across two or more matches yet.",
@@ -1111,6 +1146,69 @@ fn repeat_list(
             .clicked()
         {
             open = Some(r.latest.clone());
+        }
+    }
+    if !shuffle_repeats.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("SAME SLIP ACROSS SHUFFLE ROUNDS")
+                .font(semi(11.5))
+                .color(MUTED),
+        );
+        ui.add_space(4.0);
+        for sr in shuffle_repeats {
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+            ui.add_space(5.0);
+            let p = ui.painter();
+            p.rect_filled(rect, 6.0, if resp.hovered() { SURFACE2 } else { WELL });
+            p.rect_filled(
+                Rect::from_min_size(
+                    pos2(rect.left() + 1.0, rect.top() + 5.0),
+                    vec2(3.0, (rect.height() - 10.0).max(0.0)),
+                ),
+                1.5,
+                ORANGE_HI,
+            );
+            let right_text = format!("{} of {} rounds", sr.rounds_hit, sr.total_rounds);
+            let count = p.text(
+                pos2(rect.right() - 20.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                right_text,
+                monob(13.0),
+                ORANGE_HI,
+            );
+            let room = count.left() - rect.left() - 36.0;
+            text_fit(
+                p,
+                pos2(rect.left() + 20.0, rect.center().y - 9.0),
+                Align2::LEFT_CENTER,
+                &sr.title,
+                semi(13.5),
+                INK,
+                room,
+            );
+            let sub = if sr.consecutive_end {
+                format!("{} · happened in both final rounds", sr.map)
+            } else {
+                format!("{} · repeated across one Shuffle lobby", sr.map)
+            };
+            text_fit(
+                p,
+                pos2(rect.left() + 20.0, rect.center().y + 10.0),
+                Align2::LEFT_CENTER,
+                &sub,
+                body(12.0),
+                INK2,
+                room,
+            );
+            if resp
+                .on_hover_text("Open the latest round of this Shuffle repeat")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                open = Some(sr.latest.clone());
+            }
         }
     }
     if let Some(target) = open {

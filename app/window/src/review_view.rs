@@ -817,7 +817,7 @@ fn stage(
         pos2(main.left(), timeline.bottom() + gap),
         vec2(main.width(), verdict_h),
     );
-    verdict_strip(ui, verdict, selected, at_ms);
+    verdict_strip(app, ui, verdict, &r.id, selected, at_ms);
     let top = verdict.bottom() + gap;
     let half = (main.width() - 16.0) / 2.0;
     let left = Rect::from_min_max(
@@ -832,7 +832,14 @@ fn stage(
     });
 }
 
-fn verdict_strip(ui: &mut Ui, rect: Rect, selected: Option<&Mistake>, at_ms: u32) {
+fn verdict_strip(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    round_id: &str,
+    selected: Option<&Mistake>,
+    at_ms: u32,
+) {
     let p = ui.painter().clone();
     p.rect_filled(rect, 7.0, SURFACE);
     p.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
@@ -862,9 +869,110 @@ fn verdict_strip(ui: &mut Ui, rect: Rect, selected: Option<&Mistake>, at_ms: u32
         monob(20.0),
         INK,
     );
+
+    // R27: Fair / Not fair calibration controls for owner findings.
+    let mut text_right = clock_box.left() - 16.0;
+    if let Some(m) = selected
+        && m.who.is_none()
+        && rect.width() >= 480.0
+    {
+        use crate::paths::CalibrationVerdict;
+        let rule = m.rule.as_deref().unwrap_or("other");
+        let current = app.calibration.verdict_for(round_id, m.at_ms, rule, &m.text);
+        let btn_h = 24.0;
+        let not_fair_w = 66.0;
+        let fair_w = 46.0;
+        let gap = 6.0;
+        let not_fair_rect = Rect::from_min_size(
+            pos2(clock_box.left() - 14.0 - not_fair_w, rect.center().y - btn_h / 2.0),
+            vec2(not_fair_w, btn_h),
+        );
+        let fair_rect = Rect::from_min_size(
+            pos2(not_fair_rect.left() - gap - fair_w, rect.center().y - btn_h / 2.0),
+            vec2(fair_w, btn_h),
+        );
+        text_right = fair_rect.left() - 14.0;
+
+        let draw_btn = |ui: &mut Ui,
+                        r: Rect,
+                        id_salt: &str,
+                        label: &str,
+                        active: bool,
+                        fg_on: egui::Color32,
+                        bg_on: egui::Color32,
+                        bd_on: egui::Color32,
+                        tip: &str|
+         -> bool {
+            let resp = ui
+                .interact(r, ui.scope_id().with((id_salt, round_id, m.at_ms)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let fill = if active {
+                bg_on
+            } else if resp.hovered() {
+                SURFACE2
+            } else {
+                WELL
+            };
+            let stroke = if active {
+                bd_on
+            } else if resp.hovered() {
+                BORDER_HI
+            } else {
+                BORDER
+            };
+            let fg = if active { fg_on } else { INK2 };
+            p.rect_filled(r, 4.0, fill);
+            p.rect_stroke(r, 4.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, label, semi(11.5), fg);
+            resp.clicked()
+        };
+
+        if draw_btn(
+            ui,
+            fair_rect,
+            "cal-fair",
+            "Fair",
+            current == Some(CalibrationVerdict::Fair),
+            WIN,
+            WIN_BG,
+            WIN_BORDER,
+            "Mark this finding as fair for local rule calibration",
+        ) {
+            app.calibration.toggle(
+                &app.data,
+                round_id,
+                m.at_ms,
+                rule,
+                &m.text,
+                CalibrationVerdict::Fair,
+            );
+        }
+        if draw_btn(
+            ui,
+            not_fair_rect,
+            "cal-not-fair",
+            "Not fair",
+            current == Some(CalibrationVerdict::NotFair),
+            LOSS,
+            LOSS_BG,
+            LOSS_BORDER,
+            "Mark this finding as not fair for local rule calibration",
+        ) {
+            app.calibration.toggle(
+                &app.data,
+                round_id,
+                m.at_ms,
+                rule,
+                &m.text,
+                CalibrationVerdict::NotFair,
+            );
+        }
+    }
+
     let inner = Rect::from_min_max(
         pos2(rect.left() + 24.0, rect.top() + 4.0),
-        pos2(clock_box.left() - 16.0, rect.bottom() - 4.0),
+        pos2(text_right.max(rect.left() + 80.0), rect.bottom() - 4.0),
     );
     let text = selected.map_or("No mistake at this second.".to_string(), |m| m.text.clone());
     let tip = selected.map(|m| m.tip.clone()).filter(|t| !t.is_empty());

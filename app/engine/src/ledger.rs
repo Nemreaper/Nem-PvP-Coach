@@ -43,6 +43,16 @@ impl DrCategory {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DispelType {
+    #[default]
+    None,
+    Magic,
+    Curse,
+    Poison,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub(crate) struct DrMeta {
     pub dr: DrCategory,
@@ -50,10 +60,92 @@ pub(crate) struct DrMeta {
     pub aoe: bool,
     pub breakable: bool,
     pub seen_1217: bool,
+    #[serde(default)]
+    pub dispel: DispelType,
 }
 
 pub(crate) fn dr_meta(spell_id: u32) -> Option<DrMeta> {
     DATA.dr_meta.get(&spell_id).copied()
+}
+
+/// Active player dispel spell metadata (whitelisted to exclude passive/non-dispel effects).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DispelSpellDef {
+    pub id: u32,
+    pub removes_magic: bool,
+    pub removes_curse: bool,
+    pub removes_poison: bool,
+    /// True for primary 8–12 s cleanse buttons that we evaluate for missed/slow dispels.
+    pub proactive: bool,
+}
+
+impl DispelSpellDef {
+    pub(crate) const fn removes(self, ty: DispelType) -> bool {
+        match ty {
+            DispelType::None => false,
+            DispelType::Magic => self.removes_magic,
+            DispelType::Curse => self.removes_curse,
+            DispelType::Poison => self.removes_poison,
+        }
+    }
+}
+
+const DISPEL_SPELLS: &[DispelSpellDef] = &[
+    // Healer primary dispels
+    DispelSpellDef { id: 4987, removes_magic: true, removes_curse: false, removes_poison: true, proactive: true }, // Cleanse (Holy Pal)
+    DispelSpellDef { id: 527, removes_magic: true, removes_curse: false, removes_poison: false, proactive: true }, // Purify (Disc/Holy Priest)
+    DispelSpellDef { id: 88423, removes_magic: true, removes_curse: true, removes_poison: true, proactive: true }, // Nature's Cure (Resto Druid)
+    DispelSpellDef { id: 77130, removes_magic: true, removes_curse: true, removes_poison: false, proactive: true }, // Purify Spirit (Resto Sham)
+    DispelSpellDef { id: 115450, removes_magic: true, removes_curse: false, removes_poison: true, proactive: true }, // Detox (MW Monk)
+    DispelSpellDef { id: 360823, removes_magic: true, removes_curse: false, removes_poison: true, proactive: true }, // Naturalize (Pres Evoker)
+    // Non-healer utility dispels (proactive for curse/poison)
+    DispelSpellDef { id: 475, removes_magic: false, removes_curse: true, removes_poison: false, proactive: true }, // Remove Curse (Mage)
+    DispelSpellDef { id: 2782, removes_magic: false, removes_curse: true, removes_poison: true, proactive: true }, // Remove Corruption (Druid)
+    DispelSpellDef { id: 51886, removes_magic: false, removes_curse: true, removes_poison: false, proactive: true }, // Cleanse Spirit (Sham)
+    DispelSpellDef { id: 213644, removes_magic: false, removes_curse: false, removes_poison: true, proactive: true }, // Cleanse Toxins (Prot/Ret Pal)
+    DispelSpellDef { id: 218164, removes_magic: false, removes_curse: false, removes_poison: true, proactive: true }, // Detox (BrM/WW Monk)
+    DispelSpellDef { id: 365585, removes_magic: false, removes_curse: false, removes_poison: true, proactive: true }, // Expunge (Dev/Aug Evoker)
+    // Long-cooldown / situational active dispels (recognized when cast, not nagged as 8 s missed cleanse)
+    DispelSpellDef { id: 32375, removes_magic: true, removes_curse: false, removes_poison: false, proactive: false }, // Mass Dispel
+    DispelSpellDef { id: 205604, removes_magic: true, removes_curse: false, removes_poison: false, proactive: false }, // Reverse Magic
+    DispelSpellDef { id: 374251, removes_magic: false, removes_curse: true, removes_poison: true, proactive: false }, // Cauterizing Flame
+    DispelSpellDef { id: 115310, removes_magic: true, removes_curse: false, removes_poison: true, proactive: false }, // Revival
+    DispelSpellDef { id: 388615, removes_magic: true, removes_curse: false, removes_poison: true, proactive: false }, // Restoral
+];
+
+pub(crate) fn find_dispel_spell(id: u32) -> Option<DispelSpellDef> {
+    DISPEL_SPELLS.iter().copied().find(|d| d.id == id)
+}
+
+/// Debuffs that punish magic dispels (Unstable Affliction 12.1.7 `1259790` + legacy variants + Vampiric Touch).
+const DISPEL_PUNISH_AURAS: &[u32] = &[1259790, 316099, 342938, 233490, 30108, 34914];
+
+fn is_dispel_punish(id: u32) -> bool {
+    DISPEL_PUNISH_AURAS.contains(&id)
+}
+
+fn is_avoidance_aura(id: u32) -> Option<&'static str> {
+    match id {
+        5277 => Some("Evasion"),
+        118038 => Some("Die by the Sword"),
+        _ => None,
+    }
+}
+
+fn find_save_by_aura(aura_id: u32) -> Option<&'static classes::DeathSave> {
+    let mut best: Option<&'static classes::DeathSave> = None;
+    for save in classes::all_death_saves() {
+        if save.matches_aura(aura_id) {
+            best = match best {
+                None => Some(save),
+                Some(prev) if (save.rule, std::cmp::Reverse(save.cd_ms)) < (prev.rule, std::cmp::Reverse(prev.cd_ms)) => {
+                    Some(save)
+                }
+                Some(prev) => Some(prev),
+            };
+        }
+    }
+    best
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -328,6 +420,69 @@ pub(crate) struct BreakRecord {
     pub breaker_spell_name: String,
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct DispelRecord {
+    pub at_ms: u32,
+    pub caster: String,
+    pub target: String,
+    pub dispel_spell_id: u32,
+    pub dispel_spell_name: String,
+    pub removed_spell_id: u32,
+    pub removed_spell_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AvoidanceWindow {
+    pub target: String,
+    pub name: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct SaveAuraWindow {
+    pub target: String,
+    pub caster: String,
+    pub save_id: u32,
+    pub aura_id: u32,
+    pub name: String,
+    pub cd_ms: u32,
+    pub rule: DeathRule,
+    pub kind: classes::DamageKind,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct OffenseWindow {
+    pub team: u32,
+    pub caster: String,
+    pub spell_id: u32,
+    pub cd_ms: u32,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct OverlapRecord {
+    pub at_ms: u32,
+    pub target: String,
+    pub new_caster: String,
+    pub new_spell_id: u32,
+    pub new_spell_name: String,
+    pub new_aoe: bool,
+    pub existing_caster: String,
+    pub existing_spell_id: u32,
+    pub existing_spell_name: String,
+    pub existing_start_ms: u32,
+    pub existing_remaining_ms: u32,
+    pub category: DrCategory,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct DrTracker {
     step: u8,
@@ -359,9 +514,20 @@ pub(crate) struct Ledger {
     pub control_intervals: Vec<ControlInterval>,
     pub protections: Vec<ProtectionWindow>,
     pub health: BTreeMap<String, (u32, u32, u32)>,
+    pub health_samples: BTreeMap<String, Vec<(u32, u32, u32)>>,
+    pub positions: BTreeMap<String, Vec<(u32, f32, f32)>>,
     /// Event index -> `(dr_step_at_time, contradicted)` for `SPELL_MISSED` (`IMMUNE`) on control spells.
     pub dr_at_immune: BTreeMap<usize, (u8, bool)>,
     pub breaks: Vec<BreakRecord>,
+    pub dispels: Vec<DispelRecord>,
+    pub punish_debuffs: Vec<(String, u32, u32, u32)>,
+    pub avoidance: Vec<AvoidanceWindow>,
+    pub save_auras: Vec<SaveAuraWindow>,
+    pub offense_windows: Vec<OffenseWindow>,
+    pub overlaps: Vec<OverlapRecord>,
+    pub player_deaths: BTreeMap<String, u32>,
+    pub grounding_windows: Vec<(u32, u32, u32)>,
+    pub los_failures: Vec<u32>,
     dr_final: BTreeMap<(String, DrCategory), DrTracker>,
 }
 
@@ -420,6 +586,11 @@ pub(crate) fn build(s: &Segment) -> Ledger {
     let mut dr: BTreeMap<(String, DrCategory), DrTracker> = BTreeMap::new();
     let mut open_protections: BTreeMap<(String, u32), (u32, ProtectionDef, String)> =
         BTreeMap::new();
+    let mut open_punish: BTreeMap<(String, u32), u32> = BTreeMap::new();
+    let mut open_avoidance: BTreeMap<(String, u32), (u32, String)> = BTreeMap::new();
+    let mut open_saves: BTreeMap<(String, u32), (u32, String, u32, &'static classes::DeathSave)> =
+        BTreeMap::new();
+    let mut open_offense: BTreeMap<(String, u32), (u32, u32, u32)> = BTreeMap::new();
 
     for (ev_idx, e) in s.events.iter().enumerate() {
         expire_open(&mut open_controls, &mut ledger.control_intervals, &mut dr, e.at);
@@ -428,35 +599,224 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             && s.players.contains_key(unit)
         {
             ledger.health.insert(unit.clone(), (e.at, *cur, *max));
+            ledger
+                .health_samples
+                .entry(unit.clone())
+                .or_default()
+                .push((e.at, *cur, *max));
         }
 
-        // Immunity / reflection windows on players.
-        if s.players.contains_key(&e.dst)
-            && let Some(pdef) = find_protection(e.id)
+        if let Some((unit, x, y)) = &e.position
+            && s.players.contains_key(unit)
+            && x.is_finite()
+            && y.is_finite()
         {
-            let key = (e.dst.clone(), e.id);
-            if e.kind == "SPELL_AURA_APPLIED" {
-                open_protections.entry(key).or_insert_with(|| {
-                    let name = if e.name.is_empty() {
-                        pdef.name.to_string()
-                    } else {
-                        e.name.clone()
-                    };
-                    (e.at, pdef, name)
-                });
-            } else if e.kind == "SPELL_AURA_REMOVED"
-                && let Some((start_ms, def, name)) = open_protections.remove(&key)
+            ledger
+                .positions
+                .entry(unit.clone())
+                .or_default()
+                .push((e.at, *x, *y));
+        }
+
+        // Owner line-of-sight failures (R8/R15 suppression).
+        if e.kind == "SPELL_CAST_FAILED"
+            && e.src == s.me
+            && e.extra.to_ascii_lowercase().contains("line of sight")
+        {
+            ledger.los_failures.push(e.at);
+        }
+
+        // Grounding Totem window (3 s duration from cast or aura 8178).
+        if (e.cast() && e.id == 204336) || (e.kind == "SPELL_AURA_APPLIED" && e.id == 8178) {
+            let owner = resolve_owner(s, &e.src);
+            if let Some(p) = s.players.get(owner) {
+                ledger
+                    .grounding_windows
+                    .push((p.team, e.at, e.at.saturating_add(3_500)));
+            }
+        }
+
+        // Player death: record first death and clear open controls & DR state.
+        if e.player_death && s.players.contains_key(&e.dst) {
+            ledger.player_deaths.entry(e.dst.clone()).or_insert(e.at);
+            let mut i = 0;
+            while i < open_controls.len() {
+                if open_controls[i].target == e.dst {
+                    let item = open_controls.remove(i);
+                    let end_ms = e.at.min(item.max_end_ms);
+                    ledger.control_intervals.push(ControlInterval {
+                        target: item.target,
+                        caster: item.caster,
+                        raw_src: item.raw_src,
+                        spell_id: item.spell_id,
+                        spell_name: item.spell_name,
+                        category: item.category,
+                        start_ms: item.start_ms,
+                        end_ms,
+                        expected_end_ms: item.expected_end_ms,
+                        dr_step_applied: item.dr_step_applied,
+                        capped: false,
+                        broken_at: item.broken_at,
+                        breaker_src: item.breaker_src,
+                        breaker_spell_id: item.breaker_spell_id,
+                        breaker_spell_name: item.breaker_spell_name,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            dr.retain(|(t, _), _| t != &e.dst);
+        }
+
+        // Active whitelisted dispel events on players.
+        if e.kind == "SPELL_DISPEL"
+            && s.players.contains_key(&e.dst)
+            && find_dispel_spell(e.id).is_some()
+        {
+            ledger.dispels.push(DispelRecord {
+                at_ms: e.at,
+                caster: resolve_owner(s, &e.src).to_string(),
+                target: e.dst.clone(),
+                dispel_spell_id: e.id,
+                dispel_spell_name: e.name.clone(),
+                removed_spell_id: e.extra_id,
+                removed_spell_name: e.extra.clone(),
+            });
+        }
+
+        // Major offensive windows (auras + casts >= 30 s CD).
+        if matches!(
+            e.kind.as_str(),
+            "SPELL_AURA_APPLIED" | "SPELL_AURA_REMOVED" | "SPELL_CAST_SUCCESS"
+        ) {
+            let src_owner = resolve_owner(s, &e.src);
+            if let Some(caster_p) = s.players.get(src_owner)
+                && let Some(spell) = classes::find_spell_by_cast(e.id)
+                && spell.category == classes::SpellCategory::Offense
+                && spell.cd_ms >= 30_000
+                && !spell.situational
             {
-                ledger.protections.push(ProtectionWindow {
-                    target: e.dst.clone(),
-                    spell_id: def.spell_id,
-                    name,
-                    start_ms,
-                    end_ms: e.at,
-                    damage_school_mask: def.damage_school_mask,
-                    blocks_control_mask: def.blocks_control_mask,
-                    reflect: def.reflect,
-                });
+                let key = (src_owner.to_string(), spell.id);
+                if e.kind == "SPELL_AURA_APPLIED" && e.dst == src_owner {
+                    open_offense
+                        .entry(key)
+                        .or_insert((e.at, caster_p.team, spell.cd_ms));
+                } else if e.kind == "SPELL_AURA_REMOVED" && e.dst == src_owner {
+                    if let Some((start_ms, team, cd_ms)) = open_offense.remove(&key) {
+                        ledger.offense_windows.push(OffenseWindow {
+                            team,
+                            caster: src_owner.to_string(),
+                            spell_id: spell.id,
+                            cd_ms,
+                            start_ms,
+                            end_ms: e.at,
+                        });
+                    }
+                } else if e.cast() {
+                    ledger.offense_windows.push(OffenseWindow {
+                        team: caster_p.team,
+                        caster: src_owner.to_string(),
+                        spell_id: spell.id,
+                        cd_ms: spell.cd_ms,
+                        start_ms: e.at,
+                        end_ms: e.at.saturating_add(10_000),
+                    });
+                }
+            }
+        }
+
+        // Immunity / reflection / avoidance / dispel-punish / major save windows on players.
+        if s.players.contains_key(&e.dst) {
+            if let Some(pdef) = find_protection(e.id) {
+                let key = (e.dst.clone(), e.id);
+                if e.kind == "SPELL_AURA_APPLIED" {
+                    open_protections.entry(key).or_insert_with(|| {
+                        let name = if e.name.is_empty() {
+                            pdef.name.to_string()
+                        } else {
+                            e.name.clone()
+                        };
+                        (e.at, pdef, name)
+                    });
+                } else if e.kind == "SPELL_AURA_REMOVED"
+                    && let Some((start_ms, def, name)) = open_protections.remove(&key)
+                {
+                    ledger.protections.push(ProtectionWindow {
+                        target: e.dst.clone(),
+                        spell_id: def.spell_id,
+                        name,
+                        start_ms,
+                        end_ms: e.at,
+                        damage_school_mask: def.damage_school_mask,
+                        blocks_control_mask: def.blocks_control_mask,
+                        reflect: def.reflect,
+                    });
+                }
+            }
+
+            if is_dispel_punish(e.id) {
+                let key = (e.dst.clone(), e.id);
+                if matches!(e.kind.as_str(), "SPELL_AURA_APPLIED" | "SPELL_AURA_REFRESH") {
+                    open_punish.entry(key).or_insert(e.at);
+                } else if e.kind == "SPELL_AURA_REMOVED"
+                    && let Some(start_ms) = open_punish.remove(&key)
+                {
+                    ledger
+                        .punish_debuffs
+                        .push((e.dst.clone(), e.id, start_ms, e.at));
+                }
+            }
+
+            if let Some(av_name) = is_avoidance_aura(e.id) {
+                let key = (e.dst.clone(), e.id);
+                if e.kind == "SPELL_AURA_APPLIED" {
+                    open_avoidance.entry(key).or_insert_with(|| {
+                        let name = if e.name.is_empty() {
+                            av_name.to_string()
+                        } else {
+                            e.name.clone()
+                        };
+                        (e.at, name)
+                    });
+                } else if e.kind == "SPELL_AURA_REMOVED"
+                    && let Some((start_ms, name)) = open_avoidance.remove(&key)
+                {
+                    ledger.avoidance.push(AvoidanceWindow {
+                        target: e.dst.clone(),
+                        name,
+                        start_ms,
+                        end_ms: e.at,
+                    });
+                }
+            }
+
+            if matches!(e.kind.as_str(), "SPELL_AURA_APPLIED" | "SPELL_AURA_REMOVED")
+                && let Some(save) = find_save_by_aura(e.id)
+            {
+                let key = (e.dst.clone(), save.id);
+                if e.kind == "SPELL_AURA_APPLIED" {
+                    open_saves.entry(key).or_insert_with(|| {
+                        (
+                            e.at,
+                            resolve_owner(s, &e.src).to_string(),
+                            e.id,
+                            save,
+                        )
+                    });
+                } else if let Some((start_ms, caster, aura_id, sv)) = open_saves.remove(&key) {
+                    ledger.save_auras.push(SaveAuraWindow {
+                        target: e.dst.clone(),
+                        caster,
+                        save_id: sv.id,
+                        aura_id,
+                        name: sv.name.to_string(),
+                        cd_ms: sv.cd_ms,
+                        rule: sv.rule,
+                        kind: sv.kind,
+                        start_ms,
+                        end_ms: e.at,
+                    });
+                }
             }
         }
 
@@ -474,6 +834,37 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 ledger.dr_at_immune.insert(ev_idx, (st.step, st.contradicted));
             }
             "SPELL_AURA_APPLIED" => {
+                // R4b: check for same-DR overlap on an active unbroken non-root control
+                // with >= 1,500 ms expected remaining and > 400 ms after the existing start.
+                if meta.seen_1217 && meta.dr != DrCategory::Root {
+                    let new_caster = resolve_owner(s, &e.src);
+                    if let Some(existing) = open_controls
+                        .iter()
+                        .filter(|c| {
+                            c.target == e.dst
+                                && c.category == meta.dr
+                                && c.broken_at.is_none()
+                                && c.expected_end_ms.saturating_sub(e.at) >= 1_500
+                                && e.at.saturating_sub(c.start_ms) > 400
+                        })
+                        .max_by_key(|c| c.expected_end_ms.saturating_sub(e.at))
+                    {
+                        ledger.overlaps.push(OverlapRecord {
+                            at_ms: e.at,
+                            target: e.dst.clone(),
+                            new_caster: new_caster.to_string(),
+                            new_spell_id: e.id,
+                            new_spell_name: e.name.clone(),
+                            new_aoe: meta.aoe,
+                            existing_caster: existing.caster.clone(),
+                            existing_spell_id: existing.spell_id,
+                            existing_spell_name: existing.spell_name.clone(),
+                            existing_start_ms: existing.start_ms,
+                            existing_remaining_ms: existing.expected_end_ms.saturating_sub(e.at),
+                            category: meta.dr,
+                        });
+                    }
+                }
                 let st = dr.entry((e.dst.clone(), meta.dr)).or_default();
                 refresh_reset(st, e.at);
                 let step_before = st.step;
@@ -645,7 +1036,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         });
     }
 
-    // Close any protection windows still open at round end.
+    // Close any protection, punish, avoidance, save, and offense windows still open at round end.
     for ((target, _), (start_ms, def, name)) in open_protections {
         ledger.protections.push(ProtectionWindow {
             target,
@@ -658,9 +1049,49 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             reflect: def.reflect,
         });
     }
+    for ((target, spell_id), start_ms) in open_punish {
+        ledger
+            .punish_debuffs
+            .push((target, spell_id, start_ms, s.r.duration_ms));
+    }
+    for ((target, _), (start_ms, name)) in open_avoidance {
+        ledger.avoidance.push(AvoidanceWindow {
+            target,
+            name,
+            start_ms,
+            end_ms: s.r.duration_ms,
+        });
+    }
+    for ((target, _), (start_ms, caster, aura_id, sv)) in open_saves {
+        ledger.save_auras.push(SaveAuraWindow {
+            target,
+            caster,
+            save_id: sv.id,
+            aura_id,
+            name: sv.name.to_string(),
+            cd_ms: sv.cd_ms,
+            rule: sv.rule,
+            kind: sv.kind,
+            start_ms,
+            end_ms: s.r.duration_ms,
+        });
+    }
+    for ((caster, spell_id), (start_ms, team, cd_ms)) in open_offense {
+        ledger.offense_windows.push(OffenseWindow {
+            team,
+            caster,
+            spell_id,
+            cd_ms,
+            start_ms,
+            end_ms: s.r.duration_ms,
+        });
+    }
 
     ledger.control_intervals.sort_by_key(|c| c.start_ms);
     ledger.protections.sort_by_key(|p| p.start_ms);
+    ledger.save_auras.sort_by_key(|w| w.start_ms);
+    ledger.avoidance.sort_by_key(|w| w.start_ms);
+    ledger.offense_windows.sort_by_key(|w| w.start_ms);
     ledger.dr_final = dr;
     ledger
 }
@@ -709,6 +1140,167 @@ impl Ledger {
                     && (at_ms <= p.end_ms || at_ms.saturating_sub(p.end_ms) <= 100)
             })
             .min_by_key(|p| p.start_ms)
+    }
+
+    /// Latest valid health sample `(sample_ms, cur, max)` for `unit` at or before `at_ms`,
+    /// returning `None` if no sample exists within `max_age_ms`.
+    pub(crate) fn health_at(
+        &self,
+        unit: &str,
+        at_ms: u32,
+        max_age_ms: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let samples = self.health_samples.get(unit)?;
+        let idx = samples.partition_point(|&(t, _, _)| t <= at_ms);
+        let &(t, cur, max) = samples.get(idx.checked_sub(1)?)?;
+        (at_ms.saturating_sub(t) <= max_age_ms).then_some((t, cur, max))
+    }
+
+    /// Minimum health percentage `[0..=100]` observed for `unit` during `[start_ms, end_ms]`.
+    pub(crate) fn min_health_pct_in(&self, unit: &str, start_ms: u32, end_ms: u32) -> Option<u32> {
+        let samples = self.health_samples.get(unit)?;
+        let lo = samples.partition_point(|&(t, _, _)| t < start_ms);
+        let hi = samples.partition_point(|&(t, _, _)| t <= end_ms);
+        samples[lo..hi]
+            .iter()
+            .filter(|&&(_, _, max)| max > 0)
+            .map(|&(_, cur, max)| ((u64::from(cur) * 100) / u64::from(max)) as u32)
+            .min()
+    }
+
+    /// Horizontal yard distance between `a` and `b` using positions at or before `at_ms`
+    /// within `max_age_ms`.
+    pub(crate) fn distance_at(
+        &self,
+        a: &str,
+        b: &str,
+        at_ms: u32,
+        max_age_ms: u32,
+    ) -> Option<f32> {
+        let pos = |unit: &str| {
+            let pts = self.positions.get(unit)?;
+            let idx = pts.partition_point(|&(t, _, _)| t <= at_ms);
+            let &(t, x, y) = pts.get(idx.checked_sub(1)?)?;
+            (at_ms.saturating_sub(t) <= max_age_ms).then_some((x, y))
+        };
+        let (ax, ay) = pos(a)?;
+        let (bx, by) = pos(b)?;
+        Some((ax - bx).hypot(ay - by))
+    }
+
+    pub(crate) fn alive_at(&self, unit: &str, at_ms: u32) -> bool {
+        self.player_deaths.get(unit).is_none_or(|&d| d > at_ms)
+    }
+
+    pub(crate) fn is_hard_controlled(&self, unit: &str, at_ms: u32) -> bool {
+        self.control_intervals.iter().any(|c| {
+            c.target == unit
+                && !matches!(c.category, DrCategory::Root | DrCategory::Disarm)
+                && c.start_ms <= at_ms
+                && at_ms < c.end_ms
+        })
+    }
+
+    /// True if `unit` has no hard control (stun, incapacitate, disorient, silence) overlapping `[start_ms, end_ms]`.
+    pub(crate) fn is_free_for_range(&self, unit: &str, start_ms: u32, end_ms: u32) -> bool {
+        self.alive_at(unit, end_ms)
+            && !self.control_intervals.iter().any(|c| {
+                c.target == unit
+                    && !matches!(c.category, DrCategory::Root | DrCategory::Disarm)
+                    && c.start_ms < end_ms
+                    && c.end_ms > start_ms
+            })
+    }
+
+    /// Compute `(total_actionable_ms, max_contiguous_actionable_ms)` for `unit` inside
+    /// `[start_ms, end_ms]`, subtracting hard control, death, and caller-supplied `busy` ranges.
+    pub(crate) fn actionable_ms_in(
+        &self,
+        unit: &str,
+        start_ms: u32,
+        end_ms: u32,
+        busy: &[(u32, u32)],
+    ) -> (u32, u32) {
+        if end_ms <= start_ms {
+            return (0, 0);
+        }
+        let end_clamped = self
+            .player_deaths
+            .get(unit)
+            .map_or(end_ms, |&d| end_ms.min(d));
+        if end_clamped <= start_ms {
+            return (0, 0);
+        }
+        let mut blocked: Vec<(u32, u32)> = Vec::new();
+        for c in &self.control_intervals {
+            if c.target == unit
+                && !matches!(c.category, DrCategory::Root | DrCategory::Disarm)
+                && c.start_ms < end_clamped
+                && c.end_ms > start_ms
+            {
+                blocked.push((c.start_ms.max(start_ms), c.end_ms.min(end_clamped)));
+            }
+        }
+        for &(bs, be) in busy {
+            if bs < end_clamped && be > start_ms {
+                blocked.push((bs.max(start_ms), be.min(end_clamped)));
+            }
+        }
+        blocked.sort_unstable();
+        let mut cur = start_ms;
+        let mut total = 0u32;
+        let mut max_gap = 0u32;
+        for (bs, be) in blocked {
+            if bs > cur {
+                let gap = bs - cur;
+                total += gap;
+                max_gap = max_gap.max(gap);
+            }
+            cur = cur.max(be);
+        }
+        if end_clamped > cur {
+            let gap = end_clamped - cur;
+            total += gap;
+            max_gap = max_gap.max(gap);
+        }
+        (total, max_gap)
+    }
+
+    pub(crate) fn has_dispel_punish(&self, target: &str, start_ms: u32, end_ms: u32) -> bool {
+        self.punish_debuffs
+            .iter()
+            .any(|(t, _, s, e)| t == target && *s <= end_ms && *e >= start_ms)
+    }
+
+    pub(crate) fn active_avoidance(&self, target: &str, at_ms: u32) -> Option<&AvoidanceWindow> {
+        self.avoidance
+            .iter()
+            .filter(|w| w.target == target && w.start_ms <= at_ms && at_ms <= w.end_ms)
+            .min_by_key(|w| w.start_ms)
+    }
+
+    pub(crate) fn team_burst_active(&self, team: u32, at_ms: u32, min_cd_ms: u32) -> bool {
+        self.offense_windows.iter().any(|w| {
+            w.team == team && w.cd_ms >= min_cd_ms && w.start_ms <= at_ms && at_ms <= w.end_ms
+        })
+    }
+
+    pub(crate) fn has_any_save_aura(&self, target: &str, start_ms: u32, end_ms: u32) -> bool {
+        self.save_auras
+            .iter()
+            .any(|w| w.target == target && w.start_ms <= end_ms && w.end_ms >= start_ms)
+    }
+
+    pub(crate) fn has_grounding(&self, team: u32, at_ms: u32) -> bool {
+        self.grounding_windows
+            .iter()
+            .any(|&(t, s, e)| t == team && s <= at_ms && at_ms <= e)
+    }
+
+    pub(crate) fn has_los_failure(&self, start_ms: u32, end_ms: u32) -> bool {
+        self.los_failures
+            .iter()
+            .any(|&t| t >= start_ms && t <= end_ms)
     }
 
     #[cfg(test)]

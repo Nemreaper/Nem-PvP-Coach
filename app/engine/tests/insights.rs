@@ -8,14 +8,17 @@ use std::{
 struct TempCopy(PathBuf);
 impl TempCopy {
     fn from_real_db() -> Option<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let base = std::env::var_os("LOCALAPPDATA")?;
         let src = PathBuf::from(base).join("NemPvPCoach").join("coach.sqlite");
         if !src.is_file() {
             return None;
         }
         let dir = std::env::temp_dir().join(format!(
-            "nem-insights-test-{}-{}",
+            "nem-insights-test-{}-{}-{}",
             std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -141,26 +144,33 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     assert!(tough.score.win_pct.is_none(), "n=5 < 10 gates win %");
     assert_eq!(tough.needs_rounds_for_pct, 5);
 
-    // I5: Counter Shot Discipline (22/24 landed = 91.67%, 2 Precog, possible prompts excluded)
-    assert_eq!(mm.kicks.spell_name.as_deref(), Some("Counter Shot"));
-    assert_eq!((mm.kicks.landed, mm.kicks.attempts), (22, 24));
-    assert_eq!(mm.kicks.precog_misses, 2);
-    assert!((mm.kicks.accuracy_pct.unwrap() - (2200.0 / 24.0)).abs() < 1e-6);
-    assert!(mm.kicks.top_late_cast.is_some());
-    assert!(mm.kicks.possible_count > 0, "possible prompts tracked separately");
-    assert!(mm.kicks.latest_miss.is_some());
+    // I5: Counter Shot Discipline (22/24 landed = 91.67%, 2 Precog, possible prompts excluded; N5 excludes older rules)
+    if has_current_rules {
+        assert_eq!(mm.kicks.spell_name.as_deref(), Some("Counter Shot"));
+        assert_eq!((mm.kicks.landed, mm.kicks.attempts), (22, 24));
+        assert_eq!(mm.kicks.precog_misses, 2);
+        assert!((mm.kicks.accuracy_pct.unwrap() - (2200.0 / 24.0)).abs() < 1e-6);
+        assert!(mm.kicks.top_late_cast.is_some());
+        assert!(mm.kicks.possible_count > 0, "possible prompts tracked separately");
+        assert!(mm.kicks.latest_miss.is_some());
 
-    // I6: Control & Trinket Tempo (11 valid 12.1.7 rounds, 4 core MM controls = 55.22%, Scatter Shot most held)
-    assert_eq!(mm.tempo.valid_rounds, 11);
-    assert_eq!(mm.tempo.needs_rounds, 0);
-    let cc_pct = mm.tempo.avg_control_ready_pct.expect("11 >= 5 valid rounds");
-    assert!((cc_pct - 55.22).abs() < 0.05, "expected ~55.22%, got {cc_pct:.4}%");
-    assert_eq!(
-        mm.tempo.most_held_spell.as_ref().map(|(s, _)| s.as_str()),
-        Some("Scatter Shot")
-    );
-    assert!(mm.tempo.medallion_uses >= 8);
-    assert_eq!(mm.tempo.medallion_cc_within_6s, 5);
+        // I6: Control & Trinket Tempo (11 valid 12.1.7 rounds, 4 core MM controls = 55.22%, Scatter Shot most held)
+        assert_eq!(mm.tempo.valid_rounds, 11);
+        assert_eq!(mm.tempo.needs_rounds, 0);
+        let cc_pct = mm.tempo.avg_control_ready_pct.expect("11 >= 5 valid rounds");
+        assert!((cc_pct - 55.22).abs() < 0.05, "expected ~55.22%, got {cc_pct:.4}%");
+        assert_eq!(
+            mm.tempo.most_held_spell.as_ref().map(|(s, _)| s.as_str()),
+            Some("Scatter Shot")
+        );
+        assert!(mm.tempo.medallion_uses >= 8);
+        assert_eq!(mm.tempo.medallion_cc_within_6s, 5);
+    } else {
+        assert_eq!(mm.kicks.attempts, 0);
+        assert_eq!(mm.kicks.older_rule_rounds, 11);
+        assert_eq!(mm.tempo.valid_rounds, 0);
+        assert_eq!(mm.tempo.older_rule_rounds, 11);
+    }
 
     // 2. All Specs filter (17 matches, 22 scored rounds -> unlocks I3 Mistake Trend verdict on v6!)
     let all = insights(&matches_17, None, None, TimeWindow::All, ref_now());
@@ -205,15 +215,16 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
         assert!(mm_7d.trend.overall_rate.is_some());
         assert!(mm_7d.trend.verdict.is_none());
         assert_eq!((mm_7d.trend.recent_rounds, mm_7d.trend.prior_rounds), (9, 2));
+        let cc_pct_7d = mm_7d.tempo.avg_control_ready_pct.expect("9 >= 5 valid rounds");
+        assert!(
+            (cc_pct_7d - 53.86).abs() < 0.05,
+            "expected ~53.86%, got {cc_pct_7d:.4}%"
+        );
     } else {
         assert_eq!(mm_7d.habits.older_rule_rounds, 9);
         assert_eq!(mm_7d.trend.older_rule_rounds, 11);
+        assert_eq!(mm_7d.tempo.older_rule_rounds, 9);
     }
-    let cc_pct_7d = mm_7d.tempo.avg_control_ready_pct.expect("9 >= 5 valid rounds");
-    assert!(
-        (cc_pct_7d - 53.86).abs() < 0.05,
-        "expected ~53.86%, got {cc_pct_7d:.4}%"
-    );
 
     // 4. Below-minimum cases on a real small slice (Assassination Rogue: 4 matches, 4 scored rounds, 1 kick)
     let assa = insights(
@@ -242,12 +253,17 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     }
     assert!(assa.matchups.toughest.is_none());
     assert!(assa.matchups.needs_rounds > 0);
-    assert_eq!(assa.kicks.attempts, 1);
-    assert!(assa.kicks.accuracy_pct.is_none());
-    assert_eq!(assa.kicks.needs_attempts, 4);
-    assert_eq!(assa.kicks.needs_rounds, 2);
-    assert!(assa.tempo.avg_control_ready_pct.is_none());
-    assert_eq!(assa.tempo.needs_rounds, 1);
+    if has_current_rules {
+        assert_eq!(assa.kicks.attempts, 1);
+        assert!(assa.kicks.accuracy_pct.is_none());
+        assert_eq!(assa.kicks.needs_attempts, 4);
+        assert_eq!(assa.kicks.needs_rounds, 2);
+        assert!(assa.tempo.avg_control_ready_pct.is_none());
+        assert_eq!(assa.tempo.needs_rounds, 1);
+    } else {
+        assert_eq!(assa.kicks.older_rule_rounds, 4);
+        assert_eq!(assa.tempo.older_rule_rounds, 4);
+    }
 
     // 4b. Single-match slice -> I2 habit cannot qualify (needs 1 more match).
     let one_mm = insights(&matches_17[..1], None, None, TimeWindow::All, ref_now());
@@ -364,4 +380,13 @@ fn fresh_v6_import_matches_v6_insight_expectations() {
     assert_eq!(all.trend.scored_rounds, 22);
     assert!(all.trend.verdict.is_some());
     assert_eq!(all.trend.needs_rounds_for_verdict, 0);
+
+    // Fresh current-rule import populates I5 and I6 cleanly.
+    assert_eq!(mm.kicks.spell_name.as_deref(), Some("Counter Shot"));
+    assert_eq!((mm.kicks.landed, mm.kicks.attempts), (22, 24));
+    assert_eq!(mm.kicks.older_rule_rounds, 0);
+    assert_eq!(mm.tempo.valid_rounds, 11);
+    assert_eq!(mm.tempo.older_rule_rounds, 0);
+    let cc_pct = mm.tempo.avg_control_ready_pct.expect("11 >= 5 valid rounds");
+    assert!((cc_pct - 55.22).abs() < 0.05, "expected ~55.22%, got {cc_pct:.4}%");
 }

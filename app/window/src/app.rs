@@ -5,7 +5,7 @@ use crate::{
     logger_addon::{self, AddonStatus},
     matches_view::{ROW_H, SHUFFLE_ROW_H},
     model,
-    paths::{self, LogModes, Settings},
+    paths::{self, CalibrationStore, LogModes, Settings},
     snapshot::Timelines,
     theme::install,
     updater::Updater,
@@ -244,6 +244,7 @@ pub struct App {
     pub focus: Option<Focus>,
     pub filters: Filters,
     pub starred: Vec<String>,
+    pub calibration: CalibrationStore,
     pub rec_spec: Option<String>,
     pub rec_bracket: Option<String>,
     pub rec_window: engine::TimeWindow,
@@ -374,6 +375,11 @@ impl App {
             !cfg!(test) && args.shot.is_none(),
         );
         let (export_tx, export_rx) = mpsc::channel();
+        let (calibration, calibration_notice) = CalibrationStore::load_with_notice(&data);
+        let settings_notice = match (settings_notice, calibration_notice) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        };
         let mut app = Self {
             data,
             report_gen: 0,
@@ -396,6 +402,7 @@ impl App {
                 oldest_first: false,
             },
             starred: settings.starred,
+            calibration,
             rec_spec: None,
             rec_bracket: None,
             rec_window: engine::TimeWindow::All,
@@ -903,7 +910,7 @@ impl App {
             let what = format!("{} · {day} {time}", m.map);
             let mut sum = 0.0f64;
             let mut cnt = 0usize;
-            for r in &m.rounds {
+            for r in m.rounds.iter().filter(|r| engine::is_current_rules(r)) {
                 if let Some((share, _)) = unused_share(r) {
                     sum += share;
                     cnt += 1;
@@ -917,9 +924,19 @@ impl App {
                     format!("{what}\n{v:.0}% of the time ready and unused"),
                 ));
             }
-            let dur: u64 = m.rounds.iter().map(|r| u64::from(r.duration_ms)).sum();
+            let dur: u64 = m
+                .rounds
+                .iter()
+                .filter(|r| engine::is_current_rules(r))
+                .map(|r| u64::from(r.duration_ms))
+                .sum();
             if dur > 0 {
-                let taken: u64 = m.rounds.iter().map(|r| u64::from(r.control_ms)).sum();
+                let taken: u64 = m
+                    .rounds
+                    .iter()
+                    .filter(|r| engine::is_current_rules(r))
+                    .map(|r| u64::from(r.control_ms))
+                    .sum();
                 let v = 100.0 * taken as f64 / dur as f64;
                 cc_points.push((
                     index,

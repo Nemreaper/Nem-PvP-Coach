@@ -457,6 +457,7 @@ struct AuraSets {
     control: BTreeSet<u32>,
     immune: BTreeSet<u32>,
     important_casts: BTreeSet<u32>,
+    important_heals: BTreeSet<u32>,
     stuns: BTreeSet<u32>,
     fears: BTreeSet<u32>,
     confuses: BTreeSet<u32>,
@@ -501,6 +502,7 @@ static AURAS: LazyLock<AuraSets> = LazyLock::new(|| {
         control: DATA.control.iter().copied().collect(),
         immune: DATA.immune.iter().copied().collect(),
         important_casts: DATA.important.iter().copied().collect(),
+        important_heals: DATA.important_heals.iter().copied().collect(),
         stuns: death_base.stuns.into_iter().collect(),
         fears: death_base.fears.into_iter().collect(),
         confuses: death_base.confuses.into_iter().collect(),
@@ -561,7 +563,6 @@ pub(crate) fn class_for_spec(spec_id: u32) -> Option<&'static ClassDef> {
         .find(|cls| cls.specs.iter().any(|s| s.id == spec_id))
 }
 
-#[allow(dead_code)]
 pub(crate) fn is_healer_spec(spec_id: u32) -> bool {
     spec_def(spec_id).is_some_and(|s| s.role == SpecRole::Healer)
 }
@@ -610,6 +611,9 @@ pub(crate) fn is_immune_aura(id: u32) -> bool {
 }
 pub(crate) fn is_important_cast(id: u32) -> bool {
     AURAS.important_casts.contains(&id)
+}
+pub(crate) fn is_important_heal(id: u32) -> bool {
+    AURAS.important_heals.contains(&id)
 }
 pub(crate) fn is_stun(id: u32) -> bool {
     AURAS.stuns.contains(&id)

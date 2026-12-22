@@ -158,6 +158,8 @@ pub struct KickInsight {
     pub landed: usize,
     pub precog_misses: usize,
     pub rounds_with_kicks: usize,
+    #[serde(default)]
+    pub older_rule_rounds: usize,
     /// Shown from 5 kick attempts across at least 3 scored rounds.
     pub accuracy_pct: Option<f64>,
     pub needs_attempts: usize,
@@ -174,6 +176,8 @@ pub struct KickInsight {
 pub struct TempoInsight {
     pub valid_rounds: usize,
     pub unsupported_rounds: usize,
+    #[serde(default)]
+    pub older_rule_rounds: usize,
     pub needs_rounds: usize,
     /// Average % of active combat time core control spells sit ready unused (from 5 valid 12.1.7 rounds).
     pub avg_control_ready_pct: Option<f64>,
@@ -183,6 +187,19 @@ pub struct TempoInsight {
     /// Count of Medallion casts followed by new crowd control within 6 seconds.
     pub medallion_cc_within_6s: usize,
     pub latest_trinket_cc: Option<RoundRef>,
+}
+
+/// R24 (`shf.again`): same Tier 1 execution slip repeating across rounds of one Shuffle lobby.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShuffleRepeat {
+    pub match_id: String,
+    pub map: String,
+    pub rule: String,
+    pub title: String,
+    pub rounds_hit: usize,
+    pub total_rounds: usize,
+    pub consecutive_end: bool,
+    pub latest: RoundRef,
 }
 
 /// Full Insights summary for a filtered match set.
@@ -197,6 +214,8 @@ pub struct Insights {
     pub matchups: MatchupInsight,
     pub kicks: KickInsight,
     pub tempo: TempoInsight,
+    #[serde(default)]
+    pub shuffle_repeats: Vec<ShuffleRepeat>,
 }
 
 /// Parse a combat log timestamp string (`M/D/YYYY HH:MM:SS.fff-H`) into UTC epoch ms.
@@ -405,8 +424,21 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
     out
 }
 
-fn has_current_rules(r: &Round) -> bool {
+/// Whether a round was analyzed with the current `(RULE_VERSION, DATA_REVISION)`
+/// (or is an unstamped synthetic test round with `(0, 0)`).
+pub fn is_current_rules(r: &Round) -> bool {
     r.rules == (0, 0) || r.rules == (RULE_VERSION, DATA_REVISION)
+}
+
+fn has_current_rules(r: &Round) -> bool {
+    is_current_rules(r)
+}
+
+fn is_tier1_slip(rule: &str) -> bool {
+    matches!(
+        rule,
+        "ctl.walled" | "ctl.wakeup" | "brst.sealed" | "brst.bounce"
+    )
 }
 
 fn lethal_enemy_spec(r: &Round, d: &Death) -> Option<(String, u64)> {
@@ -521,7 +553,12 @@ pub fn insights<M: Borrow<Match>>(
     let mut round_cc_share_sum = 0.0f64;
     let mut spell_cc_shares: BTreeMap<String, (f64, usize)> = BTreeMap::new();
 
+    // --- R24 (`shf.again`): Tier 1 slip repetition within a Shuffle lobby (>= 4 complete rounds) ---
+    let mut shuffle_repeats: Vec<ShuffleRepeat> = Vec::new();
+
     for &(_, m) in &filtered {
+        let mut shf_eligible_rounds: Vec<usize> = Vec::new();
+        let mut shf_rule_rounds: BTreeMap<String, (BTreeSet<usize>, usize, u32)> = BTreeMap::new();
         for (ri, r) in m.rounds.iter().enumerate() {
             let scored = is_scored_round(r);
 
@@ -651,76 +688,129 @@ pub fn insights<M: Borrow<Match>>(
                         at_ms: Some(at_ms),
                     };
                 }
-            }
-
-            // I5: kicks on scored rounds (r.possible excluded from accuracy math)
-            kicks.possible_count += r.possible.len();
-            if !r.kicks.is_empty() {
-                kicks.rounds_with_kicks += 1;
-            }
-            for k in &r.kicks {
-                kick_ord += 1;
-                kick_spells.insert(k.spell.clone());
-                kicks.attempts += 1;
-                if k.landed {
-                    kicks.landed += 1;
-                } else {
-                    if k.precognition {
-                        kicks.precog_misses += 1;
-                    }
-                    kicks.latest_miss = Some(RoundRef {
-                        match_id: m.id.clone(),
-                        round: ri,
-                        at_ms: Some(k.at_ms),
-                    });
-                    if let Some(spell) = late_kick_spell(&k.reason) {
-                        let e = late_casts.entry(spell).or_insert((0, 0, 0));
-                        e.0 += 1;
-                        if k.precognition {
-                            e.1 += 1;
+                if m.bracket == "Shuffle" {
+                    let shf_pos = shf_eligible_rounds.len();
+                    shf_eligible_rounds.push(ri);
+                    for sl in &r.slips {
+                        if !is_tier1_slip(&sl.rule) {
+                            continue;
                         }
-                        e.2 = kick_ord;
+                        let entry = shf_rule_rounds
+                            .entry(sl.rule.clone())
+                            .or_insert_with(|| (BTreeSet::new(), ri, sl.at_ms));
+                        entry.0.insert(shf_pos);
+                        entry.1 = ri;
+                        entry.2 = sl.at_ms;
                     }
                 }
             }
 
-            // I6: control readiness (12.1.7 only) & Medallion -> CC within 6 s
-            for t in &r.trinkets {
-                tempo.medallion_uses += 1;
-                if r.control.iter().any(|c| {
-                    c.at_ms > t.at_ms
-                        && c.at_ms - t.at_ms <= crate::analyze::MEDALLION_FOLLOWUP_MS
-                }) {
-                    tempo.medallion_cc_within_6s += 1;
-                    tempo.latest_trinket_cc = Some(RoundRef {
-                        match_id: m.id.clone(),
-                        round: ri,
-                        at_ms: Some(t.at_ms),
-                    });
+            // I5: kicks on scored rounds (current rules only so v5 Axe Toss changes never blend;
+            // r.possible excluded from accuracy math)
+            if !has_current_rules(r) {
+                kicks.older_rule_rounds += 1;
+            } else {
+                kicks.possible_count += r.possible.len();
+                if !r.kicks.is_empty() {
+                    kicks.rounds_with_kicks += 1;
+                }
+                for k in &r.kicks {
+                    kick_ord += 1;
+                    kick_spells.insert(k.spell.clone());
+                    kicks.attempts += 1;
+                    if k.landed {
+                        kicks.landed += 1;
+                    } else {
+                        if k.precognition {
+                            kicks.precog_misses += 1;
+                        }
+                        kicks.latest_miss = Some(RoundRef {
+                            match_id: m.id.clone(),
+                            round: ri,
+                            at_ms: Some(k.at_ms),
+                        });
+                        if let Some(spell) = late_kick_spell(&k.reason) {
+                            let e = late_casts.entry(spell).or_insert((0, 0, 0));
+                            e.0 += 1;
+                            if k.precognition {
+                                e.1 += 1;
+                            }
+                            e.2 = kick_ord;
+                        }
+                    }
                 }
             }
+
+            // I6: control readiness (12.1.7 + current rules only) & Medallion -> CC within 6 s
             if r.replay.build != SUPPORTED_BUILD {
                 tempo.unsupported_rounds += 1;
-            } else if r.active_ms > 0 {
-                let core: Vec<(&str, f64)> = r
-                    .cooldowns
-                    .iter()
-                    .filter(|c| is_i6_core_control(r, c))
-                    .filter_map(|c| {
-                        let ru = c.ready_unused_ms?;
-                        let share = 100.0 * (f64::from(ru) / f64::from(r.active_ms)).min(1.0);
-                        Some((c.spell.as_str(), share))
-                    })
-                    .collect();
-                if !core.is_empty() {
-                    tempo.valid_rounds += 1;
-                    let round_avg = core.iter().map(|(_, s)| *s).sum::<f64>() / core.len() as f64;
-                    round_cc_share_sum += round_avg;
-                    for (spell, share) in core {
-                        let e = spell_cc_shares.entry(spell.to_string()).or_insert((0.0, 0));
-                        e.0 += share;
-                        e.1 += 1;
+            } else if !has_current_rules(r) {
+                tempo.older_rule_rounds += 1;
+            } else {
+                for t in &r.trinkets {
+                    tempo.medallion_uses += 1;
+                    if r.control.iter().any(|c| {
+                        c.at_ms > t.at_ms
+                            && c.at_ms - t.at_ms <= crate::analyze::MEDALLION_FOLLOWUP_MS
+                    }) {
+                        tempo.medallion_cc_within_6s += 1;
+                        tempo.latest_trinket_cc = Some(RoundRef {
+                            match_id: m.id.clone(),
+                            round: ri,
+                            at_ms: Some(t.at_ms),
+                        });
                     }
+                }
+                if r.active_ms > 0 {
+                    let core: Vec<(&str, f64)> = r
+                        .cooldowns
+                        .iter()
+                        .filter(|c| is_i6_core_control(r, c))
+                        .filter_map(|c| {
+                            let ru = c.ready_unused_ms?;
+                            let share = 100.0 * (f64::from(ru) / f64::from(r.active_ms)).min(1.0);
+                            Some((c.spell.as_str(), share))
+                        })
+                        .collect();
+                    if !core.is_empty() {
+                        tempo.valid_rounds += 1;
+                        let round_avg =
+                            core.iter().map(|(_, s)| *s).sum::<f64>() / core.len() as f64;
+                        round_cc_share_sum += round_avg;
+                        for (spell, share) in core {
+                            let e = spell_cc_shares.entry(spell.to_string()).or_insert((0.0, 0));
+                            e.0 += share;
+                            e.1 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Finalize R24 for this Shuffle match when >= 4 complete current-rule rounds exist.
+        if m.bracket == "Shuffle" && shf_eligible_rounds.len() >= 4 {
+            let total = shf_eligible_rounds.len();
+            for (rule, (positions, latest_ri, latest_at)) in shf_rule_rounds {
+                let rounds_hit = positions.len();
+                let consecutive_end =
+                    positions.contains(&(total - 1)) && positions.contains(&(total - 2));
+                if rounds_hit >= 3 || consecutive_end {
+                    let title = slip_title(&rule)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| rule.clone());
+                    shuffle_repeats.push(ShuffleRepeat {
+                        match_id: m.id.clone(),
+                        map: m.map.clone(),
+                        rule,
+                        title,
+                        rounds_hit,
+                        total_rounds: total,
+                        consecutive_end,
+                        latest: RoundRef {
+                            match_id: m.id.clone(),
+                            round: latest_ri,
+                            at_ms: Some(latest_at),
+                        },
+                    });
                 }
             }
         }
@@ -937,6 +1027,8 @@ pub fn insights<M: Borrow<Match>>(
             .map(|(spell, avg, _)| (spell, avg));
     }
     out.tempo = tempo;
+    shuffle_repeats.reverse();
+    out.shuffle_repeats = shuffle_repeats;
 
     out
 }
@@ -1580,5 +1672,131 @@ mod tests {
                 .iter()
                 .any(|h| h.title == "Control on a walled target" && h.rounds == 10)
         );
+    }
+
+    #[test]
+    fn n5_separates_v5_and_wave1_kicks_tempo_and_trends_from_current_rules() {
+        // Wave 2 test #6 + N5: v5 (5,0) and Wave 1 (6,3) rounds must never mix into
+        // Wave 2 (6,4) habits, trends, kicks (I5), or tempo (I6).
+        let mk_kick_round = |id: &str, rules: (i32, u32), landed: bool, ready_ms: u32| {
+            let mut r = mk_round(
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                Outcome::Win,
+                vec![mk_spec(64, "Mage", "Frost")],
+            );
+            r.id = id.into();
+            r.rules = rules;
+            r.kicks = vec![Kick {
+                at_ms: 10_000,
+                spell: if rules.0 == 5 { "Axe Toss" } else { "Counter Shot" }.into(),
+                landed,
+                ..Default::default()
+            }];
+            r.cooldowns = vec![Cooldown {
+                spell: "Scatter Shot".into(),
+                category: "control".into(),
+                ready_unused_ms: Some(ready_ms),
+                cd_ms: 30_000,
+                ..Default::default()
+            }];
+            r.trinkets = vec![Trinket {
+                at_ms: 20_000,
+                removed: vec!["Kidney Shot".into()],
+            }];
+            mk_match(id, "12/14/2026 12:00:00.000-8", "3v3", vec![r])
+        };
+
+        let mut all = Vec::new();
+        for i in 0..5 {
+            all.push(mk_kick_round(&format!("v5-{i}"), (5, 0), false, 90_000));
+        }
+        for i in 0..5 {
+            all.push(mk_kick_round(&format!("w1-{i}"), (RULE_VERSION, DATA_REVISION - 1), false, 80_000));
+        }
+        for i in 0..5 {
+            all.push(mk_kick_round(&format!("w2-{i}"), (RULE_VERSION, DATA_REVISION), true, 20_000));
+        }
+
+        let ins = insights(&all, None, None, TimeWindow::All, ref_now_ms());
+        assert_eq!(ins.scored_rounds, 15, "overall record counts all 15 rounds");
+        assert_eq!(ins.kicks.older_rule_rounds, 10, "5 v5 + 5 Wave 1 rounds excluded from I5");
+        assert_eq!((ins.kicks.landed, ins.kicks.attempts), (5, 5));
+        assert_eq!(ins.kicks.spell_name.as_deref(), Some("Counter Shot"));
+        assert!((ins.kicks.accuracy_pct.unwrap() - 100.0).abs() < 1e-6);
+
+        assert_eq!(ins.tempo.older_rule_rounds, 10, "5 v5 + 5 Wave 1 rounds excluded from I6");
+        assert_eq!(ins.tempo.valid_rounds, 5);
+        assert_eq!(ins.tempo.medallion_uses, 5);
+        assert!((ins.tempo.avg_control_ready_pct.unwrap() - 20.0).abs() < 1e-6);
+
+        assert_eq!(ins.trend.older_rule_rounds, 10);
+        assert_eq!(ins.trend.scored_rounds, 5);
+        assert!(ins.trend.verdict.is_none());
+    }
+
+    #[test]
+    fn r24_shuffle_repeats_counts_tier1_slips_only_with_four_plus_rounds() {
+        let mk_slip = |rule: &str| Slip {
+            rule: rule.into(),
+            at_ms: 15_000,
+            impact: MistakeImpact::High,
+            confidence: "High".into(),
+            spell_id: 1833,
+            target: None,
+            fact: "Slip fact.".into(),
+            tip: "Slip tip.".into(),
+        };
+        let mk_shuf_round = |slips: Vec<Slip>| {
+            let mut r = mk_round("12/14/2026 12:00:00.000-8", "Shuffle", Outcome::Loss, vec![]);
+            r.rules = (RULE_VERSION, DATA_REVISION);
+            r.slips = slips;
+            r
+        };
+
+        // 1. Only 3 complete rounds -> suppressed even if Tier 1 repeats in all 3.
+        let m3 = mk_match(
+            "shuf-3",
+            "12/14/2026 12:00:00.000-8",
+            "Shuffle",
+            vec![
+                mk_shuf_round(vec![mk_slip("ctl.walled")]),
+                mk_shuf_round(vec![mk_slip("ctl.walled")]),
+                mk_shuf_round(vec![mk_slip("ctl.walled")]),
+            ],
+        );
+        assert!(
+            insights(&[m3], None, None, TimeWindow::All, ref_now_ms())
+                .shuffle_repeats
+                .is_empty()
+        );
+
+        // 2. 6 complete rounds: Tier 1 `ctl.walled` in 3 rounds fires; Tier 2 `cd.shelf` in all 6 is ignored!
+        let m6 = mk_match(
+            "shuf-6",
+            "12/14/2026 12:00:00.000-8",
+            "Shuffle",
+            vec![
+                mk_shuf_round(vec![mk_slip("ctl.walled"), mk_slip("cd.shelf")]),
+                mk_shuf_round(vec![mk_slip("cd.shelf")]),
+                mk_shuf_round(vec![mk_slip("ctl.walled"), mk_slip("cd.shelf")]),
+                mk_shuf_round(vec![mk_slip("cd.shelf")]),
+                mk_shuf_round(vec![mk_slip("ctl.wakeup"), mk_slip("cd.shelf")]),
+                mk_shuf_round(vec![mk_slip("ctl.walled"), mk_slip("ctl.wakeup"), mk_slip("cd.shelf")]),
+            ],
+        );
+        let ins = insights(&[m6], None, None, TimeWindow::All, ref_now_ms());
+        assert_eq!(ins.shuffle_repeats.len(), 2);
+        assert!(
+            ins.shuffle_repeats
+                .iter()
+                .any(|s| s.rule == "ctl.walled" && s.rounds_hit == 3 && s.total_rounds == 6)
+        );
+        assert!(
+            ins.shuffle_repeats
+                .iter()
+                .any(|s| s.rule == "ctl.wakeup" && s.rounds_hit == 2 && s.consecutive_end)
+        );
+        assert!(ins.shuffle_repeats.iter().all(|s| s.rule != "cd.shelf"));
     }
 }

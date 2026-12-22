@@ -496,6 +496,16 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         while_silenced: true,
         ..DeathSave::DEFAULT
     },
+    DeathSave {
+        rule: DeathRule::D2,
+        specs: &[259, 260, 261],
+        id: 185311,
+        name: "Crimson Vial",
+        cd_ms: 30_000,
+        uncertain: true,
+        while_silenced: true,
+        ..DeathSave::DEFAULT
+    },
 ];
 
 pub const CLASS: ClassDef = ClassDef {
@@ -617,5 +627,20 @@ mod tests {
         assert!(r.findings.iter().any(|f| f.fact.contains("No Kidney Shot")));
         assert!(r.findings.iter().all(|f| !f.fact.contains("Shiv")));
         assert!(r.findings.iter().all(|f| !f.fact.contains("Sap")));
+    }
+
+    #[test]
+    fn r17_crimson_vial_d2_fires_uncertain_when_ready_and_not_when_spent() {
+        let base = arena([(259, "", ""), (260, "", ""), (260, "", ""), (260, "", "")]);
+        let r = run_round(&(base.clone() + &kill(0, 1)));
+        let cv = r
+            .death_findings
+            .iter()
+            .find(|d| d.rule == DeathRule::D2 && d.spell_id == 185311)
+            .expect("baseline Crimson Vial must fire as D2");
+        assert_eq!(cv.finding.confidence, "Low");
+
+        let spent = run_round(&(base + &cast(2, 0, 185311) + &kill(0, 1)));
+        assert!(spent.death_findings.iter().all(|d| d.spell_id != 185311));
     }
 }

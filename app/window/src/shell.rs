@@ -1630,22 +1630,27 @@ mod tests {
             "MISTAKE TREND",
             "PREVENTABLE & FIRST DEATHS",
             "18% first death",
-            "COUNTER SHOT DISCIPLINE",
-            "92%",
             "CONTROL & TRINKET TEMPO",
-            "Scatter Shot",
         ] {
             assert!(mm_txt.contains(expected), "missing {expected}: {mm_txt}");
         }
         if has_current_rules {
-            assert!(
-                mm_txt.contains("needs 9 more rounds"),
-                "missing trend gate note: {mm_txt}"
-            );
+            for expected in [
+                "COUNTER SHOT DISCIPLINE",
+                "92%",
+                "Scatter Shot",
+                "needs 9 more rounds",
+            ] {
+                assert!(mm_txt.contains(expected), "missing {expected}: {mm_txt}");
+            }
         } else {
             assert!(
+                mm_txt.contains("INTERRUPT DISCIPLINE"),
+                "missing INTERRUPT DISCIPLINE: {mm_txt}"
+            );
+            assert!(
                 mm_txt.contains("older coaching rules excluded"),
-                "v5 fallback rounds must surface older-rules exclusion notice: {mm_txt}"
+                "older-rule fallback rounds must surface exclusion notice: {mm_txt}"
             );
         }
         // No external uppercase-dash-digits rule-ID codes may appear in rendered UI text.
@@ -1703,9 +1708,10 @@ mod tests {
                 );
             }
         }
+        let min_pcts = if has_current_rules { 4 } else { 2 };
         assert!(
-            rendered_pcts >= 4,
-            "expected local percentages on Trends, found {rendered_pcts}"
+            rendered_pcts >= min_pcts,
+            "expected at least {min_pcts} local percentages on Trends, found {rendered_pcts}"
         );
 
         // Trends tab on All Specs: Mistake Trend unlocks a verdict on current rules (22 >= 20),
@@ -2719,6 +2725,45 @@ mod tests {
     }
 
     #[test]
+    fn n1_startup_with_corrupt_calibration_preserves_bad_file_and_shows_notice() {
+        let dir = std::env::temp_dir().join(format!("mc-n1-cal-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt = b"{ \"entries\": [ broken";
+        std::fs::write(dir.join("calibration.json"), corrupt).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+        assert_eq!(
+            std::fs::read(dir.join("calibration.json.bad")).unwrap(),
+            corrupt
+        );
+        assert!(
+            app.settings_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("calibration.json.bad")),
+            "expected startup calibration notice, got {:?}",
+            app.settings_notice
+        );
+
+        let txt = frame(&mut app, &ctx, egui::vec2(1280.0, 800.0));
+        assert!(
+            txt.contains("calibration.json.bad"),
+            "calibration notice must render in UI: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn p9_disconnected_worker_surfaces_visible_error() {
         let dir = std::env::temp_dir().join(format!("mc-p9-disc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3159,6 +3204,72 @@ mod tests {
         assert_eq!(app.sel, Some(0));
         press(&mut app, &ctx, Key::ArrowUp);
         assert_eq!(app.sel, Some(1));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r27_review_verdict_strip_renders_fair_and_not_fair_controls() {
+        let dir = std::env::temp_dir().join(format!("mc-r27-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        let own = engine::Spec {
+            id: 261,
+            class: "Rogue".into(),
+            name: "Subtlety".into(),
+        };
+        app.report.matches = vec![Match {
+            id: "cal-m1".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            own: own.clone(),
+            complete: true,
+            result: Outcome::Loss,
+            rounds: vec![engine::Round {
+                id: "cal-r1".into(),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                duration_ms: 90_000,
+                complete: true,
+                has_end: true,
+                result: Outcome::Loss,
+                own,
+                rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+                slips: vec![engine::Slip {
+                    rule: "ctl.stacked".into(),
+                    at_ms: 25_000,
+                    impact: engine::MistakeImpact::High,
+                    confidence: "High".into(),
+                    spell_id: 1833,
+                    target: None,
+                    fact: "Cheap Shot overlapped Hammer of Justice on Holy Priest with 2.1 s left."
+                        .into(),
+                    tip: "Wait until Hammer of Justice is about to fade.".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        app.report.records = engine::records(&app.report.matches);
+        app.report_gen = app.report_gen.wrapping_add(1);
+        app.open(0);
+        let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        assert!(txt.contains("Fair"), "Review verdict strip must show Fair control: {txt}");
+        assert!(
+            txt.contains("Not fair"),
+            "Review verdict strip must show Not fair control: {txt}"
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

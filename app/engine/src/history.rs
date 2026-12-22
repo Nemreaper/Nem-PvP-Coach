@@ -513,7 +513,10 @@ mod tests {
             .unwrap();
         c.execute(
             "INSERT INTO rounds(id, version, quality, data) VALUES(?1, 5, 1, ?2)",
-            params![id_both, both_data.replace("\"rules\":[6,3],", "")],
+            params![
+                id_both,
+                both_data.replace(&format!("\"rules\":[{RULE_VERSION},{DATA_REVISION}],"), "")
+            ],
         )
         .unwrap();
 

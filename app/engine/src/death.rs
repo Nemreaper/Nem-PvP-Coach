@@ -127,7 +127,7 @@ fn distance(events: &[Event], at: u32, actor: &str, target: &str) -> Option<f32>
     Some((a - x).hypot(b - y))
 }
 
-fn blocked(id: u32, save: &DeathSave) -> bool {
+pub(crate) fn blocked(id: u32, save: &DeathSave) -> bool {
     if classes::is_disarm(id) {
         return save.requires_weapon;
     }

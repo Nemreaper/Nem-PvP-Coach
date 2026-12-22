@@ -25,7 +25,7 @@ pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retai
 pub const RULE_VERSION: i32 = 6;
 /// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
 /// The window reads the logs it still has again; rounds whose logs are gone stay visible.
-pub const DATA_REVISION: u32 = 3;
+pub const DATA_REVISION: u32 = 4;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Outcome {
@@ -227,6 +227,8 @@ struct Catalog {
     dr_meta: BTreeMap<u32, ledger::DrMeta>,
     immune: Vec<u32>,
     important: Vec<u32>,
+    #[serde(default)]
+    important_heals: Vec<u32>,
 }
 static DATA: std::sync::LazyLock<Catalog> =
     std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../catalog-v1.json")).unwrap());

@@ -678,6 +678,17 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         ..DeathSave::DEFAULT
     },
     DeathSave {
+        rule: DeathRule::D2,
+        specs: &[102, 103, 104, 105],
+        id: 22842,
+        name: "Frenzied Regeneration",
+        cd_ms: 36_000,
+        entries: &[103298],
+        second: 103229,
+        uncertain: true,
+        ..DeathSave::DEFAULT
+    },
+    DeathSave {
         rule: DeathRule::D3,
         specs: &[105],
         id: 740,
@@ -882,5 +893,38 @@ mod tests {
         // Celestial Alignment (194223) replaced by Incarnation (109839) must not appear uncast
         assert!(r.cooldowns.iter().all(|c| c.id != 194223));
         assert!(r.cooldowns.iter().any(|c| c.id == 102560));
+    }
+
+    #[test]
+    fn r17_frenzied_regeneration_d2_fires_uncertain_with_second_charge_talent() {
+        let one_charge = arena([
+            (102, "(1,103298,1)", ""),
+            (260, "", ""),
+            (260, "", ""),
+            (260, "", ""),
+        ]);
+        let r = run_round(&(one_charge.clone() + &cast(2, 0, 22812) + &kill(0, 1)));
+        let fr = r
+            .death_findings
+            .iter()
+            .find(|d| d.rule == DeathRule::D2 && d.spell_id == 22842)
+            .expect("talented Frenzied Regeneration must fire as D2");
+        assert_eq!(fr.finding.confidence, "Low");
+
+        // Second charge talent (103229) keeps 1 charge ready after 1 cast.
+        let two_charges = arena([
+            (102, "(1,103298,1),(2,103229,1)", ""),
+            (260, "", ""),
+            (260, "", ""),
+            (260, "", ""),
+        ]);
+        let r2 = run_round(
+            &(two_charges + &cast(2, 0, 22812) + &cast(3, 0, 22842) + &kill(0, 1)),
+        );
+        assert!(
+            r2.death_findings
+                .iter()
+                .any(|d| d.rule == DeathRule::D2 && d.spell_id == 22842)
+        );
     }
 }

@@ -2,6 +2,20 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [0.9.0] - 2026-12-22
+
+### Tier-2 Coaching Rules (`RULE_VERSION = 6`, `DATA_REVISION = 4`)
+- Added 13 guarded Tier-2 coaching rules built on the combat-log state ledger:
+  - **Crowd control & trinkets:** same-DR control overlap, calm-state trinket usage, missed targeted CC windows, and Retribution Blessing of Sanctuary stun saves.
+  - **Dispels & interrupts:** missed and slow dispel checks with Midnight 12.1.7 Unstable Affliction protection, plus expanded interruptible cast and heal prompts.
+  - **Offense & burst:** physical burst spent into Evasion or Die by the Sword, unused priority cooldown gaps, and solo 3v3 offensive burst checks.
+  - **Defensives & survival:** continuous low-HP held-save detection, major defensive overlap, and curated low-confidence death-save checks.
+  - **Shuffle review:** Shuffle repeat-mistake Trends view highlighting recurring slips across rounds.
+
+### Calibration & Trends
+- Added Fair / Not fair coaching calibration controls with atomic saves and `.bad` backup recovery for corrupt calibration files.
+- Separated v5 and v6 kick and tempo metrics in Trends so historical and current rule versions remain distinct.
+
 ## [0.8.0] - 2026-12-22
 
 ### Combat-Log Parser & State Tracking (`RULE_VERSION = 6`, `DATA_REVISION = 3`)

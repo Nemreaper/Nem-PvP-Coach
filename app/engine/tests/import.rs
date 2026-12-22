@@ -334,7 +334,8 @@ fn d1_immunity_leads_and_requires_relevant_damage() {
     assert!(
         review_log("d1physical", log.clone() + &kill(1, 1))
             .death_findings
-            .is_empty()
+            .iter()
+            .all(|d| d.rule != DeathRule::D1 && d.spell_id != 31224)
     );
     assert!(
         review_log(
@@ -405,9 +406,14 @@ fn d3_external_checks_range_team_and_death() {
                 + &hit(10, 2, 4)
                 + &died(10, 2),
         );
-        assert_eq!(r.death_findings.len(), usize::from(expected));
+        let d3: Vec<_> = r
+            .death_findings
+            .iter()
+            .filter(|d| d.rule == DeathRule::D3)
+            .collect();
+        assert_eq!(d3.len(), usize::from(expected));
         if expected {
-            let f = &r.death_findings[0];
+            let f = d3[0];
             assert_eq!(f.actor.side, Side::Owner);
             assert_eq!(f.victim.side, Side::Ally);
             assert_eq!(f.rule, DeathRule::D3);
@@ -415,8 +421,13 @@ fn d3_external_checks_range_team_and_death() {
         }
     }
     let r = review_log("enemy-external", log + &kill(3, 4));
-    assert_eq!(r.death_findings[0].actor.side, Side::Enemy);
-    assert_eq!(r.death_findings[0].finding.confidence, "Low");
+    let enemy_d3 = r
+        .death_findings
+        .iter()
+        .find(|d| d.rule == DeathRule::D3)
+        .expect("enemy D3 external must fire");
+    assert_eq!(enemy_d3.actor.side, Side::Enemy);
+    assert_eq!(enemy_d3.finding.confidence, "Low");
 }
 #[test]
 fn stun_blocks_turtle_but_not_stun_usable_external() {

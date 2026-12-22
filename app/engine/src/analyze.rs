@@ -262,6 +262,7 @@ fn attempt_for_spell<'a>(
             .filter(|e| e.at <= k.at && k.at - e.at <= 8000)
     };
     let mut open = None;
+    let mut stopped: Option<&Event> = None;
     let mut completed: Option<&Event> = None;
     let mut cast_start = 0;
     // Keep the timing fact, but require a continuous actionable half-second
@@ -298,6 +299,7 @@ fn attempt_for_spell<'a>(
                 if completed.is_some_and(|c| e.at > c.at) {
                     completed = None;
                 }
+                stopped = None;
                 open = Some(e);
             } else if (e.cast() || e.kind == "SPELL_CAST_FAILED")
                 && let Some(start) = open
@@ -306,12 +308,15 @@ fn attempt_for_spell<'a>(
                 if e.cast() && e.at.saturating_sub(start.at) >= 100 && k.at - e.at <= 500 {
                     completed = Some(e);
                     cast_start = start.at;
+                } else if e.kind == "SPELL_CAST_FAILED" && k.at.saturating_sub(e.at) <= 500 {
+                    stopped = Some(start);
                 }
                 open = None;
             }
         }
         if e.dst == k.dst && e.kind == "SPELL_INTERRUPT" {
             open = None;
+            stopped = None;
         }
     }
     let penance = prior()
@@ -343,15 +348,41 @@ fn attempt_for_spell<'a>(
     } else if let Some(start) =
         open.filter(|e| k.at - e.at <= 3000 && penance.is_none_or(|p| p.at < e.at))
     {
+        let known_interruptible =
+            classes::is_important_cast(start.id) || classes::is_important_heal(start.id);
+        let never_finished = !s.events.iter().any(|e| {
+            e.at >= start.at
+                && e.at.saturating_sub(start.at) <= 3500
+                && ((e.src == k.dst && e.cast() && e.id == start.id)
+                    || (e.dst == k.dst && e.kind == "SPELL_INTERRUPT"))
+        });
+        if known_interruptible && k.at - start.at <= 500 && never_finished {
+            tip = Some(format!(
+                "Wait for a committed cast bar before pressing {}; a stopped cast may be movement or a fake.",
+                k.name
+            ));
+            format!(
+                "Kicked after a stopped {} cast ({} ms after start).",
+                start.name,
+                k.at - start.at
+            )
+        } else {
+            tip = Some(format!(
+                "Check in game whether {} can be interrupted before spending {} on it again.",
+                start.name, k.name
+            ));
+            format!(
+                "{} started {} ms before the kick. No interrupt was logged.",
+                start.name,
+                k.at - start.at
+            )
+        }
+    } else if let Some(start) = stopped {
         tip = Some(format!(
-            "Check in game whether {} can be interrupted before spending {} on it again.",
-            start.name, k.name
+            "Wait for a committed cast bar before pressing {}; a stopped cast may be movement or a fake.",
+            k.name
         ));
-        format!(
-            "{} started {} ms before the kick. No interrupt was logged.",
-            start.name,
-            k.at - start.at
-        )
+        format!("Kicked after a stopped {} cast.", start.name)
     } else if let Some(c) = completed {
         tip = Some(if actionable(cast_start, c.at) {
             format!(
@@ -409,13 +440,20 @@ fn attempt_for_spell<'a>(
         tip,
     )
 }
-fn possible(s: &Segment, k: &SpellDef, cd_ms: u32, spell_casts: &[&Event]) -> Vec<Prompt> {
+fn possible(
+    s: &Segment,
+    ledger: &ledger::Ledger,
+    k: &SpellDef,
+    cd_ms: u32,
+    spell_casts: &[&Event],
+) -> Vec<Prompt> {
     let mut out = vec![];
     let mut positions = BTreeMap::new();
     let mut starts = BTreeMap::new();
     let mut immune = BTreeSet::new();
     let mut ready = 0u32;
     let mut cast_idx = 0usize;
+    let owner_team = s.players.get(&s.me).map_or(0, |p| p.team);
     for e in &s.events {
         if let Some((who, x, y)) = &e.position {
             positions.insert(who, (e.at, *x, *y));
@@ -435,10 +473,11 @@ fn possible(s: &Segment, k: &SpellDef, cd_ms: u32, spell_casts: &[&Event]) -> Ve
         if e.kind == "SPELL_INTERRUPT" {
             starts.retain(|(id, _), _| *id != &e.dst);
         }
-        if !classes::is_important_cast(e.id)
+        let is_heal = classes::is_important_heal(e.id);
+        if (!classes::is_important_cast(e.id) && !is_heal)
             || s.players
                 .get(&e.src)
-                .is_none_or(|p| p.team == s.players[&s.me].team)
+                .is_none_or(|p| p.team == owner_team)
         {
             continue;
         }
@@ -457,6 +496,17 @@ fn possible(s: &Segment, k: &SpellDef, cd_ms: u32, spell_casts: &[&Event]) -> Ve
         let Some(start) = starts.remove(&key) else {
             continue;
         };
+        if is_heal {
+            let enemy_low = s.players.iter().any(|(guid, p)| {
+                p.team != owner_team
+                    && ledger
+                        .health_at(guid, e.at, 2_000)
+                        .is_some_and(|(_, cur, max)| u64::from(cur) * 100 < u64::from(max) * 40)
+            });
+            if !enemy_low {
+                continue;
+            }
+        }
         if spell_casts
             .iter()
             .any(|a| a.dst == e.src && a.at >= e.at && a.at - e.at <= 500)
@@ -515,6 +565,7 @@ pub(super) fn run(s: &mut Segment) {
         s.r.control_ms += to.saturating_sub(until.max(c.at_ms));
         until = until.max(to);
     }
+    let ledger = ledger::build(s);
     let me = &s.players[&s.me];
     let same_build = s.r.replay.build == SUPPORTED_BUILD;
     let casts: Vec<_> = s
@@ -554,7 +605,7 @@ pub(super) fn run(s: &mut Segment) {
             );
             if same_build {
                 s.r.possible
-                    .extend(possible(s, spell, cd_ms, &spell_casts));
+                    .extend(possible(s, &ledger, spell, cd_ms, &spell_casts));
             }
         }
         if spell.category == SpellCategory::Trinket {
@@ -605,9 +656,8 @@ pub(super) fn run(s: &mut Segment) {
     let (kicks, kick_tips): (Vec<_>, Vec<_>) = kick_entries.into_iter().unzip();
     s.r.kicks = kicks;
     s.r.possible.sort_by_key(|p| p.at_ms);
-    let ledger = ledger::build(s);
-    s.r.slips = slips::detect(s, &ledger);
     s.r.death_findings = death::review(s);
+    s.r.slips = slips::detect(s, &ledger, start, end, &s.r.death_findings);
     if let Some(at) = &s.own_death {
         // A cooldown expiring does not establish that it could help or be pressed.
         let defensives =
@@ -892,16 +942,17 @@ mod tests {
                     .collect(),
             )
         }
-        assert!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
+        let l = ledger::build(&s);
+        assert!(possible(&s, &l, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
         s.events[0].position = Some(("p".into(), 1., 1.));
         s.events[1].position = Some(("q".into(), 40., 1.));
-        assert_eq!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).len(), 1);
+        assert_eq!(possible(&s, &l, d, d.cd_ms, &dedup_for(&s, d)).len(), 1);
         s.r.control.push(Control {
             at_ms: 1600,
             duration_ms: 1000,
             ..Default::default()
         });
-        assert!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
+        assert!(possible(&s, &l, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
         s.r.control.clear();
         s.events.insert(
             0,
@@ -913,7 +964,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(possible(&s, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
+        assert!(possible(&s, &l, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
     }
 
     #[test]
@@ -1575,5 +1626,82 @@ mod review_tests {
             4,
             "all 4 missed kicks must still be counted when findings are truncated"
         );
+    }
+
+    #[test]
+    fn r13_expanded_kick_catalog_heal_under_40pct_and_stopped_cast() {
+        let d = classes::find_spell_by_cast(147362).unwrap();
+        let mut s = Segment::default();
+        s.me = "p".into();
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert("p".into(), parse::Player { team: 0, spec: 254, ..Default::default() });
+        s.players.insert("q".into(), parse::Player { team: 1, spec: 257, ..Default::default() });
+
+        // 1. Expanded catalog includes Polymorph (118) without needing low enemy HP.
+        s.events = vec![
+            Event {
+                at: 1000,
+                kind: "SPELL_CAST_START".into(),
+                src: "q".into(),
+                id: 118,
+                name: "Polymorph".into(),
+                position: Some(("p".into(), 0.0, 0.0)),
+                ..Default::default()
+            },
+            Event {
+                at: 2500,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "q".into(),
+                id: 118,
+                name: "Polymorph".into(),
+                position: Some(("q".into(), 20.0, 0.0)),
+                ..Default::default()
+            },
+        ];
+        let l = ledger::build(&s);
+        let prompts = possible(&s, &l, d, d.cd_ms, &[]);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].spell, "Polymorph");
+
+        // 2. Major heal (Flash Heal 2061) suppressed when enemy is healthy (80%), fires under 40%.
+        s.events[0].id = 2061;
+        s.events[0].name = "Flash Heal".into();
+        s.events[0].health = Some(("q".into(), 800, 1000));
+        s.events[1].id = 2061;
+        s.events[1].name = "Flash Heal".into();
+        let l_hi = ledger::build(&s);
+        assert!(possible(&s, &l_hi, d, d.cd_ms, &[]).is_empty());
+
+        s.events[0].health = Some(("q".into(), 350, 1000));
+        let l_lo = ledger::build(&s);
+        assert_eq!(possible(&s, &l_lo, d, d.cd_ms, &[]).len(), 1);
+
+        // 3. Stopped known interruptible cast (Polymorph 118) kicked within 500 ms labels stopped cast cleanly.
+        let mut s2 = Segment::default();
+        s2.me = "p".into();
+        s2.players.insert("p".into(), parse::Player { team: 0, spec: 254, ..Default::default() });
+        s2.players.insert("q".into(), parse::Player { team: 1, spec: 64, ..Default::default() });
+        s2.events = vec![
+            Event {
+                at: 5000,
+                kind: "SPELL_CAST_START".into(),
+                src: "q".into(),
+                id: 118,
+                name: "Polymorph".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 5350,
+                kind: "SPELL_CAST_SUCCESS".into(),
+                src: "p".into(),
+                dst: "q".into(),
+                id: 147362,
+                name: "Counter Shot".into(),
+                ..Default::default()
+            },
+        ];
+        let (k, tip) = attempt(&s2, &s2.events[1]);
+        assert!(k.reason.contains("Kicked after a stopped Polymorph cast"), "got: {}", k.reason);
+        assert!(tip.unwrap().contains("movement or a fake"));
     }
 }

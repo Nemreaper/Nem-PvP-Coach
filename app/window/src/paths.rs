@@ -216,6 +216,149 @@ impl Settings {
     }
 }
 
+/// R27 user calibration verdict for a flagged mistake in Review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationVerdict {
+    Fair,
+    NotFair,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationEntry {
+    pub round_id: String,
+    pub at_ms: u32,
+    pub rule: String,
+    pub fact: String,
+    pub verdict: CalibrationVerdict,
+}
+
+/// Local persistence for R27 fair / not-fair rule calibration judgments (`calibration.json`).
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub struct CalibrationStore {
+    #[serde(default)]
+    pub entries: Vec<CalibrationEntry>,
+}
+
+impl CalibrationStore {
+    #[allow(dead_code)]
+    pub fn load(dir: &Path) -> Self {
+        Self::load_with_notice(dir).0
+    }
+
+    /// Load `calibration.json`. If the file exists but cannot be parsed, preserve the original
+    /// corrupt bytes in `calibration.json.bad` before returning an empty store and a notice.
+    pub fn load_with_notice(dir: &Path) -> (Self, Option<String>) {
+        let path = dir.join("calibration.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read calibration.json ({e}). Calibration verdicts were reset."
+                    )),
+                );
+            }
+        };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(store) => (store, None),
+            Err(_) => {
+                let bad_path = dir.join("calibration.json.bad");
+                if crate::logger_addon::write_atomic_bytes(&bad_path, &bytes).is_err() {
+                    let _ = fs::write(&bad_path, &bytes);
+                }
+                (
+                    Self::default(),
+                    Some(
+                        "Saved calibration verdicts could not be read and were reset. The original file was backed up to calibration.json.bad."
+                            .into(),
+                    ),
+                )
+            }
+        }
+    }
+
+    pub fn save(&self, dir: &Path) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = crate::logger_addon::write_atomic(&dir.join("calibration.json"), &s);
+        }
+    }
+
+    pub fn verdict_for(
+        &self,
+        round_id: &str,
+        at_ms: u32,
+        rule: &str,
+        fact: &str,
+    ) -> Option<CalibrationVerdict> {
+        self.entries
+            .iter()
+            .find(|e| e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact)
+            .map(|e| e.verdict)
+    }
+
+    /// Toggle a verdict for a specific finding and persist atomically.
+    /// Clicking the already-active verdict clears it and returns `None`.
+    pub fn toggle(
+        &mut self,
+        dir: &Path,
+        round_id: &str,
+        at_ms: u32,
+        rule: &str,
+        fact: &str,
+        verdict: CalibrationVerdict,
+    ) -> Option<CalibrationVerdict> {
+        let out = if let Some(idx) = self.entries.iter().position(|e| {
+            e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact
+        }) {
+            if self.entries[idx].verdict == verdict {
+                self.entries.remove(idx);
+                None
+            } else {
+                self.entries[idx].verdict = verdict;
+                Some(verdict)
+            }
+        } else {
+            self.entries.push(CalibrationEntry {
+                round_id: round_id.to_string(),
+                at_ms,
+                rule: rule.to_string(),
+                fact: fact.to_string(),
+                verdict,
+            });
+            Some(verdict)
+        };
+        self.save(dir);
+        out
+    }
+
+    /// Return `(fair_count, total_count, fair_pct)` for a given rule slug.
+    #[allow(dead_code)]
+    pub fn rule_stats(&self, rule: &str) -> (usize, usize, Option<f64>) {
+        let mut fair = 0usize;
+        let mut total = 0usize;
+        for e in &self.entries {
+            if e.rule == rule {
+                total += 1;
+                if e.verdict == CalibrationVerdict::Fair {
+                    fair += 1;
+                }
+            }
+        }
+        let pct = (total > 0).then(|| 100.0 * fair as f64 / total as f64);
+        (fair, total, pct)
+    }
+
+    /// True when a rule has >= 50 reviewed cases and falls below 90% fair.
+    #[allow(dead_code)]
+    pub fn needs_tightening(&self, rule: &str) -> bool {
+        let (fair, total, _) = self.rule_stats(rule);
+        total >= 50 && fair * 10 < total * 9
+    }
+}
+
 /// Combat log files the engine reads: `WoWCombatLog*.txt` and `Archive-WoWCombatLog*.txt`,
 /// recursively, as `(path, size, modified seconds)`.
 pub fn list_logs(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
@@ -695,6 +838,108 @@ mod tests {
         assert_eq!(reloaded.logs_dir, Some(PathBuf::from("C:/Detected/Logs")));
 
         // No stray .tmp files left behind.
+        let names: Vec<String> = fs::read_dir(&t)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains(".tmp.")), "{names:?}");
+
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn r27_calibration_store_persists_toggles_and_evaluates_90pct_threshold() {
+        let t = std::env::temp_dir().join(format!("mc-cal-r27-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+
+        let mut store = CalibrationStore::load(&t);
+        assert!(store.entries.is_empty());
+
+        let v1 = store.toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::Fair);
+        assert_eq!(v1, Some(CalibrationVerdict::Fair));
+        assert_eq!(
+            store.verdict_for("r1", 10_000, "ctl.walled", "Fact A"),
+            Some(CalibrationVerdict::Fair)
+        );
+
+        // Reload from disk verifies atomic persistence.
+        let reloaded = CalibrationStore::load(&t);
+        assert_eq!(
+            reloaded.verdict_for("r1", 10_000, "ctl.walled", "Fact A"),
+            Some(CalibrationVerdict::Fair)
+        );
+
+        // Switching to NotFair updates in place; clicking NotFair again clears it.
+        let v2 = store.toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair);
+        assert_eq!(v2, Some(CalibrationVerdict::NotFair));
+        let v3 = store.toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair);
+        assert_eq!(v3, None);
+        assert!(store.entries.is_empty());
+
+        // R27 threshold: < 90% fair over >= 50 reviewed cases triggers needs_tightening.
+        for i in 0..50u32 {
+            let verdict = if i < 44 {
+                CalibrationVerdict::Fair
+            } else {
+                CalibrationVerdict::NotFair
+            };
+            store.entries.push(CalibrationEntry {
+                round_id: format!("r-{i}"),
+                at_ms: i * 1000,
+                rule: "ctl.empty".into(),
+                fact: format!("F{i}"),
+                verdict,
+            });
+        }
+        assert_eq!(store.rule_stats("ctl.empty").0, 44);
+        assert_eq!(store.rule_stats("ctl.empty").1, 50);
+        assert!(store.needs_tightening("ctl.empty"), "44/50 = 88% < 90% needs tightening");
+
+        store.entries[49].verdict = CalibrationVerdict::Fair;
+        assert!(!store.needs_tightening("ctl.empty"), "45/50 = 90% passes");
+
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn n1_corrupt_calibration_backed_up_to_dot_bad_and_returns_notice() {
+        let t = std::env::temp_dir().join(format!("mc-cal-n1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+
+        let corrupt = b"{ \"entries\": [{\"round_id\": \"r1\", broken";
+        fs::write(t.join("calibration.json"), corrupt).unwrap();
+
+        let (mut loaded, notice) = CalibrationStore::load_with_notice(&t);
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("calibration.json.bad")),
+            "expected user-visible notice mentioning calibration.json.bad, got {notice:?}"
+        );
+        assert!(loaded.entries.is_empty());
+        assert_eq!(
+            fs::read(t.join("calibration.json.bad")).unwrap(),
+            corrupt,
+            "original corrupt bytes must be preserved in calibration.json.bad"
+        );
+
+        // Saving a fresh verdict afterwards atomically replaces calibration.json without touching .bad.
+        loaded.toggle(&t, "r2", 5_000, "ctl.walled", "Fact B", CalibrationVerdict::Fair);
+        assert_eq!(
+            fs::read(t.join("calibration.json.bad")).unwrap(),
+            corrupt,
+            "calibration.json.bad must remain untouched after saving new verdicts"
+        );
+        let (reloaded, notice2) = CalibrationStore::load_with_notice(&t);
+        assert!(notice2.is_none());
+        assert_eq!(
+            reloaded.verdict_for("r2", 5_000, "ctl.walled", "Fact B"),
+            Some(CalibrationVerdict::Fair)
+        );
+
         let names: Vec<String> = fs::read_dir(&t)
             .unwrap()
             .filter_map(|e| e.ok())

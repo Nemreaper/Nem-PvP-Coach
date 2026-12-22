@@ -1049,6 +1049,54 @@
       "while_silenced": true
     },
     {
+      "rule": "D2",
+      "specs": [
+        250,
+        251,
+        252
+      ],
+      "id": 48743,
+      "name": "Death Pact",
+      "cd_ms": 120000,
+      "entries": [
+        96204
+      ],
+      "modifier": 136525,
+      "adjusted_ms": 90000,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        102,
+        103,
+        104,
+        105
+      ],
+      "id": 22842,
+      "name": "Frenzied Regeneration",
+      "cd_ms": 36000,
+      "entries": [
+        103298
+      ],
+      "second": 103229,
+      "uncertain": true
+    },
+    {
+      "rule": "D2",
+      "specs": [
+        259,
+        260,
+        261
+      ],
+      "id": 185311,
+      "name": "Crimson Vial",
+      "cd_ms": 30000,
+      "entries": [],
+      "uncertain": true,
+      "while_silenced": true
+    },
+    {
       "rule": "D3",
       "specs": [
         66

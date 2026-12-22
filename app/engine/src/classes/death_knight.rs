@@ -578,6 +578,18 @@ pub const DEATH_SAVES: &[DeathSave] = &[
         ..DeathSave::DEFAULT
     },
     DeathSave {
+        rule: DeathRule::D2,
+        specs: &[250, 251, 252],
+        id: 48743,
+        name: "Death Pact",
+        cd_ms: 120_000,
+        entries: &[96204],
+        modifier: 136525,
+        adjusted_ms: 90_000,
+        uncertain: true,
+        ..DeathSave::DEFAULT
+    },
+    DeathSave {
         rule: DeathRule::D3,
         specs: &[250, 251, 252],
         id: 51052,
@@ -722,5 +734,31 @@ mod tests {
 
         // Untalented Asphyxiate does not false-positive in cooldowns.
         assert!(r.cooldowns.iter().all(|c| c.id != 221562));
+    }
+
+    #[test]
+    fn r17_death_pact_d2_fires_uncertain_when_talented_and_free() {
+        let talented = arena([
+            (251, "(1,96204,1)", ""),
+            (260, "", ""),
+            (260, "", ""),
+            (260, "", ""),
+        ]);
+        let r = run_round(&(talented.clone() + &kill(0, 1)));
+        let dp = r
+            .death_findings
+            .iter()
+            .find(|d| d.rule == DeathRule::D2 && d.spell_id == 48743)
+            .expect("talented Death Pact must fire as D2");
+        assert_eq!(dp.finding.confidence, "Low");
+
+        // Untalented stays silent.
+        let untalented = arena([(251, "", ""), (260, "", ""), (260, "", ""), (260, "", "")]);
+        assert!(
+            run_round(&(untalented + &kill(0, 1)))
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 48743)
+        );
     }
 }
