@@ -153,7 +153,8 @@ where
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         write_fn(&mut f)?;
-        std::io::Write::flush(&mut f)
+        std::io::Write::flush(&mut f)?;
+        f.sync_all()
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -240,6 +241,14 @@ mod tests {
             assert!(!lower.contains("/eqol"));
             assert!(!lower.contains("slashcmdlist"));
         }
+        // P1-4: TOC declares per-character SavedVariable and Lua restores it only on /reload + active logging.
+        assert!(BUNDLED_TOC.contains("## SavedVariablesPerCharacter: NemPvPLoggerOwned"));
+        assert!(BUNDLED_LUA.contains("isReloadingUi == true"));
+        assert!(BUNDLED_LUA.contains("NemPvPLoggerOwned == true and queryLogging() == true"));
+        // P1-5: Bounded start retry with generation token and manual-stop suppression until next instance.
+        assert!(BUNDLED_LUA.contains("START_RETRY_MAX_ATTEMPTS"));
+        assert!(BUNDLED_LUA.contains("startRetryGen"));
+        assert!(BUNDLED_LUA.contains("manuallyStoppedInInstance"));
     }
 
     #[test]

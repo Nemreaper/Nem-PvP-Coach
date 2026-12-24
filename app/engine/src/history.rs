@@ -1,7 +1,7 @@
 use super::*;
 use parse::Stored;
 use rusqlite::{Connection, params};
-use std::borrow::Borrow;
+use std::{borrow::Borrow, collections::HashMap};
 
 #[cfg(test)]
 thread_local! {
@@ -13,6 +13,158 @@ thread_local! {
 pub struct ImportSummary {
     pub files: usize,
     pub warnings: Vec<String>,
+}
+
+/// Result of an incremental single-file import into SQLite and `HistoryCache`.
+#[derive(Default, Clone, Debug)]
+pub struct IncrementalImport {
+    pub files: usize,
+    pub warnings: Vec<String>,
+    pub resume_offset: u64,
+    pub resume_build: String,
+    pub upserted_ids: Vec<String>,
+}
+
+/// In-memory cache of decoded rounds kept in the background worker so live imports only
+/// replace upserted round IDs instead of re-reading and re-decoding the entire SQLite DB.
+#[derive(Default)]
+pub struct HistoryCache {
+    rows: HashMap<String, (i32, i64, Stored)>,
+    skipped: usize,
+    hidden_ids: BTreeSet<String>,
+}
+
+fn round_quality(r: &Round) -> i64 {
+    (i64::from(r.has_end) << 52)
+        + (i64::from(r.complete) << 51)
+        + (i64::from(r.own.id != 0) << 50)
+        + (r.replay.end - r.replay.start) as i64
+}
+
+impl HistoryCache {
+    /// Load all readable rounds from `db` once into memory.
+    pub fn load(db: impl AsRef<Path>) -> Result<Self> {
+        let c = connect(db.as_ref())?;
+        Self::load_conn(&c)
+    }
+
+    fn load_conn(c: &Connection) -> Result<Self> {
+        #[cfg(test)]
+        READ_CALLS.with(|n| n.set(n.get() + 1));
+        let mut query = c.prepare(
+            "SELECT version, quality, data FROM rounds r \
+             WHERE version = (SELECT max(version) FROM rounds \
+                              WHERE id = r.id AND version BETWEEN ?1 AND ?2)",
+        )?;
+        let mut rows = HashMap::new();
+        let mut skipped = 0usize;
+        for row in query.query_map(params![MIN_FALLBACK_VERSION, RULE_VERSION], |r| {
+            Ok((
+                r.get::<_, i32>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            match row
+                .ok()
+                .and_then(|(ver, qual, s)| serde_json::from_str::<Stored>(&s).ok().map(|st| (ver, qual, st)))
+            {
+                Some((ver, qual, mut stored)) => {
+                    if stored.round.rules.0 == 0 {
+                        stored.round.rules = (ver, 0);
+                    } else if stored.round.rules.0 != ver {
+                        stored.round.rules.0 = ver;
+                    }
+                    rows.insert(stored.round.id.clone(), (ver, qual, stored));
+                }
+                None => skipped += 1,
+            }
+        }
+        let mut hidden_q = c.prepare(
+            "SELECT DISTINCT id FROM rounds \
+             WHERE id NOT IN (SELECT id FROM rounds WHERE version BETWEEN ?1 AND ?2)",
+        )?;
+        let mut hidden_ids = BTreeSet::new();
+        for id in hidden_q
+            .query_map(params![MIN_FALLBACK_VERSION, RULE_VERSION], |r| {
+                r.get::<_, String>(0)
+            })?
+            .flatten()
+        {
+            hidden_ids.insert(id);
+        }
+        Ok(Self {
+            rows,
+            skipped,
+            hidden_ids,
+        })
+    }
+
+    /// Incrementally parse `file` from `from_offset` / `initial_build`, upsert the resulting
+    /// rounds into SQLite, and update only those round IDs in this cache.
+    pub fn import_file(
+        &mut self,
+        db: impl AsRef<Path>,
+        file: impl AsRef<Path>,
+        from_offset: u64,
+        initial_build: &str,
+    ) -> Result<IncrementalImport> {
+        let mut c = connect(db.as_ref())?;
+        let parsed = parse::parse_from_offset(file.as_ref(), from_offset, initial_build)?;
+        let tx = c.transaction()?;
+        let mut staged: Vec<(String, i64, Stored)> = Vec::with_capacity(parsed.rows.len());
+        for s in parsed.rows {
+            let quality = round_quality(&s.round);
+            let id = s.round.id.clone();
+            tx.execute(
+                "INSERT INTO rounds VALUES(?1,?2,?3,?4) ON CONFLICT(id,version) DO UPDATE SET quality=excluded.quality,data=excluded.data WHERE excluded.quality>=rounds.quality",
+                params![id, RULE_VERSION, quality, serde_json::to_string(&s)?],
+            )?;
+            staged.push((id, quality, s));
+        }
+        tx.commit()?;
+        let mut upserted_ids = Vec::with_capacity(staged.len());
+        for (id, quality, s) in staged {
+            let replace = match self.rows.get(&id) {
+                None => true,
+                Some(&(prev_ver, prev_qual, _)) => {
+                    RULE_VERSION > prev_ver || (RULE_VERSION == prev_ver && quality >= prev_qual)
+                }
+            };
+            if replace {
+                self.rows.insert(id.clone(), (RULE_VERSION, quality, s));
+                self.hidden_ids.remove(&id);
+                upserted_ids.push(id);
+            }
+        }
+        Ok(IncrementalImport {
+            files: 1,
+            warnings: parsed.warnings,
+            resume_offset: parsed.resume_offset,
+            resume_build: parsed.resume_build,
+            upserted_ids,
+        })
+    }
+
+    /// Assemble a fresh `Report` directly from cached decoded rounds without touching SQLite.
+    pub fn build_report(&self, files: usize, extra_warnings: &[String]) -> Report {
+        let mut rows: Vec<Stored> = Vec::with_capacity(self.rows.len());
+        let mut older_shown = 0usize;
+        for (ver, _, st) in self.rows.values() {
+            if *ver < RULE_VERSION {
+                older_shown += 1;
+            }
+            rows.push(st.clone());
+        }
+        let mut report = assemble_report(rows, self.skipped, older_shown, self.hidden_ids.len() as i64);
+        report.files = files;
+        report.warnings.extend(extra_warnings.iter().cloned());
+        report
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 fn list(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -48,20 +200,18 @@ fn import_into(c: &mut Connection, root: &Path) -> Result<ImportSummary> {
     let tx = c.transaction()?;
     let mut scanned = 0;
     for file in files {
-        let rows = match parse::parse(&file) {
+        let parsed = match parse::parse(&file) {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(format!("{}: {e}", file.display()));
                 continue;
             }
         };
+        warnings.extend(parsed.warnings);
         scanned += 1;
-        for s in rows {
+        for s in parsed.rows {
             let r = &s.round;
-            let quality = (i64::from(r.has_end) << 52)
-                + (i64::from(r.complete) << 51)
-                + (i64::from(r.own.id != 0) << 50)
-                + (r.replay.end - r.replay.start) as i64;
+            let quality = round_quality(r);
             tx.execute(
                 "INSERT INTO rounds VALUES(?1,?2,?3,?4) ON CONFLICT(id,version) DO UPDATE SET quality=excluded.quality,data=excluded.data WHERE excluded.quality>=rounds.quality",
                 params![r.id, RULE_VERSION, quality, serde_json::to_string(&s)?],
@@ -98,37 +248,11 @@ pub fn load(db: impl AsRef<Path>) -> Result<Report> {
 const MIN_FALLBACK_VERSION: i32 = 5;
 
 fn read(c: &Connection) -> Result<Report> {
-    #[cfg(test)]
-    READ_CALLS.with(|n| n.set(n.get() + 1));
-    let mut query = c.prepare(
-        "SELECT version, data FROM rounds r \
-         WHERE version = (SELECT max(version) FROM rounds \
-                          WHERE id = r.id AND version BETWEEN ?1 AND ?2)",
-    )?;
-    let mut rows = vec![];
-    let mut skipped = 0usize;
-    let mut older_shown = 0usize;
-    for row in query.query_map(params![MIN_FALLBACK_VERSION, RULE_VERSION], |r| {
-        Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))
-    })? {
-        match row
-            .ok()
-            .and_then(|(ver, s)| serde_json::from_str::<Stored>(&s).ok().map(|st| (ver, st)))
-        {
-            Some((ver, mut stored)) => {
-                if stored.round.rules.0 == 0 {
-                    stored.round.rules = (ver, 0);
-                } else if stored.round.rules.0 != ver {
-                    stored.round.rules.0 = ver;
-                }
-                if ver < RULE_VERSION {
-                    older_shown += 1;
-                }
-                rows.push(stored);
-            }
-            None => skipped += 1,
-        }
-    }
+    let cache = HistoryCache::load_conn(c)?;
+    Ok(cache.build_report(0, &[]))
+}
+
+fn assemble_report(mut rows: Vec<Stored>, skipped: usize, older_shown: usize, hidden: i64) -> Report {
     rows.sort_by_key(|r| r.start);
     let mut matches: Vec<Match> = vec![];
     let mut previous = (0, 0);
@@ -163,13 +287,23 @@ fn read(c: &Connection) -> Result<Report> {
     for m in &mut matches {
         let first = &m.rounds[0];
         if m.bracket == "Shuffle" {
-            m.complete = m.rounds.len() == 6
-                && m.rounds.last().unwrap().has_end
-                && m.rounds
-                    .iter()
-                    .all(|r| matches!(r.result, Outcome::Win | Outcome::Loss));
+            let all_recorded = m.rounds.len() == 6 && m.rounds.last().is_some_and(|r| r.has_end);
+            let all_decided = m
+                .rounds
+                .iter()
+                .all(|r| matches!(r.result, Outcome::Win | Outcome::Loss));
+            m.complete = all_recorded && all_decided;
             let wins = m.rounds.iter().filter(|r| r.result == Outcome::Win).count();
-            m.reason = format!("{} of 6 rounds recorded, {wins} won.", m.rounds.len());
+            let decided = m
+                .rounds
+                .iter()
+                .filter(|r| matches!(r.result, Outcome::Win | Outcome::Loss))
+                .count();
+            m.reason = if all_recorded && !all_decided {
+                format!("6 of 6 rounds recorded ({decided} decided, {wins} won).")
+            } else {
+                format!("{} of 6 rounds recorded, {wins} won.", m.rounds.len())
+            };
             if m.complete {
                 m.result = match wins.cmp(&3) {
                     std::cmp::Ordering::Equal => Outcome::Draw,
@@ -212,21 +346,19 @@ fn read(c: &Connection) -> Result<Report> {
         let word = if skipped == 1 { "row" } else { "rows" };
         warnings.push(format!("Skipped {skipped} unreadable database {word}."));
     }
+    let verified_list = VERIFIED_BUILDS.join(", ");
     for r in matches.iter().flat_map(|m| &m.rounds) {
         if r.own.id == 0 {
             warnings.push(format!("{} {} lacks local COMBATANT_INFO or player identity. Check advanced combat logging.",r.date,r.map));
         }
         let mut disabled = vec![];
-        if r.replay.build != SUPPORTED_BUILD {
+        if !is_verified_build(&r.replay.build) {
             disabled.push(format!(
-                "Cooldown readiness and possible kicks require {SUPPORTED_BUILD}"
+                "Cooldown readiness and possible kicks require {verified_list}"
             ));
         }
-        if r.replay.build != death::supported_build() {
-            disabled.push(format!(
-                "D1–D3 death findings require {}",
-                death::supported_build()
-            ));
+        if !death::is_supported_build(&r.replay.build) {
+            disabled.push(format!("D1–D3 death findings require {verified_list}"));
         }
         if !disabled.is_empty() {
             let build = if r.replay.build.is_empty() {
@@ -247,23 +379,17 @@ fn read(c: &Connection) -> Result<Report> {
             "{older_shown} older rounds are shown with older rules and need source logs to recompute."
         ));
     }
-    let hidden: i64 = c.query_row(
-        "SELECT count(DISTINCT id) FROM rounds \
-         WHERE id NOT IN (SELECT id FROM rounds WHERE version BETWEEN ?1 AND ?2)",
-        params![MIN_FALLBACK_VERSION, RULE_VERSION],
-        |r| r.get(0),
-    )?;
     if hidden > 0 {
         warnings.push(format!(
             "{hidden} older rounds need source logs to recompute."
         ));
     }
-    Ok(Report {
+    Report {
         matches,
         records,
         warnings,
         ..Default::default()
-    })
+    }
 }
 impl Score {
     fn add(&mut self, o: Outcome) {
@@ -569,6 +695,133 @@ mod tests {
                 .any(|w| w.contains("1 older rounds need source logs to recompute.")),
             "expected hidden v2 warning: {:?}",
             loaded.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_6_verified_build_table_distinguishes_verified_and_unverified() {
+        assert!(is_verified_build("12.1.7"));
+        assert!(!is_verified_build("12.2.0"));
+        assert!(!is_verified_build("11.2.5"));
+        assert!(!is_verified_build(""));
+    }
+
+    #[test]
+    fn p1_9_six_round_shuffle_with_undecided_sixth_round_separates_recorded_from_decided() {
+        let dir = std::env::temp_dir().join(format!("nem-p1-9-shf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("coach.sqlite");
+        let log_path = dir.join("WoWCombatLog-shf.txt");
+
+        let mut log = String::from(
+            "12/1/2026 01:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n",
+        );
+        let allies = [[1, 2], [1, 3], [2, 4], [3, 5], [4, 5], [1, 5]];
+        for (n, al) in allies.iter().enumerate() {
+            let min = n + 1;
+            log += &format!(
+                "12/1/2026 01:{min:02}:00.000-8  ARENA_MATCH_START,1505,42,Rated Solo Shuffle,1\r\n"
+            );
+            for (i, spec_id) in [254, 260, 264, 264, 103, 267].iter().enumerate() {
+                let team = u8::from(i != 0 && !al.contains(&i));
+                log += &format!(
+                    "12/1/2026 01:{min:02}:00.000-8  COMBATANT_INFO,Player-{i},{team},{}{spec_id},[],(),[]\r\n",
+                    "0,".repeat(22)
+                );
+            }
+            log += &format!(
+                "12/1/2026 01:{min:02}:01.000-8  SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,0000,nil,0,0,1,\"x\",1\r\n"
+            );
+            if n < 5 {
+                let enemy = (1..6).find(|i| !al.contains(i)).unwrap();
+                log += &format!(
+                    "12/1/2026 01:{min:02}:30.000-8  UNIT_DIED,0,nil,0,0,Player-{enemy},\"P{enemy}\",0x548,0,0\r\n"
+                );
+            } else {
+                // 6th round ends via ARENA_MATCH_END without any player death.
+                log += &format!(
+                    "12/1/2026 01:{min:02}:30.000-8  ARENA_MATCH_END,0,360,0,0\r\n"
+                );
+            }
+        }
+        std::fs::write(&log_path, &log).unwrap();
+        let report = import(&log_path, &db).unwrap();
+        assert_eq!(report.matches.len(), 1);
+        let m = &report.matches[0];
+        assert_eq!(m.rounds.len(), 6);
+        assert!(m.rounds[5].has_end);
+        assert!(m.rounds[5].complete);
+        assert_eq!(m.rounds[5].result, Outcome::Unknown);
+        assert!(!m.complete, "lobby outcome is undecided when 6th round has no death");
+        assert!(
+            m.reason.contains("6 of 6 rounds recorded") && m.reason.contains("5 decided"),
+            "reason must separate recorded vs decided: {}",
+            m.reason
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_1_and_p2_2_incremental_cache_matches_full_import_without_rereading_db() {
+        let dir = std::env::temp_dir().join(format!("nem-p2-1-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("WoWCombatLog-live.txt");
+        let db_inc = dir.join("inc.sqlite");
+        let db_full = dir.join("full.sqlite");
+
+        let chunk1 = sample_log(1);
+        let chunk2 = "12/1/2026 02:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+                      12/1/2026 02:00:10.000-8  SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,0000,nil,0,0,1,\"x\",1\r\n";
+        let chunk3 = "12/1/2026 02:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n";
+
+        std::fs::write(&log_path, &chunk1).unwrap();
+        let mut cache = HistoryCache::default();
+        let before_reads = READ_CALLS.with(std::cell::Cell::get);
+
+        let r1 = cache.import_file(&db_inc, &log_path, 0, "").unwrap();
+        assert_eq!(r1.resume_offset, chunk1.len() as u64);
+        assert_eq!(r1.resume_build, "12.1.7");
+
+        // Append in-progress round 2: resume_offset must stay BEFORE round 2 start.
+        let mut full_text = format!("{chunk1}{chunk2}");
+        std::fs::write(&log_path, &full_text).unwrap();
+        let r2 = cache
+            .import_file(&db_inc, &log_path, r1.resume_offset, &r1.resume_build)
+            .unwrap();
+        assert_eq!(
+            r2.resume_offset,
+            chunk1.len() as u64,
+            "open segment must not advance resume_offset past its start"
+        );
+        assert_eq!(cache.build_report(1, &[]).matches.len(), 2);
+
+        // Append round 2 end: resume_offset advances to EOF and round 2 completes.
+        full_text.push_str(chunk3);
+        std::fs::write(&log_path, &full_text).unwrap();
+        let r3 = cache
+            .import_file(&db_inc, &log_path, r2.resume_offset, &r2.resume_build)
+            .unwrap();
+        assert_eq!(r3.resume_offset, full_text.len() as u64);
+        assert_eq!(r3.resume_build, "12.1.7");
+
+        // P2-2: zero SQLite full reads occurred during incremental updates.
+        assert_eq!(
+            READ_CALLS.with(std::cell::Cell::get),
+            before_reads,
+            "HistoryCache::import_file + build_report must not re-read SQLite"
+        );
+
+        let inc_report = cache.build_report(1, &[]);
+        let full_report = import(&log_path, &db_full).unwrap();
+        assert_eq!(
+            serde_json::to_string(&inc_report.matches).unwrap(),
+            serde_json::to_string(&full_report.matches).unwrap(),
+            "incremental HistoryCache report must match full re-parse identically"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,7 +1,7 @@
 //! Evidence for death review. No actor identifiers leave the current segment.
 use super::*;
 use classes::{DamageKind, DeathSave};
-use parse::{Event, Player, Segment};
+use parse::{Event, EventKind, Player, Segment, UnitId};
 
 /// Highest severity first. D1 is immunity, D2 personal mitigation, D3 an ally save.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,8 +39,8 @@ pub struct DeathFinding {
 const REACTION: u32 = 750;
 const POSITION_AGE: u32 = 1500;
 
-pub(crate) fn who(s: &Segment, id: &str) -> Participant {
-    let p = &s.players[id];
+pub(crate) fn who(s: &Segment, id: UnitId) -> Participant {
+    let p = &s.players[&id];
     let side = if id == s.me {
         Side::Owner
     } else if p.team == s.players[&s.me].team {
@@ -48,11 +48,11 @@ pub(crate) fn who(s: &Segment, id: &str) -> Participant {
     } else {
         Side::Enemy
     };
+    let my_guid = s.guids.resolve(id);
     let slot = 1 + s
         .players
         .iter()
-        .take_while(|(k, _)| k.as_str() != id)
-        .filter(|(_, q)| q.team == p.team)
+        .filter(|&(&k, q)| q.team == p.team && s.guids.resolve(k) < my_guid)
         .count();
     Participant {
         side,
@@ -61,7 +61,7 @@ pub(crate) fn who(s: &Segment, id: &str) -> Participant {
     }
 }
 
-fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: &str, at: u32) -> bool {
+fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: UnitId, at: u32) -> bool {
     let cd = if save.modifier != 0 && p.entries.contains(&save.modifier) {
         save.adjusted_ms
     } else {
@@ -97,10 +97,10 @@ fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: &str, at: u32) -
 
 // Include effects removed during the last reaction interval. Death cleanup can
 // erase a stun from the log just before UNIT_DIED.
-fn effects(events: &[Event], at: u32) -> BTreeMap<&str, BTreeSet<u32>> {
+fn effects(events: &[Event], at: u32) -> BTreeMap<UnitId, BTreeSet<u32>> {
     let mut active = BTreeSet::new();
     for e in events.iter().filter(|e| e.at <= at) {
-        let key = (e.dst.as_str(), e.src.as_str(), e.id);
+        let key = (e.dst, e.src, e.id);
         if e.apply() {
             active.insert(key);
         }
@@ -114,12 +114,16 @@ fn effects(events: &[Event], at: u32) -> BTreeMap<&str, BTreeSet<u32>> {
     }
     result
 }
-fn distance(events: &[Event], at: u32, actor: &str, target: &str) -> Option<f32> {
-    let position = |id: &str| {
+fn distance(events: &[Event], at: u32, actor: UnitId, target: UnitId) -> Option<f32> {
+    let position = |id: UnitId| {
         events.iter().rev().find_map(|e| {
-            let (who, x, y) = e.position.as_ref()?;
-            (who == id && e.at <= at && at - e.at <= POSITION_AGE && x.is_finite() && y.is_finite())
-                .then_some((*x, *y))
+            let (x, y) = e.position?;
+            (e.adv_unit == id
+                && e.at <= at
+                && at - e.at <= POSITION_AGE
+                && x.is_finite()
+                && y.is_finite())
+                .then_some((x, y))
         })
     };
     let (a, b) = position(actor)?;
@@ -152,13 +156,13 @@ pub(crate) fn blocked(id: u32, save: &DeathSave) -> bool {
     true
 }
 
-pub(super) fn supported_build() -> &'static str {
-    SUPPORTED_BUILD
+pub(super) fn is_supported_build(build: &str) -> bool {
+    is_verified_build(build)
 }
 
 // Some losing teams stop taking actions before every death is recorded.
 // Do not infer a concession from silence alone or from the first casualty.
-fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<&str>, events: &[Event]) -> bool {
+fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<UnitId>, events: &[Event]) -> bool {
     if s.r.bracket == "Shuffle" {
         return false;
     }
@@ -167,7 +171,7 @@ fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<&str>, events: &[Event]) 
     // context only. A lone player may still be actively fighting.
     if !dead
         .iter()
-        .any(|&id| id != death.dst && s.players[id].team == team)
+        .any(|&id| id != death.dst && s.players[&id].team == team)
     {
         return false;
     }
@@ -180,19 +184,19 @@ fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<&str>, events: &[Event]) 
         && s.r.duration_ms.saturating_sub(death.at) <= 5000
         && !events.iter().rev().any(|e| {
             e.src == death.dst
-                && (e.cast() || e.kind == "SPELL_CAST_START")
+                && (e.cast() || e.kind == EventKind::SpellCastStart)
                 && death.at.saturating_sub(e.at) < 10000
         })
 }
 
 pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
-    if s.r.replay.build != supported_build() || !s.r.complete {
+    if !is_supported_build(&s.r.replay.build) || !s.r.complete {
         return vec![];
     }
     let mut rows = vec![];
     let mut dead = BTreeSet::new();
     for (index, death) in s.events.iter().enumerate().filter(|(_, e)| e.player_death) {
-        let victim = death.dst.as_str();
+        let victim = death.dst;
         if !dead.insert(victim) {
             continue;
         }
@@ -232,7 +236,7 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
         }
         let effects = effects(events, at);
         let empty = BTreeSet::new();
-        let on_target = effects.get(victim).unwrap_or(&empty);
+        let on_target = effects.get(&victim).unwrap_or(&empty);
         if on_target.iter().any(|id| classes::is_untargetable(*id)) {
             continue;
         }
@@ -241,14 +245,14 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                 .iter()
                 .any(|d| d.rule == DeathRule::D3 && d.matches_aura(*id) && d.relevant(hit))
         });
-        for (actor, p) in &s.players {
+        for (&actor, p) in &s.players {
             let external = actor != victim;
-            if p.team != s.players[victim].team
-                || (external && (dead.contains(actor.as_str()) || protected))
+            if p.team != s.players[&victim].team
+                || (external && (dead.contains(&actor) || protected))
             {
                 continue;
             }
-            let on_actor = effects.get(actor.as_str()).unwrap_or(&empty);
+            let on_actor = effects.get(&actor).unwrap_or(&empty);
             for save in classes::all_death_saves() {
                 let rule = save.rule;
                 if (rule == DeathRule::D3) != external
@@ -272,7 +276,7 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                     }
                 }
                 let target = if save.kind == DamageKind::Redirect {
-                    hit.src.as_str()
+                    hit.src
                 } else {
                     victim
                 };

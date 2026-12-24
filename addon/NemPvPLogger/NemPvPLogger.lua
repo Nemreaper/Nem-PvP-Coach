@@ -1,6 +1,7 @@
 -- luacheck: read globals C_CVar C_PvP C_Timer CreateFrame Enum GetBattlefieldStatus GetMaxBattlefieldID
 -- luacheck: read globals GetNumArenaOpponentSpecs GetNumGroupMembers hooksecurefunc InCombatLockdown
 -- luacheck: read globals IsInInstance LoggingCombat
+-- luacheck: globals NemPvPLoggerOwned
 local _, ns = ...
 
 local DEFAULT_CONFIG = {
@@ -22,14 +23,25 @@ end
 
 local STOP_RETRY_DELAY = 2.5
 local STOP_RETRY_MAX_ATTEMPTS = 6
+local START_RETRY_DELAY = 2.0
+local START_RETRY_MAX_ATTEMPTS = 5
 
 local nemStarted = false
 local inSelfCall = false
 local stopRetryGen = 0
 local stopRetriesRemaining = 0
 local stopRetryScheduled = false
+local startRetryGen = 0
+local startRetriesRemaining = 0
+local startRetryScheduled = false
+local manuallyStoppedInInstance = false
 local pendingACL = false
 local bgMatchActive = false
+
+local function setOwned(val)
+    nemStarted = val and true or false
+    NemPvPLoggerOwned = nemStarted
+end
 
 local function callLoggingCombat(...)
     if not LoggingCombat then
@@ -54,11 +66,24 @@ local function cancelStopRetries()
     stopRetryScheduled = false
 end
 
+local function cancelStartRetries()
+    startRetryGen = startRetryGen + 1
+    startRetriesRemaining = 0
+    startRetryScheduled = false
+end
+
 if hooksecurefunc then
     hooksecurefunc("LoggingCombat", function(enable)
         if not inSelfCall and enable ~= nil then
-            nemStarted = false
+            setOwned(false)
             cancelStopRetries()
+            cancelStartRetries()
+            if enable == false then
+                local inInstance, instanceType = IsInInstance()
+                if inInstance and (instanceType == "arena" or instanceType == "pvp") then
+                    manuallyStoppedInInstance = true
+                end
+            end
         end
     end)
 end
@@ -208,13 +233,13 @@ local function scheduleNextStopRetry(gen)
             return
         end
         if queryLogging() == false then
-            nemStarted = false
+            setOwned(false)
             cancelStopRetries()
             return
         end
         local stopped = callLoggingCombat(false)
         if stopped == false or queryLogging() == false then
-            nemStarted = false
+            setOwned(false)
             cancelStopRetries()
             return
         end
@@ -234,12 +259,61 @@ local function beginStopRetries()
     scheduleNextStopRetry(stopRetryGen)
 end
 
+local function scheduleNextStartRetry(gen)
+    if startRetryScheduled or startRetriesRemaining <= 0 then
+        return
+    end
+    if not (C_Timer and C_Timer.After) then
+        return
+    end
+    startRetryScheduled = true
+    C_Timer.After(START_RETRY_DELAY, function()
+        if gen ~= startRetryGen then
+            return
+        end
+        startRetryScheduled = false
+        if manuallyStoppedInInstance then
+            cancelStartRetries()
+            return
+        end
+        local mode = detectPvPMode()
+        if mode == "none" or mode == "pending" or not getConfigValue(mode) then
+            cancelStartRetries()
+            return
+        end
+        if queryLogging() == true then
+            cancelStartRetries()
+            return
+        end
+        local started = callLoggingCombat(true)
+        if started == true or queryLogging() == true then
+            setOwned(true)
+            cancelStartRetries()
+            return
+        end
+        startRetriesRemaining = startRetriesRemaining - 1
+        if startRetriesRemaining > 0 then
+            scheduleNextStartRetry(gen)
+        end
+    end)
+end
+
+local function beginStartRetries()
+    if startRetryScheduled then
+        return
+    end
+    startRetryGen = startRetryGen + 1
+    startRetriesRemaining = START_RETRY_MAX_ATTEMPTS
+    scheduleNextStartRetry(startRetryGen)
+end
+
 local function evaluate()
     local mode = detectPvPMode()
 
     if mode == "pending" then
+        cancelStartRetries()
         if nemStarted and queryLogging() == false then
-            nemStarted = false
+            setOwned(false)
             cancelStopRetries()
         end
         return
@@ -248,30 +322,43 @@ local function evaluate()
     if mode ~= "none" and getConfigValue(mode) then
         cancelStopRetries()
         ensureAdvancedCombatLogging()
+        if manuallyStoppedInInstance then
+            cancelStartRetries()
+            return
+        end
 
         local current = queryLogging()
         if current == false then
-            nemStarted = false
+            setOwned(false)
             local started = callLoggingCombat(true)
-            if started == true then
-                nemStarted = true
+            if started == true or queryLogging() == true then
+                setOwned(true)
+                cancelStartRetries()
+            else
+                beginStartRetries()
             end
+        else
+            cancelStartRetries()
         end
         return
     end
 
     -- Outside PvP ("none") or inside a definitively classified disabled PvP mode.
+    cancelStartRetries()
+    if mode == "none" then
+        manuallyStoppedInInstance = false
+    end
     pendingACL = false
     if nemStarted then
         if queryLogging() == false then
-            nemStarted = false
+            setOwned(false)
             cancelStopRetries()
             return
         end
 
         local stopped = callLoggingCombat(false)
         if stopped == false or queryLogging() == false then
-            nemStarted = false
+            setOwned(false)
             cancelStopRetries()
         else
             beginStopRetries()
@@ -288,15 +375,33 @@ frame:RegisterEvent("UPDATE_BATTLEFIELD_STATUS")
 frame:RegisterEvent("GROUP_ROSTER_UPDATE")
 frame:RegisterEvent("ARENA_OPPONENT_UPDATE")
 frame:RegisterEvent("PLAYER_REGEN_ENABLED")
-frame:SetScript("OnEvent", function(_, event)
+frame:SetScript("OnEvent", function(_, event, isInitialLogin, isReloadingUi)
     if event == "PLAYER_REGEN_ENABLED" then
         if pendingACL then
             evaluate()
         end
         return
     end
-    if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+    if event == "PLAYER_ENTERING_WORLD" then
         bgMatchActive = false
+        if isReloadingUi == true then
+            if NemPvPLoggerOwned == true and queryLogging() == true then
+                setOwned(true)
+            else
+                setOwned(false)
+            end
+        else
+            manuallyStoppedInInstance = false
+            if isInitialLogin == true then
+                setOwned(false)
+            end
+        end
+    elseif event == "ZONE_CHANGED_NEW_AREA" then
+        bgMatchActive = false
+        local inInstance, instanceType = IsInInstance()
+        if not inInstance or (instanceType ~= "arena" and instanceType ~= "pvp") then
+            manuallyStoppedInInstance = false
+        end
     elseif event == "PVP_MATCH_ACTIVE" then
         local inInstance, instanceType = IsInInstance()
         if inInstance and instanceType == "pvp" then

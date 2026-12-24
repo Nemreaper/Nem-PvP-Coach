@@ -20,7 +20,7 @@
 use super::*;
 use classes::{DamageKind, SpellCategory};
 use ledger::{DispelType, DrCategory, Ledger, dr_meta, find_dispel_spell, resolve_owner};
-use parse::Segment;
+use parse::{EventKind, Segment, UnitId};
 
 const BREAK_MIN_REMAINING_MS: u32 = 2_000;
 const BREAK_REACTION_GRACE_MS: u32 = 250;
@@ -193,8 +193,8 @@ fn is_reflect_hardcast(spell_id: u32) -> bool {
     REFLECT_HARDCASTS.contains(&spell_id)
 }
 
-fn is_enemy_player(s: &Segment, guid: &str, owner_team: u32) -> bool {
-    s.players.get(guid).is_some_and(|p| p.team != owner_team)
+fn is_enemy_player(s: &Segment, unit: UnitId, owner_team: u32) -> bool {
+    s.players.get(&unit).is_some_and(|p| p.team != owner_team)
 }
 
 pub(crate) fn detect(
@@ -204,7 +204,7 @@ pub(crate) fn detect(
     end_ms: u32,
     death_findings: &[DeathFinding],
 ) -> Vec<Slip> {
-    if s.r.replay.build != SUPPORTED_BUILD {
+    if !is_verified_build(&s.r.replay.build) {
         return Vec::new();
     }
     let Some(me) = s.players.get(&s.me) else {
@@ -271,7 +271,7 @@ fn longest_ready_gap(
     cd_ms: u32,
     charges: u32,
     ledger: &Ledger,
-    me: &str,
+    me: UnitId,
 ) -> Option<(u32, u32)> {
     if end_ms <= start_ms || cd_ms == 0 || charges == 0 {
         return None;
@@ -322,12 +322,12 @@ fn disjoint_schools(a: DamageKind, b: DamageKind) -> bool {
 /// R4 (`ctl.walled`): owner cast a single-target control spell into a DR-immune enemy
 /// when the `IMMUNE` miss event, the 20 s DR ledger, and the absence of immunity auras all agree.
 fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for (ev_idx, e) in s.events.iter().enumerate() {
-        if e.kind != "SPELL_MISSED" || e.extra != "IMMUNE" {
+        if e.kind != EventKind::SpellMissed || e.extra != "IMMUNE" {
             continue;
         }
-        if resolve_owner(s, &e.src) != s.me || !is_enemy_player(s, &e.dst, owner_team) {
+        if resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
         // Garrote - Silence (1330) is an automatic side effect of Assassination's rotational bleed.
@@ -346,13 +346,13 @@ fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         if step < 2 || contradicted {
             continue;
         }
-        if ledger.has_control_immunity(&e.dst, e.at, e.school) {
+        if ledger.has_control_immunity(e.dst, e.at, e.school) {
             continue;
         }
-        if !seen.insert((e.at / 250, e.id, e.dst.as_str())) {
+        if !seen.insert((e.at / 250, e.id, e.dst)) {
             continue;
         }
-        let target = death::who(s, &e.dst);
+        let target = death::who(s, e.dst);
         let target_label = target.spec.label();
         out.push(Slip {
             rule: "ctl.walled".into(),
@@ -378,11 +378,11 @@ fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
 /// R5 (`ctl.wakeup`): owner broke a teammate's breakable non-root control with >= 2 s left,
 /// using a spell cast after the control landed, on a non-focus target that did not die within 3 s.
 fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for b in &ledger.breaks {
         if b.breaker_owner != s.me
             || b.cc_caster == s.me
-            || !is_enemy_player(s, &b.target, owner_team)
+            || !is_enemy_player(s, b.target, owner_team)
         {
             continue;
         }
@@ -419,8 +419,8 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         }
         // Suppress periodic damage ticks (DoTs) or casts/auras started before the control landed.
         let is_periodic_tick = s.events.iter().any(|e| {
-            e.kind == "SPELL_PERIODIC_DAMAGE"
-                && resolve_owner(s, &e.src) == s.me
+            e.kind == EventKind::SpellPeriodicDamage
+                && resolve_owner(s, e.src) == s.me
                 && e.dst == b.target
                 && e.id == b.breaker_spell_id
                 && e.at.abs_diff(b.at_ms) <= 50
@@ -433,8 +433,8 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         let actionable_after = b.cc_start_ms.saturating_add(BREAK_REACTION_GRACE_MS);
         let cast_after = if b.breaker_spell_id == 0 {
             s.events.iter().any(|e| {
-                e.kind == "SWING_DAMAGE"
-                    && resolve_owner(s, &e.src) == s.me
+                e.kind == EventKind::SwingDamage
+                    && resolve_owner(s, e.src) == s.me
                     && e.dst == b.target
                     && e.at >= actionable_after
                     && e.at <= b.at_ms
@@ -442,7 +442,7 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         } else {
             s.events.iter().any(|e| {
                 e.cast()
-                    && resolve_owner(s, &e.src) == s.me
+                    && resolve_owner(s, e.src) == s.me
                     && (e.id == b.breaker_spell_id
                         || (!b.breaker_spell_name.is_empty() && e.name == b.breaker_spell_name))
                     && e.at >= actionable_after
@@ -454,32 +454,32 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         }
         // Suppress if the target was already the team's main damage focus in the prior 3 s.
         let focus_start = b.at_ms.saturating_sub(BREAK_FOCUS_WINDOW_MS);
-        let mut dmg_by_enemy: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut dmg_by_enemy: BTreeMap<UnitId, u64> = BTreeMap::new();
         for e in &s.events {
             if e.at < focus_start || e.at >= b.at_ms {
                 continue;
             }
             let Some(dmg) = e.damage else { continue };
-            if dmg == 0 || !is_enemy_player(s, &e.dst, owner_team) {
+            if dmg == 0 || !is_enemy_player(s, e.dst, owner_team) {
                 continue;
             }
-            let src_owner = resolve_owner(s, &e.src);
+            let src_owner = resolve_owner(s, e.src);
             if s.players
-                .get(src_owner)
+                .get(&src_owner)
                 .is_some_and(|p| p.team == owner_team)
             {
-                *dmg_by_enemy.entry(e.dst.as_str()).or_default() += dmg;
+                *dmg_by_enemy.entry(e.dst).or_default() += dmg;
             }
         }
-        let target_dmg = dmg_by_enemy.get(b.target.as_str()).copied().unwrap_or(0);
+        let target_dmg = dmg_by_enemy.get(&b.target).copied().unwrap_or(0);
         let max_enemy_dmg = dmg_by_enemy.values().copied().max().unwrap_or(0);
         if target_dmg > 0 && target_dmg == max_enemy_dmg {
             continue;
         }
-        if !seen.insert((b.cc_start_ms, b.cc_spell_id, b.target.as_str())) {
+        if !seen.insert((b.cc_start_ms, b.cc_spell_id, b.target)) {
             continue;
         }
-        let target = death::who(s, &b.target);
+        let target = death::who(s, b.target);
         let target_label = target.spec.label();
         let breaker = if b.breaker_spell_name.is_empty() {
             "attack"
@@ -509,12 +509,12 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
 /// R9 (`brst.sealed`): owner cast a targeted offensive cooldown (>= 30 s) into a target
 /// protected by a school-matching damage immunity that had been up for >= 750 ms.
 fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for e in &s.events {
-        if !e.cast() || resolve_owner(s, &e.src) != s.me {
+        if !e.cast() || resolve_owner(s, e.src) != s.me {
             continue;
         }
-        if !is_enemy_player(s, &e.dst, owner_team) {
+        if !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
         let Some(spell) = classes::find_spell_by_cast(e.id) else {
@@ -523,17 +523,17 @@ fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         if spell.category != SpellCategory::Offense || spell.cd_ms < OFFENSE_MIN_CD_MS {
             continue;
         }
-        let Some(imm) = ledger.active_damage_immunity(&e.dst, e.at, e.school) else {
+        let Some(imm) = ledger.active_damage_immunity(e.dst, e.at, e.school) else {
             continue;
         };
         let up_ms = e.at.saturating_sub(imm.start_ms);
         if up_ms < IMMUNITY_MIN_UP_MS {
             continue;
         }
-        if !seen.insert((e.at / 250, spell.id, e.dst.as_str())) {
+        if !seen.insert((e.at / 250, spell.id, e.dst)) {
             continue;
         }
-        let target = death::who(s, &e.dst);
+        let target = death::who(s, e.dst);
         let target_label = target.spec.label();
         out.push(Slip {
             rule: "brst.sealed".into(),
@@ -557,28 +557,30 @@ fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
 /// R10 (`brst.bounce`): owner's whitelisted hard-cast spell was reflected by a reflection aura
 /// that had already been active for >= 500 ms.
 fn detect_bounce(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for e in &s.events {
-        if !matches!(e.kind.as_str(), "SPELL_MISSED" | "RANGE_MISSED") || e.extra != "REFLECT" {
+        if !matches!(e.kind, EventKind::SpellMissed | EventKind::RangeMissed)
+            || e.extra != "REFLECT"
+        {
             continue;
         }
-        if resolve_owner(s, &e.src) != s.me || !is_enemy_player(s, &e.dst, owner_team) {
+        if resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
         if !is_reflect_hardcast(e.id) {
             continue;
         }
-        let Some(refl) = ledger.active_or_recent_reflect(&e.dst, e.at) else {
+        let Some(refl) = ledger.active_or_recent_reflect(e.dst, e.at) else {
             continue;
         };
         let up_ms = e.at.saturating_sub(refl.start_ms);
         if up_ms < REFLECT_MIN_UP_MS {
             continue;
         }
-        if !seen.insert((e.at / 250, e.id, e.dst.as_str())) {
+        if !seen.insert((e.at / 250, e.id, e.dst)) {
             continue;
         }
-        let target = death::who(s, &e.dst);
+        let target = death::who(s, e.dst);
         let target_label = target.spec.label();
         out.push(Slip {
             rule: "brst.bounce".into(),
@@ -604,9 +606,9 @@ fn detect_bounce(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
 /// R4b (`ctl.stacked`): owner stacked a same-DR control onto an unbroken non-root control
 /// with >= 1.5 s expected time left, guarding against <= 400 ms teammate timing races.
 fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for ov in &ledger.overlaps {
-        if ov.new_caster != s.me || !is_enemy_player(s, &ov.target, owner_team) {
+        if ov.new_caster != s.me || !is_enemy_player(s, ov.target, owner_team) {
             continue;
         }
         if ov.new_spell_id == 1330 || in_tail(ov.at_ms, s.r.duration_ms) {
@@ -618,7 +620,7 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
                 iv.caster == s.me
                     && iv.spell_id == ov.new_spell_id
                     && iv.target != ov.target
-                    && is_enemy_player(s, &iv.target, owner_team)
+                    && is_enemy_player(s, iv.target, owner_team)
                     && iv.start_ms.abs_diff(ov.at_ms) <= 250
                     && !ledger.overlaps.iter().any(|o2| {
                         o2.target == iv.target
@@ -630,10 +632,10 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
                 continue;
             }
         }
-        if !seen.insert((ov.at_ms / 250, ov.new_spell_id, ov.target.as_str())) {
+        if !seen.insert((ov.at_ms / 250, ov.new_spell_id, ov.target)) {
             continue;
         }
-        let target = death::who(s, &ov.target);
+        let target = death::who(s, ov.target);
         let target_label = target.spec.label();
         let impact = if s.r.bracket == "Shuffle" {
             MistakeImpact::Opportunity
@@ -685,19 +687,20 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
             continue;
         };
 
-        let living_allies: Vec<(&String, &parse::Player)> = s
+        let living_allies: Vec<(UnitId, &parse::Player)> = s
             .players
             .iter()
-            .filter(|(guid, p)| p.team == owner_team && ledger.alive_at(guid, e.at))
+            .filter(|&(&uid, p)| p.team == owner_team && ledger.alive_at(uid, e.at))
+            .map(|(&uid, p)| (uid, p))
             .collect();
         if living_allies.is_empty() {
             continue;
         }
 
         // Fail-closed: every living teammate must have a fresh (<= 2 s) health sample >= 80%.
-        let all_healthy_and_fresh = living_allies.iter().all(|(guid, _)| {
+        let all_healthy_and_fresh = living_allies.iter().all(|&(uid, _)| {
             ledger
-                .health_at(guid, e.at, HEALTH_FRESH_MS)
+                .health_at(uid, e.at, HEALTH_FRESH_MS)
                 .is_some_and(|(_, cur, max)| u64::from(cur) * 100 >= u64::from(max) * 80)
         });
         if !all_healthy_and_fresh {
@@ -705,10 +708,10 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
         }
 
         // Require any other friendly healer to be free at the trinket moment.
-        let other_healer_cced = living_allies.iter().any(|(guid, p)| {
-            guid.as_str() != s.me
+        let other_healer_cced = living_allies.iter().any(|&(uid, p)| {
+            uid != s.me
                 && classes::is_healer_spec(p.spec)
-                && ledger.is_hard_controlled(guid, e.at)
+                && ledger.is_hard_controlled(uid, e.at)
         });
         if other_healer_cced {
             continue;
@@ -730,9 +733,9 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
         }
 
         // Suppress if any teammate drops below 50% within 4 s after the trinket.
-        let drop_soon = living_allies.iter().any(|(guid, _)| {
+        let drop_soon = living_allies.iter().any(|&(uid, _)| {
             ledger
-                .min_health_pct_in(guid, e.at, e.at.saturating_add(4_000))
+                .min_health_pct_in(uid, e.at, e.at.saturating_add(4_000))
                 .is_some_and(|pct| pct < 50)
         });
         if drop_soon {
@@ -772,7 +775,7 @@ fn detect_dispels(
         cast_times: Vec<u32>,
         busy: Vec<(u32, u32)>,
     }
-    let same_build = s.r.replay.build == SUPPORTED_BUILD;
+    let same_build = is_verified_build(&s.r.replay.build);
     let mut owner_dispels: Vec<OwnerDispel> = Vec::new();
     for spell in classes::spells_for_spec(me.spec) {
         let Some(ddef) = find_dispel_spell(spell.id) else {
@@ -809,7 +812,7 @@ fn detect_dispels(
     } else {
         MistakeImpact::Opportunity
     };
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
 
     for iv in &ledger.control_intervals {
         if iv.target == s.me
@@ -842,18 +845,20 @@ fn detect_dispels(
         };
         // Suppress if the dispel removes magic and target has Unstable Affliction or Vampiric Touch.
         if (meta.dispel == DispelType::Magic || ddef.removes_magic)
-            && ledger.has_dispel_punish(&iv.target, iv.start_ms, iv.end_ms)
+            && ledger.has_dispel_punish(iv.target, iv.start_ms, iv.end_ms)
         {
             continue;
         }
-        // Suppress if owner logged a line-of-sight failure during the control window.
-        if ledger.has_los_failure(iv.start_ms, iv.end_ms) {
+        // Suppress if owner logged a line-of-sight failure or attempted this dispel spell (any locale).
+        if ledger.has_los_failure(iv.start_ms, iv.end_ms)
+            || ledger.has_failed_cast_matching(|id| spell.matches_cast(id), iv.start_ms, iv.end_ms)
+        {
             continue;
         }
         let mid = iv.start_ms + (iv.end_ms.saturating_sub(iv.start_ms)) / 2;
         if ledger
-            .distance_at(&s.me, &iv.target, mid, POSITION_FRESH_MS)
-            .or_else(|| ledger.distance_at(&s.me, &iv.target, iv.start_ms, POSITION_FRESH_MS))
+            .distance_at(s.me, iv.target, mid, POSITION_FRESH_MS)
+            .or_else(|| ledger.distance_at(s.me, iv.target, iv.start_ms, POSITION_FRESH_MS))
             .is_some_and(|d| d > RANGE_40_YD)
         {
             continue;
@@ -872,7 +877,7 @@ fn detect_dispels(
                 continue;
             }
             if ledger
-                .distance_at(&s.me, &iv.target, disp.at_ms, POSITION_FRESH_MS)
+                .distance_at(s.me, iv.target, disp.at_ms, POSITION_FRESH_MS)
                 .is_some_and(|d| d > RANGE_40_YD)
             {
                 continue;
@@ -885,14 +890,14 @@ fn detect_dispels(
                 .collect();
             let prior_busy = cooldown_busy_windows(&prior_times, cd_ms, charges);
             let (actionable, _) =
-                ledger.actionable_ms_in(&s.me, iv.start_ms, disp.at_ms, &prior_busy);
+                ledger.actionable_ms_in(s.me, iv.start_ms, disp.at_ms, &prior_busy);
             if actionable < 2_500 {
                 continue;
             }
-            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target.as_str())) {
+            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target)) {
                 continue;
             }
-            let target = death::who(s, &iv.target);
+            let target = death::who(s, iv.target);
             let target_label = target.spec.label();
             out.push(Slip {
                 rule: "clr.slow".into(),
@@ -928,14 +933,14 @@ fn detect_dispels(
                 continue;
             }
             let (actionable_ms, max_contig) =
-                ledger.actionable_ms_in(&s.me, iv.start_ms, iv.end_ms, busy);
+                ledger.actionable_ms_in(s.me, iv.start_ms, iv.end_ms, busy);
             if max_contig < 1_500 {
                 continue;
             }
-            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target.as_str())) {
+            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target)) {
                 continue;
             }
-            let target = death::who(s, &iv.target);
+            let target = death::who(s, iv.target);
             let target_label = target.spec.label();
             out.push(Slip {
                 rule: "clr.linger".into(),
@@ -963,28 +968,28 @@ fn detect_dispels(
 /// into Evasion or Die by the Sword after the avoidance aura had been active for >= 750 ms.
 fn detect_avoided_melee(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
     // Group avoided whitelisted physical hits by (target, avoidance window start_ms).
-    let mut hits: BTreeMap<(&str, u32), (u32, u32, usize, &str)> = BTreeMap::new();
+    let mut hits: BTreeMap<(UnitId, u32), (u32, u32, usize, &str)> = BTreeMap::new();
     for e in &s.events {
-        if !matches!(e.kind.as_str(), "SPELL_MISSED" | "RANGE_MISSED") {
+        if !matches!(e.kind, EventKind::SpellMissed | EventKind::RangeMissed) {
             continue;
         }
         if !matches!(e.extra.as_str(), "DODGE" | "PARRY") {
             continue;
         }
-        if resolve_owner(s, &e.src) != s.me || !is_enemy_player(s, &e.dst, owner_team) {
+        if resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
         if !PHYSICAL_MELEE_WHITELIST.contains(&e.id) || in_tail(e.at, s.r.duration_ms) {
             continue;
         }
-        let Some(av) = ledger.active_avoidance(&e.dst, e.at) else {
+        let Some(av) = ledger.active_avoidance(e.dst, e.at) else {
             continue;
         };
         if e.at.saturating_sub(av.start_ms) < IMMUNITY_MIN_UP_MS {
             continue;
         }
         let entry = hits
-            .entry((e.dst.as_str(), av.start_ms))
+            .entry((e.dst, av.start_ms))
             .or_insert((e.at, e.id, 0, av.name.as_str()));
         entry.2 += 1;
     }
@@ -1022,7 +1027,7 @@ fn save_cd_busy_windows(
     save: &classes::DeathSave,
     p: &parse::Player,
     events: &[parse::Event],
-    actor: &str,
+    actor: UnitId,
     until_ms: u32,
 ) -> Vec<(u32, u32)> {
     let cd = if save.modifier != 0 && p.entries.contains(&save.modifier) {
@@ -1075,14 +1080,14 @@ fn save_cd_busy_windows(
 
 /// Build aura intervals `(spell_id, start_ms, end_ms)` on `unit` up to `until_ms`.
 /// Closes on `SPELL_AURA_REMOVED` only (consistent with ledger K2).
-fn unit_aura_intervals(events: &[parse::Event], unit: &str, until_ms: u32) -> Vec<(u32, u32, u32)> {
-    let mut open: BTreeMap<(&str, u32), u32> = BTreeMap::new();
+fn unit_aura_intervals(events: &[parse::Event], unit: UnitId, until_ms: u32) -> Vec<(u32, u32, u32)> {
+    let mut open: BTreeMap<(UnitId, u32), u32> = BTreeMap::new();
     let mut out = Vec::new();
     for e in events.iter().filter(|e| e.at <= until_ms && e.dst == unit) {
-        let key = (e.src.as_str(), e.id);
+        let key = (e.src, e.id);
         if e.apply() {
             open.entry(key).or_insert(e.at);
-        } else if e.kind == "SPELL_AURA_REMOVED"
+        } else if e.kind == EventKind::SpellAuraRemoved
             && let Some(start) = open.remove(&key)
         {
             out.push((e.id, start, e.at));
@@ -1193,7 +1198,7 @@ fn detect_low_hp_save_held(
             continue;
         }
         // Suppress if an immunity, external save, or personal save aura is already active.
-        if ledger.has_any_save_aura(&s.me, ep_start, ep_end) {
+        if ledger.has_any_save_aura(s.me, ep_start, ep_end) {
             continue;
         }
         // Require real incoming enemy damage (>= 5% max HP/s) so self-damage dips stay silent.
@@ -1206,7 +1211,7 @@ fn detect_low_hp_save_held(
                     && e.at >= pressure_start
                     && e.at <= ep_end
                     && e.damage.is_some_and(|n| n > 0)
-                    && is_enemy_player(s, resolve_owner(s, &e.src), owner_team)
+                    && is_enemy_player(s, resolve_owner(s, e.src), owner_team)
             })
             .collect();
         let Some(latest_hit) = enemy_hits.last().copied() else {
@@ -1235,13 +1240,13 @@ fn detect_low_hp_save_held(
         // of continuous time where the candidate save is ready AND the owner is not blocked by CC/lockout.
         let prior_events_len = s.events.partition_point(|e| e.at <= ep_end);
         let prior_events = &s.events[..prior_events_len];
-        let owner_auras = unit_aura_intervals(prior_events, &s.me, ep_end);
+        let owner_auras = unit_aura_intervals(prior_events, s.me, ep_end);
 
         let ready_save = classes::all_death_saves()
             .iter()
             .filter(|save| save.rule == DeathRule::D2 && save.known(me) && save.relevant(latest_hit))
             .filter_map(|save| {
-                let mut blocked = save_cd_busy_windows(save, me, prior_events, &s.me, ep_end);
+                let mut blocked = save_cd_busy_windows(save, me, prior_events, s.me, ep_end);
                 for &(aura_id, a_start, a_end) in &owner_auras {
                     if classes::is_untargetable(aura_id)
                         || (save.lock != 0 && aura_id == save.lock)
@@ -1294,10 +1299,9 @@ fn detect_low_hp_save_held(
 /// target death, and active immunities).
 fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
     let enemy_team = 1 - owner_team;
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for e in &s.events {
-        if !e.cast() || resolve_owner(s, &e.src) != s.me || !is_enemy_player(s, &e.dst, owner_team)
-        {
+        if !e.cast() || resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
         let Some(&(_, aura_ids, window_ms)) = TARGETED_CONTROLS.iter().find(|(id, _, _)| *id == e.id)
@@ -1319,29 +1323,32 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
         // Suppress if enemy Grounding Totem was active or target had a control immunity / reflect.
         if ledger.has_grounding(enemy_team, e.at)
             || ledger.has_grounding(enemy_team, end_win)
-            || ledger.has_control_immunity(&e.dst, e.at, e.school)
-            || ledger.has_control_immunity(&e.dst, end_win, e.school)
-            || ledger.active_or_recent_reflect(&e.dst, e.at).is_some()
+            || ledger.has_control_immunity(e.dst, e.at, e.school)
+            || ledger.has_control_immunity(e.dst, end_win, e.school)
+            || ledger.active_or_recent_reflect(e.dst, e.at).is_some()
         {
             continue;
         }
         let start_win = e.at.saturating_sub(250);
         let landed_or_missed = s.events.iter().any(|ev| {
             let matching_id = ev.id == e.id || aura_ids.contains(&ev.id);
-            if !matching_id || resolve_owner(s, &ev.src) != s.me {
+            if !matching_id || resolve_owner(s, ev.src) != s.me {
                 return false;
             }
             if ev.at >= start_win
                 && ev.at <= end_win
                 && matches!(
-                    ev.kind.as_str(),
-                    "SPELL_AURA_APPLIED" | "SPELL_AURA_REFRESH" | "SPELL_MISSED" | "RANGE_MISSED"
+                    ev.kind,
+                    EventKind::SpellAuraApplied
+                        | EventKind::SpellAuraRefresh
+                        | EventKind::SpellMissed
+                        | EventKind::RangeMissed
                 )
             {
                 return true;
             }
             // If the aura later removed from this target, it definitely landed even if APPLIED was reordered/omitted.
-            ev.kind == "SPELL_AURA_REMOVED"
+            ev.kind == EventKind::SpellAuraRemoved
                 && ev.dst == e.dst
                 && ev.at >= e.at
                 && ev.at <= e.at.saturating_add(7_000)
@@ -1349,10 +1356,10 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
         if landed_or_missed {
             continue;
         }
-        if !seen.insert((e.at / 250, e.id, e.dst.as_str())) {
+        if !seen.insert((e.at / 250, e.id, e.dst)) {
             continue;
         }
-        let target = death::who(s, &e.dst);
+        let target = death::who(s, e.dst);
         let target_label = target.spec.label();
         out.push(Slip {
             rule: "ctl.empty".into(),
@@ -1385,15 +1392,15 @@ fn detect_sanctuary(
     if me.spec != 70 || !me.pvp.contains(&210256) {
         return;
     }
-    let sanc_casts: Vec<(u32, &str)> = s
+    let sanc_casts: Vec<(u32, UnitId)> = s
         .events
         .iter()
         .filter(|e| e.cast() && e.src == s.me && e.id == 210256)
-        .map(|e| (e.at, e.dst.as_str()))
+        .map(|e| (e.at, e.dst))
         .collect();
     let cast_times: Vec<u32> = sanc_casts.iter().map(|&(t, _)| t).collect();
     let busy = cooldown_busy_windows(&cast_times, 60_000, 1);
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
 
     for iv in &ledger.control_intervals {
         if iv.target == s.me
@@ -1411,25 +1418,27 @@ fn detect_sanctuary(
         if dr_meta(iv.spell_id).is_none_or(|m| !m.seen_1217) {
             continue;
         }
-        if ledger.has_los_failure(iv.start_ms, iv.end_ms) {
+        if ledger.has_los_failure(iv.start_ms, iv.end_ms)
+            || ledger.has_failed_cast_matching(|id| id == 210256, iv.start_ms, iv.end_ms)
+        {
             continue;
         }
         let mid = iv.start_ms + (iv.end_ms.saturating_sub(iv.start_ms)) / 2;
         if ledger
-            .distance_at(&s.me, &iv.target, mid, POSITION_FRESH_MS)
-            .or_else(|| ledger.distance_at(&s.me, &iv.target, iv.start_ms, POSITION_FRESH_MS))
+            .distance_at(s.me, iv.target, mid, POSITION_FRESH_MS)
+            .or_else(|| ledger.distance_at(s.me, iv.target, iv.start_ms, POSITION_FRESH_MS))
             .is_some_and(|d| d > RANGE_40_YD)
         {
             continue;
         }
 
-        let target = death::who(s, &iv.target);
+        let target = death::who(s, iv.target);
         let target_label = target.spec.label();
         let target_is_healer = classes::is_healer_spec(target.spec.id);
-        let any_ally_under_60 = s.players.iter().any(|(guid, p)| {
+        let any_ally_under_60 = s.players.iter().any(|(&uid, p)| {
             p.team == owner_team
                 && ledger
-                    .health_at(guid, iv.start_ms, HEALTH_FRESH_MS)
+                    .health_at(uid, iv.start_ms, HEALTH_FRESH_MS)
                     .is_some_and(|(_, cur, max)| u64::from(cur) * 100 < u64::from(max) * 60)
         });
         let impact = if target_is_healer && any_ally_under_60 {
@@ -1450,11 +1459,11 @@ fn detect_sanctuary(
                 .collect();
             let prior_busy = cooldown_busy_windows(&prior_times, 60_000, 1);
             let (actionable, _) =
-                ledger.actionable_ms_in(&s.me, iv.start_ms, cast_ms, &prior_busy);
+                ledger.actionable_ms_in(s.me, iv.start_ms, cast_ms, &prior_busy);
             if actionable < 2_000 {
                 continue;
             }
-            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target.as_str())) {
+            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target)) {
                 continue;
             }
             out.push(Slip {
@@ -1479,11 +1488,11 @@ fn detect_sanctuary(
                 continue;
             }
             let (actionable_ms, max_contig) =
-                ledger.actionable_ms_in(&s.me, iv.start_ms, iv.end_ms, &busy);
+                ledger.actionable_ms_in(s.me, iv.start_ms, iv.end_ms, &busy);
             if max_contig < 1_500 {
                 continue;
             }
-            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target.as_str())) {
+            if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target)) {
                 continue;
             }
             out.push(Slip {
@@ -1523,7 +1532,7 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
         })
         .collect();
 
-    let mut seen: BTreeSet<(u32, u32, &str)> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
     for (i, first) in major.iter().enumerate() {
         for second in major.iter().skip(i + 1) {
             if second.target != first.target || second.save_id == first.save_id {
@@ -1564,7 +1573,7 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
             }
             // Fail-closed health guard: require fresh sample >= 40% HP at second save start.
             let healthy = ledger
-                .health_at(&second.target, second.start_ms, HEALTH_FRESH_MS)
+                .health_at(second.target, second.start_ms, HEALTH_FRESH_MS)
                 .is_some_and(|(_, cur, max)| u64::from(cur) * 100 >= u64::from(max) * 40);
             if !healthy {
                 continue;
@@ -1581,10 +1590,10 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
                     continue;
                 }
             }
-            if !seen.insert((second.start_ms / 250, second.save_id, second.target.as_str())) {
+            if !seen.insert((second.start_ms / 250, second.save_id, second.target)) {
                 continue;
             }
-            let target = death::who(s, &second.target);
+            let target = death::who(s, second.target);
             let target_label = if second.target == s.me {
                 "you".to_string()
             } else {
@@ -1650,7 +1659,7 @@ fn detect_shelved_cd(
                 e.cast()
                     && e.at <= end_ms
                     && (e.src == s.me
-                        || (spell.include_pet_casts && resolve_owner(s, &e.src) == s.me))
+                        || (spell.include_pet_casts && resolve_owner(s, e.src) == s.me))
                     && spell.matches_cast(e.id)
             })
             .map(|e| e.at)
@@ -1664,7 +1673,7 @@ fn detect_shelved_cd(
             continue;
         }
         let Some((net_ms, at_ms)) =
-            longest_ready_gap(&times, start_ms, end_ms, cd_ms, charges, ledger, &s.me)
+            longest_ready_gap(&times, start_ms, end_ms, cd_ms, charges, ledger, s.me)
         else {
             continue;
         };
@@ -1706,11 +1715,11 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
         return;
     }
     let enemy_team = 1 - owner_team;
-    let enemy_healers: Vec<&String> = s
+    let enemy_healers: Vec<UnitId> = s
         .players
         .iter()
         .filter(|(_, p)| p.team == enemy_team && classes::is_healer_spec(p.spec))
-        .map(|(g, _)| g)
+        .map(|(&g, _)| g)
         .collect();
     if enemy_healers.is_empty() {
         return;
@@ -1735,13 +1744,13 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
         }
         let win_end = e.at.saturating_add(5_000);
         // Require at least one living enemy healer free for the whole 5 s window and not > 40 yd out of position.
-        let free_healer = enemy_healers.iter().any(|h| {
+        let free_healer = enemy_healers.iter().any(|&h| {
             if !ledger.is_free_for_range(h, e.at, win_end) {
                 return false;
             }
-            let out_of_pos = s.players.iter().any(|(other, p)| {
+            let out_of_pos = s.players.iter().any(|(&other, p)| {
                 p.team == enemy_team
-                    && other != *h
+                    && other != h
                     && ledger
                         .distance_at(h, other, e.at, POSITION_FRESH_MS)
                         .is_some_and(|d| d > RANGE_40_YD)
@@ -1767,7 +1776,7 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
             ev.cast()
                 && ev.at >= e.at
                 && ev.at <= win_end
-                && is_enemy_player(s, resolve_owner(s, &ev.src), owner_team)
+                && is_enemy_player(s, resolve_owner(s, ev.src), owner_team)
                 && (ev.id == 336126
                     || classes::all_death_saves()
                         .iter()
@@ -1779,11 +1788,11 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
         // Fail-closed: require fresh enemy health samples in [e.at, win_end] and none below 50%.
         let mut saw_sample = false;
         let mut enemy_low = false;
-        for (guid, p) in &s.players {
+        for (&uid, p) in &s.players {
             if p.team != enemy_team {
                 continue;
             }
-            if let Some(min_pct) = ledger.min_health_pct_in(guid, e.at, win_end) {
+            if let Some(min_pct) = ledger.min_health_pct_in(uid, e.at, win_end) {
                 saw_sample = true;
                 if min_pct < 50 {
                     enemy_low = true;
@@ -2746,6 +2755,37 @@ mod tests {
             s_haven.fact.contains("2.5 s") && !s_haven.fact.contains("4.5 s"),
             "clr.haven must quote actual free+ready duration (2.5 s), got: {}",
             s_haven.fact
+        );
+    }
+
+    #[test]
+    fn p1_10_non_english_dispel_and_sanctuary_cast_failed_suppress_slips() {
+        // 1. German client Purify (527) SPELL_CAST_FAILED with non-English LoS text suppresses clr.linger.
+        let disc = arena([(256, "", ""), (64, "", ""), (71, "", ""), (265, "", "")]);
+        let german_dispel_fail = disc
+            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Verwandlung\",64,DEBUFF")
+            + &at_ms(5500, "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,527,\"Läutern\",2,\"Ziel nicht im Sichtfeld\"")
+            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Verwandlung\",64,DEBUFF")
+            + &end_match(20, 0);
+        let r_dispel = run_round(&german_dispel_fail);
+        assert!(
+            !r_dispel.slips.iter().any(|s| s.rule == "clr.linger"),
+            "non-English SPELL_CAST_FAILED of dispel spell ID must suppress clr.linger: {:?}",
+            r_dispel.slips
+        );
+
+        // 2. French client Blessing of Sanctuary (210256) SPELL_CAST_FAILED suppresses clr.haven.
+        let ret = arena([(70, "", "0,210256"), (261, "", ""), (256, "", ""), (267, "", "")]);
+        let french_haven_fail = ret
+            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Aiguillon perfide\",1,DEBUFF")
+            + &at_ms(5000, "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,210256,\"Bénédiction de sanctuaire\",2,\"La cible n'est pas dans le champ de vision\"")
+            + &at_ms(8500, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Aiguillon perfide\",1,DEBUFF")
+            + &end_match(20, 0);
+        let r_haven = run_round(&french_haven_fail);
+        assert!(
+            !r_haven.slips.iter().any(|s| s.rule == "clr.haven"),
+            "non-English SPELL_CAST_FAILED of Sanctuary spell ID must suppress clr.haven: {:?}",
+            r_haven.slips
         );
     }
 }

@@ -1,12 +1,13 @@
 //! What the arena looked like at one moment, read from the round's own lines of the
 //! combat log. The log is only ever opened for reading. The engine has no query for this
 //! yet, so the window reads the byte range the engine recorded for the round.
-use engine::{Round, Spec};
+use engine::{Cooldown, Spec};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    path::Path,
     sync::LazyLock,
 };
 
@@ -62,10 +63,13 @@ struct Player {
 pub struct Timelines {
     players: Vec<Player>,
     me: Option<usize>,
-    health: Vec<(u32, usize, f32)>,
+    /// Per-player `(at_ms, health_ratio)` sorted chronologically for O(log H) lookup.
+    health: Vec<Vec<(u32, f32)>>,
     deaths: Vec<(u32, usize)>,
     auras: Vec<Aura>,
     events: Vec<Event>,
+    /// Owned pet/guardian `SPELL_CAST_SUCCESS` `(at_ms, owner_player_idx, spell_id)`.
+    pet_casts: Vec<(u32, usize, u32)>,
 }
 
 pub struct Unit {
@@ -112,19 +116,6 @@ fn fields(body: &str) -> Vec<&str> {
     .collect()
 }
 
-/// Milliseconds since midnight of `12/3/2026 17:30:12.528-8`.
-fn of_day(date: &str) -> Option<u32> {
-    let t = date.split(' ').nth(1)?;
-    let (hms, rest) = t.split_once('.')?;
-    let mut p = hms.split(':').map(|v| v.parse::<u32>().ok());
-    let (h, m, s) = (p.next()??, p.next()??, p.next()??);
-    let ms: u32 = rest.get(..3)?.parse().ok()?;
-    if h >= 24 || m >= 60 || s >= 60 || ms >= 1000 {
-        return None;
-    }
-    Some((h * 3600 + m * 60 + s) * 1000 + ms)
-}
-
 fn mine(flags: &str) -> bool {
     u32::from_str_radix(flags.trim_start_matches("0x"), 16).is_ok_and(|v| v & 0x401 == 0x401)
 }
@@ -144,21 +135,49 @@ fn spec_of(id: u32) -> Spec {
     }
 }
 
+/// Compute serial-recharge readiness at `at` from deduplicated cast timestamps.
+pub fn readiness_from_times(at: u32, times: &[u32], cd_ms: u32, charges: u32) -> Readiness {
+    if cd_ms == 0 {
+        return Readiness::Ready;
+    }
+    let max = charges.max(1);
+    let (mut have, mut next) = (max, None::<u32>);
+    for &t_use in times.iter().filter(|&&t| t <= at) {
+        while let Some(t) = next.filter(|t| *t <= t_use) {
+            have += 1;
+            next = (have < max).then(|| t.saturating_add(cd_ms));
+        }
+        have = have.saturating_sub(1);
+        next.get_or_insert(t_use.saturating_add(cd_ms));
+    }
+    while let Some(t) = next.filter(|t| *t <= at) {
+        have += 1;
+        next = (have < max).then(|| t.saturating_add(cd_ms));
+    }
+    match next {
+        Some(t) if have == 0 => Readiness::Wait(t - at),
+        _ => Readiness::Ready,
+    }
+}
+
 impl Timelines {
-    pub fn read(r: &Round) -> Result<Self, String> {
+    #[cfg(test)]
+    pub fn read(r: &engine::Round) -> Result<Self, String> {
+        Self::read_slice(&r.replay.file, r.replay.start, r.replay.end, &r.date)
+    }
+
+    pub fn read_slice(path: &Path, start: u64, end: u64, date: &str) -> Result<Self, String> {
         let gone = || {
-            let path = std::path::Path::new(&r.replay.file);
             format!(
                 "No snapshot: the combat log for this round was deleted, moved or replaced. Your findings are saved. Put {} back in {} to see it.",
                 path.file_name().unwrap_or_default().to_string_lossy(),
                 path.parent().unwrap_or(path).display()
             )
         };
-        let (start, end) = (r.replay.start, r.replay.end);
         if end <= start || end - start > MAX_BYTES {
             return Err(gone());
         }
-        let mut file = File::open(&r.replay.file).map_err(|_| gone())?;
+        let mut file = File::open(path).map_err(|_| gone())?;
         file.seek(SeekFrom::Start(start)).map_err(|_| gone())?;
         let mut bytes = vec![];
         file.take(end - start)
@@ -167,7 +186,7 @@ impl Timelines {
         let text = String::from_utf8_lossy(&bytes);
         let first = text.lines().next().unwrap_or("");
         // The file must still hold the same round at the same place.
-        if !first.contains("ARENA_MATCH_START") || !first.starts_with(&r.date) {
+        if !first.contains("ARENA_MATCH_START") || !first.starts_with(date) {
             return Err(gone());
         }
         Ok(Self::parse(&text))
@@ -176,17 +195,21 @@ impl Timelines {
     fn parse(text: &str) -> Self {
         let mut t = Self::default();
         let mut ids: HashMap<&str, usize> = HashMap::new();
+        let mut owners: HashMap<&str, usize> = HashMap::new();
         let mut casting: HashMap<(usize, u32), ()> = HashMap::new();
         let mut open: HashMap<(usize, u32), usize> = HashMap::new();
-        let mut zero = None;
+        let mut zero = None::<i64>;
         for line in text.lines() {
             let Some((date, body)) = line.split_once("  ") else {
                 continue;
             };
-            let Some(clock) = of_day(date) else { continue };
-            let zero = *zero.get_or_insert(clock);
-            // A round may run over midnight.
-            let at = (clock + 86_400_000 - zero) % 86_400_000;
+            let Some(ts) = engine::parse_timestamp_ms(date) else {
+                continue;
+            };
+            let zero = *zero.get_or_insert(ts);
+            let Ok(at) = u32::try_from(ts.saturating_sub(zero)) else {
+                continue;
+            };
             let f = fields(body);
             let get = |i: usize| f.get(i).copied().unwrap_or("");
             let kind = get(0);
@@ -197,6 +220,7 @@ impl Timelines {
                             spec: spec_of(spec),
                             team,
                         });
+                        t.health.push(Vec::new());
                         t.players.len() - 1
                     });
                 }
@@ -205,23 +229,38 @@ impl Timelines {
             if f.len() < 10 {
                 continue;
             }
-            let src = ids.get(get(1)).copied();
-            let dst = ids.get(get(5)).copied();
+            let src_guid = get(1);
+            let dst_guid = get(5);
+            let src = ids.get(src_guid).copied();
+            let dst = ids.get(dst_guid).copied();
             if src.is_some() && mine(get(3)) {
                 t.me = src;
             }
             if dst.is_some() && mine(get(7)) {
                 t.me = dst;
             }
+            if kind == "SPELL_SUMMON"
+                && let Some(owner_idx) = src
+                && !dst_guid.is_empty()
+            {
+                owners.insert(dst_guid, owner_idx);
+            }
             // Advanced logging: the unit described, then its current and maximum health.
             let base = if kind.starts_with("SWING") { 9 } else { 12 };
-            if f.len() >= base + 17
-                && let Some(&who) = ids.get(get(base))
-                && let (Ok(cur), Ok(max)) =
-                    (get(base + 2).parse::<f64>(), get(base + 3).parse::<f64>())
-                && max > 0.0
-            {
-                t.health.push((at, who, (cur / max).clamp(0.0, 1.0) as f32));
+            if f.len() >= base + 17 {
+                let adv_unit = get(base);
+                if (adv_unit.starts_with("Creature-") || adv_unit.starts_with("Pet-"))
+                    && let Some(&owner_idx) = ids.get(get(base + 1))
+                {
+                    owners.insert(adv_unit, owner_idx);
+                }
+                if let Some(&who) = ids.get(adv_unit)
+                    && let (Ok(cur), Ok(max)) =
+                        (get(base + 2).parse::<f64>(), get(base + 3).parse::<f64>())
+                    && max > 0.0
+                {
+                    t.health[who].push((at, (cur / max).clamp(0.0, 1.0) as f32));
+                }
             }
             if kind == "UNIT_DIED" && get(9) == "0" {
                 if let Some(who) = dst {
@@ -270,23 +309,28 @@ impl Timelines {
                     }
                 }
                 "SPELL_CAST_START" | "SPELL_CAST_SUCCESS" => {
-                    let Some(who) = src else { continue };
-                    let verb = if kind == "SPELL_CAST_START" {
-                        casting.insert((who, id), ());
-                        Verb::Started
-                    } else if casting.remove(&(who, id)).is_some() {
-                        Verb::Finished
-                    } else {
-                        Verb::Cast
-                    };
-                    t.events.push(Event {
-                        at,
-                        who,
-                        target: dst.filter(|d| *d != who),
-                        verb,
-                        id,
-                        spell: name(),
-                    });
+                    if let Some(who) = src {
+                        let verb = if kind == "SPELL_CAST_START" {
+                            casting.insert((who, id), ());
+                            Verb::Started
+                        } else if casting.remove(&(who, id)).is_some() {
+                            Verb::Finished
+                        } else {
+                            Verb::Cast
+                        };
+                        t.events.push(Event {
+                            at,
+                            who,
+                            target: dst.filter(|d| *d != who),
+                            verb,
+                            id,
+                            spell: name(),
+                        });
+                    } else if kind == "SPELL_CAST_SUCCESS"
+                        && let Some(&owner_idx) = owners.get(src_guid)
+                    {
+                        t.pet_casts.push((at, owner_idx, id));
+                    }
                 }
                 "SPELL_INTERRUPT" => {
                     let Some(who) = src else { continue };
@@ -300,6 +344,11 @@ impl Timelines {
                     });
                 }
                 _ => {}
+            }
+        }
+        for samples in &mut t.health {
+            if !samples.is_sorted_by_key(|&(ts, _)| ts) {
+                samples.sort_by_key(|&(ts, _)| ts);
             }
         }
         t
@@ -318,12 +367,10 @@ impl Timelines {
             .into_iter()
             .map(|i| {
                 let dead = self.deaths.iter().any(|&(t, who)| who == i && t <= at);
-                let health = self
-                    .health
-                    .iter()
-                    .rev()
-                    .find(|&&(t, who, _)| who == i && t <= at)
-                    .map(|h| h.2);
+                let health = self.health.get(i).and_then(|samples| {
+                    let idx = samples.partition_point(|&(t, _)| t <= at);
+                    idx.checked_sub(1).map(|j| samples[j].1)
+                });
                 let active = self
                     .auras
                     .iter()
@@ -449,32 +496,51 @@ impl Timelines {
         self.around_for(at, max, None, None).0
     }
 
-    /// The owner's ability at a moment, by its base cooldown and charges.
+    /// Readiness for a `Cooldown` at `at`: uses the engine's persisted deduplicated
+    /// `cast_times` when available, falling back to alias- and pet-aware timeline scan
+    /// for older serialized rows.
+    pub fn cooldown_readiness(&self, at: u32, c: &Cooldown) -> Readiness {
+        if !c.cast_times.is_empty() {
+            return readiness_from_times(at, &c.cast_times, c.cd_ms, c.charges);
+        }
+        if c.uses == 0 {
+            return Readiness::Ready;
+        }
+        self.readiness(at, c.id, c.cd_ms, c.charges)
+    }
+
+    /// The owner's ability at a moment, by its base cooldown and charges (matches aliases
+    /// and owned pet casts for fallback compatibility with older serialized rows).
     pub fn readiness(&self, at: u32, id: u32, cd_ms: u32, charges: u32) -> Readiness {
-        let max = charges.max(1);
-        let (mut have, mut next) = (max, None::<u32>);
-        let uses = self.events.iter().filter(|e| {
-            Some(e.who) == self.me
-                && e.id == id
-                && e.at <= at
-                && matches!(e.verb, Verb::Cast | Verb::Finished)
-        });
-        for e in uses {
-            while let Some(t) = next.filter(|t| *t <= e.at) {
-                have += 1;
-                next = (have < max).then(|| t.saturating_add(cd_ms));
+        let (cast_ids, include_pet) = engine::spell_cast_matcher(id);
+        let mut raw_times: Vec<u32> = self
+            .events
+            .iter()
+            .filter(|e| {
+                Some(e.who) == self.me
+                    && e.at <= at
+                    && cast_ids.contains(&e.id)
+                    && matches!(e.verb, Verb::Cast | Verb::Finished)
+            })
+            .map(|e| e.at)
+            .collect();
+        if include_pet {
+            for &(t, owner, spell_id) in &self.pet_casts {
+                if Some(owner) == self.me && t <= at && cast_ids.contains(&spell_id) {
+                    raw_times.push(t);
+                }
             }
-            have = have.saturating_sub(1);
-            next.get_or_insert(e.at.saturating_add(cd_ms));
         }
-        while let Some(t) = next.filter(|t| *t <= at) {
-            have += 1;
-            next = (have < max).then(|| t.saturating_add(cd_ms));
+        raw_times.sort_unstable();
+        let mut times: Vec<u32> = Vec::with_capacity(raw_times.len());
+        let dedup = include_pet || cast_ids.len() > 1;
+        for t in raw_times {
+            if dedup && times.last().is_some_and(|&prev| t.saturating_sub(prev) <= 250) {
+                continue;
+            }
+            times.push(t);
         }
-        match next {
-            Some(t) if have == 0 => Readiness::Wait(t - at),
-            _ => Readiness::Ready,
-        }
+        readiness_from_times(at, &times, cd_ms, charges)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -647,5 +713,67 @@ mod tests {
         // Extreme cd_ms (0 and u32::MAX) must not panic or hang.
         assert_eq!(t.readiness(2000, 147362, 0, 1), Readiness::Ready);
         assert_eq!(t.readiness(2000, 147362, u32::MAX, 1), Readiness::Wait(u32::MAX - 2000));
+    }
+
+    #[test]
+    fn p1_1_readiness_handles_persisted_cast_times_aliases_pet_casts_and_legacy_rows() {
+        let mut log = line(0, "ARENA_MATCH_START,1505,42,3v3,1");
+        log += &line(0, &format!("COMBATANT_INFO,Player-0,0,{}265,[]", "0,".repeat(22)));
+        log += &line(0, &format!("COMBATANT_INFO,Player-1,1,{}257,[]", "0,".repeat(22)));
+        // Mark Player-0 as owner, summon Felhunter pet, cast Spell Lock via pet (19647) and
+        // Command Demon alias (119910) on Player-0.
+        log += &cast(500, "SPELL_CAST_SUCCESS", 0, 172, 100);
+        log += &line(
+            1000,
+            "SPELL_SUMMON,Player-0,\"P0\",0x511,0,Pet-0-Felhunter,\"Felhunter\",0x1111,0,691,\"Summon Felhunter\",0x20",
+        );
+        log += &line(
+            4000,
+            "SPELL_CAST_SUCCESS,Pet-0-Felhunter,\"Felhunter\",0x1111,0,Player-1,\"P1\",0x548,0,19647,\"Spell Lock\",0x20",
+        );
+        log += &line(
+            4050,
+            "SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,Player-1,\"P1\",0x548,0,119910,\"Spell Lock\",0x20",
+        );
+        let t = Timelines::parse(&log);
+
+        // 1. New row with persisted `cast_times` uses exact engine timestamps.
+        let cd_new = Cooldown {
+            id: 19647,
+            spell: "Spell Lock".into(),
+            uses: 1,
+            cd_ms: 24_000,
+            charges: 1,
+            cast_times: vec![4000],
+            ..Default::default()
+        };
+        assert_eq!(t.cooldown_readiness(10_000, &cd_new), Readiness::Wait(18_000));
+        assert_eq!(t.cooldown_readiness(28_000, &cd_new), Readiness::Ready);
+
+        // 2. Older serialized row WITHOUT `cast_times` falls back to alias + pet mapping
+        //    and deduplicates the 50 ms pet+owner pair.
+        let cd_legacy = Cooldown {
+            id: 19647,
+            spell: "Spell Lock".into(),
+            uses: 1,
+            cd_ms: 24_000,
+            charges: 2,
+            cast_times: vec![],
+            ..Default::default()
+        };
+        // With 2 charges and 1 deduplicated use at 4000, 1 charge remains Ready (not double-consumed!).
+        assert_eq!(t.cooldown_readiness(10_000, &cd_legacy), Readiness::Ready);
+        let cd_legacy_1chg = Cooldown {
+            charges: 1,
+            ..cd_legacy
+        };
+        assert_eq!(t.cooldown_readiness(10_000, &cd_legacy_1chg), Readiness::Wait(18_000));
+
+        // 3. Alias-only cast (owner cast 119910 without pet line) also puts 19647 on CD.
+        let mut alias_log = line(0, "ARENA_MATCH_START,1505,42,3v3,1");
+        alias_log += &line(0, &format!("COMBATANT_INFO,Player-0,0,{}265,[]", "0,".repeat(22)));
+        alias_log += &cast(5000, "SPELL_CAST_SUCCESS", 0, 119910, 100);
+        let t_alias = Timelines::parse(&alias_log);
+        assert_eq!(t_alias.readiness(10_000, 19647, 24_000, 1), Readiness::Wait(19_000));
     }
 }

@@ -203,7 +203,12 @@ pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
         .map(|d| mistake(r, &d.finding, Some(d)))
         .collect();
     let mut emitted_kicks = vec![false; r.kicks.len()];
-    for f in &r.findings {
+    let findings_src = if !r.all_findings.is_empty() {
+        &r.all_findings
+    } else {
+        &r.findings
+    };
+    for f in findings_src {
         let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact)
             || r.slips.iter().any(|sl| sl.fact == f.fact);
         // Medallion findings without a tip only state that it was used.
@@ -601,5 +606,35 @@ mod tests {
             selected(&list, Some("gone"), 87_251).unwrap().key(),
             list[0].key()
         );
+    }
+
+    #[test]
+    fn p1_2_all_findings_untruncated_counts_all_mistakes_while_cards_cap_at_three() {
+        let mut r = Round {
+            complete: true,
+            active_ms: 90_000,
+            duration_ms: 90_000,
+            ..Default::default()
+        };
+        let f1 = finding(10_000, "No Scatter Shot cast was logged in 90 s of combat.");
+        let f2 = finding(20_000, "No Binding Shot cast was logged in 90 s of combat.");
+        let f3 = finding(30_000, "Kidney Shot ended at Medallion use.");
+        let f4 = finding(40_000, "No Freezing Trap cast was logged in 90 s of combat.");
+        r.findings = vec![f1.clone(), f2.clone(), f3.clone()];
+        r.all_findings = vec![f1, f2, f3, f4];
+
+        assert_eq!(r.findings.len(), 3, "card summary stays capped at 3");
+        let list = mistakes(&r, false);
+        assert_eq!(list.len(), 4, "Review feed must reflect all >3 mistakes");
+        assert_eq!(
+            list.len(),
+            engine::actionable_mistakes(&r).len(),
+            "Review feed count must match Trends actionable_mistakes"
+        );
+        let m = Match {
+            rounds: vec![r],
+            ..Default::default()
+        };
+        assert_eq!(count(&m), 4);
     }
 }

@@ -352,8 +352,8 @@ fn fresh_v6_import_matches_v6_insight_expectations() {
         mm.habits
             .rows
             .iter()
-            .any(|h| h.title == "Medallion, then new control" && h.rounds == 4),
-        "fresh v6 MM Medallion-then-new-control must be 4 rounds: {:?}",
+            .any(|h| h.title == "Medallion, then new control" && h.rounds == 5),
+        "fresh v6 MM Medallion-then-new-control must be 5 rounds (untruncated via all_findings): {:?}",
         mm.habits.rows
     );
     assert!(

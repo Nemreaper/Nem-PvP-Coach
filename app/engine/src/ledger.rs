@@ -1,7 +1,8 @@
 //! Single-pass combat ledger: control intervals, 20 s diminishing-returns tracking,
 //! immunity/reflection windows, and latest valid unit health samples.
 use super::*;
-use parse::Segment;
+use parse::{EventKind, Segment, UnitId};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 pub(crate) const DR_RESET_MS: u32 = 20_000;
@@ -427,9 +428,9 @@ pub(crate) fn school_matches(mask: u32, school: u32) -> bool {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct ControlInterval {
-    pub target: String,
-    pub caster: String,
-    pub raw_src: String,
+    pub target: UnitId,
+    pub caster: UnitId,
+    pub raw_src: UnitId,
     pub spell_id: u32,
     pub spell_name: String,
     pub category: DrCategory,
@@ -439,7 +440,7 @@ pub(crate) struct ControlInterval {
     pub dr_step_applied: u8,
     pub capped: bool,
     pub broken_at: Option<u32>,
-    pub breaker_src: Option<String>,
+    pub breaker_src: Option<UnitId>,
     pub breaker_spell_id: Option<u32>,
     pub breaker_spell_name: Option<String>,
 }
@@ -447,7 +448,7 @@ pub(crate) struct ControlInterval {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct ProtectionWindow {
-    pub target: String,
+    pub target: UnitId,
     pub spell_id: u32,
     pub name: String,
     pub start_ms: u32,
@@ -460,13 +461,13 @@ pub(crate) struct ProtectionWindow {
 #[derive(Clone, Debug)]
 pub(crate) struct BreakRecord {
     pub at_ms: u32,
-    pub target: String,
-    pub cc_caster: String,
+    pub target: UnitId,
+    pub cc_caster: UnitId,
     pub cc_spell_id: u32,
     pub cc_spell_name: String,
     pub cc_start_ms: u32,
     pub cc_expected_end_ms: u32,
-    pub breaker_owner: String,
+    pub breaker_owner: UnitId,
     pub breaker_spell_id: u32,
     pub breaker_spell_name: String,
 }
@@ -475,8 +476,8 @@ pub(crate) struct BreakRecord {
 #[allow(dead_code)]
 pub(crate) struct DispelRecord {
     pub at_ms: u32,
-    pub caster: String,
-    pub target: String,
+    pub caster: UnitId,
+    pub target: UnitId,
     pub dispel_spell_id: u32,
     pub dispel_spell_name: String,
     pub removed_spell_id: u32,
@@ -485,7 +486,7 @@ pub(crate) struct DispelRecord {
 
 #[derive(Clone, Debug)]
 pub(crate) struct AvoidanceWindow {
-    pub target: String,
+    pub target: UnitId,
     pub name: String,
     pub start_ms: u32,
     pub end_ms: u32,
@@ -494,8 +495,8 @@ pub(crate) struct AvoidanceWindow {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct SaveAuraWindow {
-    pub target: String,
-    pub caster: String,
+    pub target: UnitId,
+    pub caster: UnitId,
     pub save_id: u32,
     pub aura_id: u32,
     pub name: String,
@@ -510,7 +511,7 @@ pub(crate) struct SaveAuraWindow {
 #[allow(dead_code)]
 pub(crate) struct OffenseWindow {
     pub team: u32,
-    pub caster: String,
+    pub caster: UnitId,
     pub spell_id: u32,
     pub cd_ms: u32,
     pub start_ms: u32,
@@ -521,12 +522,12 @@ pub(crate) struct OffenseWindow {
 #[allow(dead_code)]
 pub(crate) struct OverlapRecord {
     pub at_ms: u32,
-    pub target: String,
-    pub new_caster: String,
+    pub target: UnitId,
+    pub new_caster: UnitId,
     pub new_spell_id: u32,
     pub new_spell_name: String,
     pub new_aoe: bool,
-    pub existing_caster: String,
+    pub existing_caster: UnitId,
     pub existing_spell_id: u32,
     pub existing_spell_name: String,
     pub existing_start_ms: u32,
@@ -544,9 +545,9 @@ struct DrTracker {
 
 #[derive(Clone, Debug)]
 struct OpenControl {
-    target: String,
-    caster: String,
-    raw_src: String,
+    target: UnitId,
+    caster: UnitId,
+    raw_src: UnitId,
     spell_id: u32,
     spell_name: String,
     category: DrCategory,
@@ -555,7 +556,7 @@ struct OpenControl {
     max_end_ms: u32,
     dr_step_applied: u8,
     broken_at: Option<u32>,
-    breaker_src: Option<String>,
+    breaker_src: Option<UnitId>,
     breaker_spell_id: Option<u32>,
     breaker_spell_name: Option<String>,
 }
@@ -564,32 +565,35 @@ struct OpenControl {
 pub(crate) struct Ledger {
     pub control_intervals: Vec<ControlInterval>,
     pub protections: Vec<ProtectionWindow>,
-    pub health: BTreeMap<String, (u32, u32, u32)>,
-    pub health_samples: BTreeMap<String, Vec<(u32, u32, u32)>>,
-    pub positions: BTreeMap<String, Vec<(u32, f32, f32)>>,
+    pub health: HashMap<UnitId, (u32, u32, u32)>,
+    pub health_samples: HashMap<UnitId, Vec<(u32, u32, u32)>>,
+    pub positions: HashMap<UnitId, Vec<(u32, f32, f32)>>,
     /// Event index -> `(dr_step_at_time, contradicted)` for `SPELL_MISSED` (`IMMUNE`) on control spells.
     pub dr_at_immune: BTreeMap<usize, (u8, bool)>,
     pub breaks: Vec<BreakRecord>,
     pub dispels: Vec<DispelRecord>,
-    pub punish_debuffs: Vec<(String, u32, u32, u32)>,
+    pub punish_debuffs: Vec<(UnitId, u32, u32, u32)>,
     pub avoidance: Vec<AvoidanceWindow>,
     pub save_auras: Vec<SaveAuraWindow>,
     pub offense_windows: Vec<OffenseWindow>,
     pub overlaps: Vec<OverlapRecord>,
-    pub player_deaths: BTreeMap<String, u32>,
+    pub player_deaths: HashMap<UnitId, u32>,
     pub grounding_windows: Vec<(u32, u32, u32)>,
     pub los_failures: Vec<u32>,
-    dr_final: BTreeMap<(String, DrCategory), DrTracker>,
+    /// Owner `SPELL_CAST_FAILED` `(at_ms, spell_id)` for dispel/Sanctuary spells (locale-independent).
+    pub failed_casts: Vec<(u32, u32)>,
+    dr_final: BTreeMap<(UnitId, DrCategory), DrTracker>,
 }
 
-pub(crate) fn resolve_owner<'a>(s: &'a Segment, guid: &'a str) -> &'a str {
-    s.owners.get(guid).map_or(guid, String::as_str)
+#[inline]
+pub(crate) fn resolve_owner(s: &Segment, unit: UnitId) -> UnitId {
+    s.owners.get(&unit).copied().unwrap_or(unit)
 }
 
 fn expire_open(
     open: &mut Vec<OpenControl>,
     closed: &mut Vec<ControlInterval>,
-    dr: &mut BTreeMap<(String, DrCategory), DrTracker>,
+    dr: &mut BTreeMap<(UnitId, DrCategory), DrTracker>,
     at: u32,
 ) {
     let mut i = 0;
@@ -597,7 +601,7 @@ fn expire_open(
         if open[i].max_end_ms <= at {
             let item = open.remove(i);
             let end_ms = item.max_end_ms;
-            if let Some(st) = dr.get_mut(&(item.target.clone(), item.category)) {
+            if let Some(st) = dr.get_mut(&(item.target, item.category)) {
                 st.active_count = st.active_count.saturating_sub(1);
                 st.last_end_ms = st.last_end_ms.max(end_ms);
             }
@@ -634,71 +638,63 @@ fn refresh_reset(st: &mut DrTracker, at: u32) {
 pub(crate) fn build(s: &Segment) -> Ledger {
     let mut ledger = Ledger::default();
     let mut open_controls: Vec<OpenControl> = Vec::new();
-    let mut dr: BTreeMap<(String, DrCategory), DrTracker> = BTreeMap::new();
-    let mut open_protections: BTreeMap<(String, u32), (u32, ProtectionDef, String)> =
+    let mut dr: BTreeMap<(UnitId, DrCategory), DrTracker> = BTreeMap::new();
+    let mut open_protections: BTreeMap<(UnitId, u32), (u32, ProtectionDef, String)> =
         BTreeMap::new();
-    let mut open_punish: BTreeMap<(String, u32), u32> = BTreeMap::new();
-    let mut open_avoidance: BTreeMap<(String, u32), (u32, String)> = BTreeMap::new();
-    let mut open_saves: BTreeMap<(String, u32), (u32, String, u32, &'static classes::DeathSave)> =
+    let mut open_punish: BTreeMap<(UnitId, u32), u32> = BTreeMap::new();
+    let mut open_avoidance: BTreeMap<(UnitId, u32), (u32, String)> = BTreeMap::new();
+    let mut open_saves: BTreeMap<(UnitId, u32), (u32, UnitId, u32, &'static classes::DeathSave)> =
         BTreeMap::new();
-    let mut open_offense: BTreeMap<(String, u32), (u32, u32, u32)> = BTreeMap::new();
+    let mut open_offense: BTreeMap<(UnitId, u32), (u32, u32, u32)> = BTreeMap::new();
 
     for (ev_idx, e) in s.events.iter().enumerate() {
         if !open_controls.is_empty() {
             expire_open(&mut open_controls, &mut ledger.control_intervals, &mut dr, e.at);
         }
 
-        if let Some((unit, cur, max)) = &e.health
-            && s.players.contains_key(unit)
-        {
-            if let Some(slot) = ledger.health.get_mut(unit) {
-                *slot = (e.at, *cur, *max);
-            } else {
-                ledger.health.insert(unit.clone(), (e.at, *cur, *max));
-            }
-            if let Some(samples) = ledger.health_samples.get_mut(unit) {
-                samples.push((e.at, *cur, *max));
-            } else {
+        if e.adv_unit != parse::NO_UNIT && s.players.contains_key(&e.adv_unit) {
+            if let Some((cur, max)) = e.health {
+                ledger.health.insert(e.adv_unit, (e.at, cur, max));
                 ledger
                     .health_samples
-                    .insert(unit.clone(), vec![(e.at, *cur, *max)]);
+                    .entry(e.adv_unit)
+                    .or_default()
+                    .push((e.at, cur, max));
             }
-        }
-
-        if let Some((unit, x, y)) = &e.position
-            && s.players.contains_key(unit)
-            && x.is_finite()
-            && y.is_finite()
-        {
-            if let Some(pts) = ledger.positions.get_mut(unit) {
-                pts.push((e.at, *x, *y));
-            } else {
+            if let Some((x, y)) = e.position
+                && x.is_finite()
+                && y.is_finite()
+            {
                 ledger
                     .positions
-                    .insert(unit.clone(), vec![(e.at, *x, *y)]);
+                    .entry(e.adv_unit)
+                    .or_default()
+                    .push((e.at, x, y));
             }
         }
 
-        if e.kind.is_empty() {
+        if e.kind == EventKind::None {
             continue;
         }
 
-        let kind = e.kind.as_str();
+        let kind = e.kind;
 
-        // Owner line-of-sight failures (R8/R15 suppression).
-        if kind == "SPELL_CAST_FAILED"
-            && e.src == s.me
-            && contains_ascii_icase(&e.extra, b"line of sight")
-        {
-            ledger.los_failures.push(e.at);
+        // Owner line-of-sight failures and locale-independent dispel/Sanctuary cast failures (R8/R15 suppression).
+        if kind == EventKind::SpellCastFailed && e.src == s.me {
+            if contains_ascii_icase(&e.extra, b"line of sight") {
+                ledger.los_failures.push(e.at);
+            }
+            if find_dispel_spell(e.id).is_some() || e.id == 210256 {
+                ledger.failed_casts.push((e.at, e.id));
+            }
         }
 
         // Grounding Totem window (3 s duration from cast or aura 8178).
-        if (kind == "SPELL_CAST_SUCCESS" && e.id == 204336)
-            || (kind == "SPELL_AURA_APPLIED" && e.id == 8178)
+        if (kind == EventKind::SpellCastSuccess && e.id == 204336)
+            || (kind == EventKind::SpellAuraApplied && e.id == 8178)
         {
-            let owner = resolve_owner(s, &e.src);
-            if let Some(p) = s.players.get(owner) {
+            let owner = resolve_owner(s, e.src);
+            if let Some(p) = s.players.get(&owner) {
                 ledger
                     .grounding_windows
                     .push((p.team, e.at, e.at.saturating_add(3_500)));
@@ -709,7 +705,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
 
         // Player death: record first death and clear open controls & DR state.
         if e.player_death && dst_is_player {
-            ledger.player_deaths.entry(e.dst.clone()).or_insert(e.at);
+            ledger.player_deaths.entry(e.dst).or_insert(e.at);
             let mut i = 0;
             while i < open_controls.len() {
                 if open_controls[i].target == e.dst {
@@ -736,15 +732,15 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     i += 1;
                 }
             }
-            dr.retain(|(t, _), _| t != &e.dst);
+            dr.retain(|&(t, _), _| t != e.dst);
         }
 
         // Active whitelisted dispel events on players.
-        if kind == "SPELL_DISPEL" && dst_is_player && find_dispel_spell(e.id).is_some() {
+        if kind == EventKind::SpellDispel && dst_is_player && find_dispel_spell(e.id).is_some() {
             ledger.dispels.push(DispelRecord {
                 at_ms: e.at,
-                caster: resolve_owner(s, &e.src).to_string(),
-                target: e.dst.clone(),
+                caster: resolve_owner(s, e.src),
+                target: e.dst,
                 dispel_spell_id: e.id,
                 dispel_spell_name: e.name.clone(),
                 removed_spell_id: e.extra_id,
@@ -753,28 +749,30 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         }
 
         // Major offensive windows (auras + casts >= 30 s CD).
-        let is_aura_applied_or_removed =
-            matches!(kind, "SPELL_AURA_APPLIED" | "SPELL_AURA_REMOVED");
-        if is_aura_applied_or_removed || kind == "SPELL_CAST_SUCCESS" {
-            let src_owner = resolve_owner(s, &e.src);
-            if (kind == "SPELL_CAST_SUCCESS" || e.dst == src_owner)
-                && let Some(caster_p) = s.players.get(src_owner)
+        let is_aura_applied_or_removed = matches!(
+            kind,
+            EventKind::SpellAuraApplied | EventKind::SpellAuraRemoved
+        );
+        if is_aura_applied_or_removed || kind == EventKind::SpellCastSuccess {
+            let src_owner = resolve_owner(s, e.src);
+            if (kind == EventKind::SpellCastSuccess || e.dst == src_owner)
+                && let Some(caster_p) = s.players.get(&src_owner)
                 && let Some(spell) = classes::find_spell_by_cast(e.id)
                 && spell.category == classes::SpellCategory::Offense
                 && spell.cd_ms >= 30_000
                 && !spell.situational
             {
-                if kind == "SPELL_AURA_APPLIED" {
-                    let key = (src_owner.to_string(), spell.id);
+                if kind == EventKind::SpellAuraApplied {
+                    let key = (src_owner, spell.id);
                     open_offense
                         .entry(key)
                         .or_insert((e.at, caster_p.team, spell.cd_ms));
-                } else if kind == "SPELL_AURA_REMOVED" {
-                    let key = (src_owner.to_string(), spell.id);
+                } else if kind == EventKind::SpellAuraRemoved {
+                    let key = (src_owner, spell.id);
                     if let Some((start_ms, team, cd_ms)) = open_offense.remove(&key) {
                         ledger.offense_windows.push(OffenseWindow {
                             team,
-                            caster: src_owner.to_string(),
+                            caster: src_owner,
                             spell_id: spell.id,
                             cd_ms,
                             start_ms,
@@ -784,7 +782,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 } else {
                     ledger.offense_windows.push(OffenseWindow {
                         team: caster_p.team,
-                        caster: src_owner.to_string(),
+                        caster: src_owner,
                         spell_id: spell.id,
                         cd_ms: spell.cd_ms,
                         start_ms: e.at,
@@ -801,8 +799,8 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         // Immunity / reflection / avoidance / dispel-punish / major save windows on players.
         if is_aura_applied_or_removed {
             if let Some(pdef) = find_protection(e.id) {
-                let key = (e.dst.clone(), e.id);
-                if kind == "SPELL_AURA_APPLIED" {
+                let key = (e.dst, e.id);
+                if kind == EventKind::SpellAuraApplied {
                     open_protections.entry(key).or_insert_with(|| {
                         let name = if e.name.is_empty() {
                             pdef.name.to_string()
@@ -813,7 +811,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     });
                 } else if let Some((start_ms, def, name)) = open_protections.remove(&key) {
                     ledger.protections.push(ProtectionWindow {
-                        target: e.dst.clone(),
+                        target: e.dst,
                         spell_id: def.spell_id,
                         name,
                         start_ms,
@@ -826,8 +824,8 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
 
             if let Some(av_name) = is_avoidance_aura(e.id) {
-                let key = (e.dst.clone(), e.id);
-                if kind == "SPELL_AURA_APPLIED" {
+                let key = (e.dst, e.id);
+                if kind == EventKind::SpellAuraApplied {
                     open_avoidance.entry(key).or_insert_with(|| {
                         let name = if e.name.is_empty() {
                             av_name.to_string()
@@ -838,7 +836,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     });
                 } else if let Some((start_ms, name)) = open_avoidance.remove(&key) {
                     ledger.avoidance.push(AvoidanceWindow {
-                        target: e.dst.clone(),
+                        target: e.dst,
                         name,
                         start_ms,
                         end_ms: e.at,
@@ -847,19 +845,14 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
 
             if let Some(save) = find_save_by_aura(e.id) {
-                let key = (e.dst.clone(), save.id);
-                if kind == "SPELL_AURA_APPLIED" {
-                    open_saves.entry(key).or_insert_with(|| {
-                        (
-                            e.at,
-                            resolve_owner(s, &e.src).to_string(),
-                            e.id,
-                            save,
-                        )
-                    });
+                let key = (e.dst, save.id);
+                if kind == EventKind::SpellAuraApplied {
+                    open_saves
+                        .entry(key)
+                        .or_insert_with(|| (e.at, resolve_owner(s, e.src), e.id, save));
                 } else if let Some((start_ms, caster, aura_id, sv)) = open_saves.remove(&key) {
                     ledger.save_auras.push(SaveAuraWindow {
-                        target: e.dst.clone(),
+                        target: e.dst,
                         caster,
                         save_id: sv.id,
                         aura_id,
@@ -874,23 +867,25 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
         }
 
-        if (is_aura_applied_or_removed || kind == "SPELL_AURA_REFRESH") && is_dispel_punish(e.id) {
-            let key = (e.dst.clone(), e.id);
-            if kind != "SPELL_AURA_REMOVED" {
+        if (is_aura_applied_or_removed || kind == EventKind::SpellAuraRefresh)
+            && is_dispel_punish(e.id)
+        {
+            let key = (e.dst, e.id);
+            if kind != EventKind::SpellAuraRemoved {
                 open_punish.entry(key).or_insert(e.at);
             } else if let Some(start_ms) = open_punish.remove(&key) {
-                ledger
-                    .punish_debuffs
-                    .push((e.dst.clone(), e.id, start_ms, e.at));
+                ledger.punish_debuffs.push((e.dst, e.id, start_ms, e.at));
             }
         }
 
         if !(is_aura_applied_or_removed
             || matches!(
                 kind,
-                "SPELL_AURA_REFRESH" | "SPELL_AURA_BROKEN_SPELL" | "SPELL_AURA_BROKEN"
+                EventKind::SpellAuraRefresh
+                    | EventKind::SpellAuraBrokenSpell
+                    | EventKind::SpellAuraBroken
             )
-            || (kind == "SPELL_MISSED" && e.extra == "IMMUNE"))
+            || (kind == EventKind::SpellMissed && e.extra == "IMMUNE"))
         {
             continue;
         }
@@ -899,16 +894,16 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         };
 
         match kind {
-            "SPELL_MISSED" if e.extra == "IMMUNE" => {
-                let st = dr.entry((e.dst.clone(), meta.dr)).or_default();
+            EventKind::SpellMissed if e.extra == "IMMUNE" => {
+                let st = dr.entry((e.dst, meta.dr)).or_default();
                 refresh_reset(st, e.at);
                 ledger.dr_at_immune.insert(ev_idx, (st.step, st.contradicted));
             }
-            "SPELL_AURA_APPLIED" => {
+            EventKind::SpellAuraApplied => {
                 // R4b: check for same-DR overlap on an active unbroken non-root control
                 // with >= 1,500 ms expected remaining and > 400 ms after the existing start.
                 if meta.seen_1217 && meta.dr != DrCategory::Root {
-                    let new_caster = resolve_owner(s, &e.src);
+                    let new_caster = resolve_owner(s, e.src);
                     if let Some(existing) = open_controls
                         .iter()
                         .filter(|c| {
@@ -922,12 +917,12 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     {
                         ledger.overlaps.push(OverlapRecord {
                             at_ms: e.at,
-                            target: e.dst.clone(),
-                            new_caster: new_caster.to_string(),
+                            target: e.dst,
+                            new_caster,
                             new_spell_id: e.id,
                             new_spell_name: e.name.clone(),
                             new_aoe: meta.aoe,
-                            existing_caster: existing.caster.clone(),
+                            existing_caster: existing.caster,
                             existing_spell_id: existing.spell_id,
                             existing_spell_name: existing.spell_name.clone(),
                             existing_start_ms: existing.start_ms,
@@ -936,7 +931,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                         });
                     }
                 }
-                let st = dr.entry((e.dst.clone(), meta.dr)).or_default();
+                let st = dr.entry((e.dst, meta.dr)).or_default();
                 refresh_reset(st, e.at);
                 let step_before = st.step;
                 if step_before >= 2 {
@@ -952,9 +947,9 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     _ => meta.max_ms / 4,
                 };
                 open_controls.push(OpenControl {
-                    target: e.dst.clone(),
-                    caster: resolve_owner(s, &e.src).to_string(),
-                    raw_src: e.src.clone(),
+                    target: e.dst,
+                    caster: resolve_owner(s, e.src),
+                    raw_src: e.src,
                     spell_id: e.id,
                     spell_name: e.name.clone(),
                     category: meta.dr,
@@ -968,8 +963,8 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     breaker_spell_name: None,
                 });
             }
-            "SPELL_AURA_REFRESH" => {
-                let st = dr.entry((e.dst.clone(), meta.dr)).or_default();
+            EventKind::SpellAuraRefresh => {
+                let st = dr.entry((e.dst, meta.dr)).or_default();
                 refresh_reset(st, e.at);
                 let step_before = st.step;
                 if step_before >= 2 {
@@ -992,9 +987,9 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 } else {
                     st.active_count += 1;
                     open_controls.push(OpenControl {
-                        target: e.dst.clone(),
-                        caster: resolve_owner(s, &e.src).to_string(),
-                        raw_src: e.src.clone(),
+                        target: e.dst,
+                        caster: resolve_owner(s, e.src),
+                        raw_src: e.src,
                         spell_id: e.id,
                         spell_name: e.name.clone(),
                         category: meta.dr,
@@ -1009,27 +1004,27 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     });
                 }
             }
-            "SPELL_AURA_BROKEN_SPELL" | "SPELL_AURA_BROKEN" => {
+            EventKind::SpellAuraBrokenSpell | EventKind::SpellAuraBroken => {
                 // Close on SPELL_AURA_REMOVED only; record break metadata on the open interval.
                 if let Some(item) = open_controls
                     .iter_mut()
                     .rev()
                     .find(|c| c.target == e.dst && c.spell_id == e.id)
                 {
-                    let breaker_owner = resolve_owner(s, &e.src).to_string();
+                    let breaker_owner = resolve_owner(s, e.src);
                     if item.broken_at.is_none() {
                         item.broken_at = Some(e.at);
-                        item.breaker_src = Some(breaker_owner.clone());
-                        if e.kind == "SPELL_AURA_BROKEN_SPELL" {
+                        item.breaker_src = Some(breaker_owner);
+                        if e.kind == EventKind::SpellAuraBrokenSpell {
                             item.breaker_spell_id = Some(e.extra_id);
                             item.breaker_spell_name = Some(e.extra.clone());
                         }
                     }
-                    if e.kind == "SPELL_AURA_BROKEN_SPELL" {
+                    if e.kind == EventKind::SpellAuraBrokenSpell {
                         ledger.breaks.push(BreakRecord {
                             at_ms: e.at,
-                            target: e.dst.clone(),
-                            cc_caster: item.caster.clone(),
+                            target: e.dst,
+                            cc_caster: item.caster,
                             cc_spell_id: item.spell_id,
                             cc_spell_name: item.spell_name.clone(),
                             cc_start_ms: item.start_ms,
@@ -1041,7 +1036,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     }
                 }
             }
-            "SPELL_AURA_REMOVED" => {
+            EventKind::SpellAuraRemoved => {
                 let pos = open_controls
                     .iter()
                     .rposition(|c| c.target == e.dst && c.raw_src == e.src && c.spell_id == e.id)
@@ -1054,7 +1049,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                     let item = open_controls.remove(idx);
                     let capped = e.at > item.max_end_ms;
                     let end_ms = e.at.min(item.max_end_ms);
-                    if let Some(st) = dr.get_mut(&(item.target.clone(), item.category)) {
+                    if let Some(st) = dr.get_mut(&(item.target, item.category)) {
                         st.active_count = st.active_count.saturating_sub(1);
                         st.last_end_ms = st.last_end_ms.max(end_ms);
                     }
@@ -1084,7 +1079,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
     // Cap any control intervals still open at round end.
     for item in open_controls {
         let end_ms = item.max_end_ms.min(s.r.duration_ms);
-        if let Some(st) = dr.get_mut(&(item.target.clone(), item.category)) {
+        if let Some(st) = dr.get_mut(&(item.target, item.category)) {
             st.active_count = st.active_count.saturating_sub(1);
             st.last_end_ms = st.last_end_ms.max(end_ms);
         }
@@ -1169,7 +1164,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
 
 impl Ledger {
     /// True if `target` had any active aura at `at_ms` that blocks control of `school`.
-    pub(crate) fn has_control_immunity(&self, target: &str, at_ms: u32, school: u32) -> bool {
+    pub(crate) fn has_control_immunity(&self, target: UnitId, at_ms: u32, school: u32) -> bool {
         self.protections.iter().any(|p| {
             p.target == target
                 && p.start_ms <= at_ms
@@ -1181,7 +1176,7 @@ impl Ledger {
     /// Return the longest-active damage immunity on `target` at `at_ms` whose school blocks `school`.
     pub(crate) fn active_damage_immunity(
         &self,
-        target: &str,
+        target: UnitId,
         at_ms: u32,
         school: u32,
     ) -> Option<&ProtectionWindow> {
@@ -1199,7 +1194,7 @@ impl Ledger {
     /// Return an active or just-consumed (<= 100 ms) reflection aura on `target` at `at_ms`.
     pub(crate) fn active_or_recent_reflect(
         &self,
-        target: &str,
+        target: UnitId,
         at_ms: u32,
     ) -> Option<&ProtectionWindow> {
         self.protections
@@ -1217,19 +1212,19 @@ impl Ledger {
     /// returning `None` if no sample exists within `max_age_ms`.
     pub(crate) fn health_at(
         &self,
-        unit: &str,
+        unit: UnitId,
         at_ms: u32,
         max_age_ms: u32,
     ) -> Option<(u32, u32, u32)> {
-        let samples = self.health_samples.get(unit)?;
+        let samples = self.health_samples.get(&unit)?;
         let idx = samples.partition_point(|&(t, _, _)| t <= at_ms);
         let &(t, cur, max) = samples.get(idx.checked_sub(1)?)?;
         (at_ms.saturating_sub(t) <= max_age_ms).then_some((t, cur, max))
     }
 
     /// Minimum health percentage `[0..=100]` observed for `unit` during `[start_ms, end_ms]`.
-    pub(crate) fn min_health_pct_in(&self, unit: &str, start_ms: u32, end_ms: u32) -> Option<u32> {
-        let samples = self.health_samples.get(unit)?;
+    pub(crate) fn min_health_pct_in(&self, unit: UnitId, start_ms: u32, end_ms: u32) -> Option<u32> {
+        let samples = self.health_samples.get(&unit)?;
         let lo = samples.partition_point(|&(t, _, _)| t < start_ms);
         let hi = samples.partition_point(|&(t, _, _)| t <= end_ms);
         samples[lo..hi]
@@ -1243,13 +1238,13 @@ impl Ledger {
     /// within `max_age_ms`.
     pub(crate) fn distance_at(
         &self,
-        a: &str,
-        b: &str,
+        a: UnitId,
+        b: UnitId,
         at_ms: u32,
         max_age_ms: u32,
     ) -> Option<f32> {
-        let pos = |unit: &str| {
-            let pts = self.positions.get(unit)?;
+        let pos = |unit: UnitId| {
+            let pts = self.positions.get(&unit)?;
             let idx = pts.partition_point(|&(t, _, _)| t <= at_ms);
             let &(t, x, y) = pts.get(idx.checked_sub(1)?)?;
             (at_ms.saturating_sub(t) <= max_age_ms).then_some((x, y))
@@ -1259,11 +1254,11 @@ impl Ledger {
         Some((ax - bx).hypot(ay - by))
     }
 
-    pub(crate) fn alive_at(&self, unit: &str, at_ms: u32) -> bool {
-        self.player_deaths.get(unit).is_none_or(|&d| d > at_ms)
+    pub(crate) fn alive_at(&self, unit: UnitId, at_ms: u32) -> bool {
+        self.player_deaths.get(&unit).is_none_or(|&d| d > at_ms)
     }
 
-    pub(crate) fn is_hard_controlled(&self, unit: &str, at_ms: u32) -> bool {
+    pub(crate) fn is_hard_controlled(&self, unit: UnitId, at_ms: u32) -> bool {
         self.control_intervals.iter().any(|c| {
             c.target == unit
                 && !matches!(c.category, DrCategory::Root | DrCategory::Disarm)
@@ -1273,7 +1268,7 @@ impl Ledger {
     }
 
     /// True if `unit` has no hard control (stun, incapacitate, disorient, silence) overlapping `[start_ms, end_ms]`.
-    pub(crate) fn is_free_for_range(&self, unit: &str, start_ms: u32, end_ms: u32) -> bool {
+    pub(crate) fn is_free_for_range(&self, unit: UnitId, start_ms: u32, end_ms: u32) -> bool {
         self.alive_at(unit, end_ms)
             && !self.control_intervals.iter().any(|c| {
                 c.target == unit
@@ -1287,7 +1282,7 @@ impl Ledger {
     /// `[start_ms, end_ms]`, subtracting hard control, death, and caller-supplied `busy` ranges.
     pub(crate) fn actionable_ms_in(
         &self,
-        unit: &str,
+        unit: UnitId,
         start_ms: u32,
         end_ms: u32,
         busy: &[(u32, u32)],
@@ -1297,7 +1292,7 @@ impl Ledger {
         }
         let end_clamped = self
             .player_deaths
-            .get(unit)
+            .get(&unit)
             .map_or(end_ms, |&d| end_ms.min(d));
         if end_clamped <= start_ms {
             return (0, 0);
@@ -1337,13 +1332,13 @@ impl Ledger {
         (total, max_gap)
     }
 
-    pub(crate) fn has_dispel_punish(&self, target: &str, start_ms: u32, end_ms: u32) -> bool {
+    pub(crate) fn has_dispel_punish(&self, target: UnitId, start_ms: u32, end_ms: u32) -> bool {
         self.punish_debuffs
             .iter()
-            .any(|(t, _, s, e)| t == target && *s <= end_ms && *e >= start_ms)
+            .any(|&(t, _, s, e)| t == target && s <= end_ms && e >= start_ms)
     }
 
-    pub(crate) fn active_avoidance(&self, target: &str, at_ms: u32) -> Option<&AvoidanceWindow> {
+    pub(crate) fn active_avoidance(&self, target: UnitId, at_ms: u32) -> Option<&AvoidanceWindow> {
         self.avoidance
             .iter()
             .filter(|w| w.target == target && w.start_ms <= at_ms && at_ms <= w.end_ms)
@@ -1356,7 +1351,7 @@ impl Ledger {
         })
     }
 
-    pub(crate) fn has_any_save_aura(&self, target: &str, start_ms: u32, end_ms: u32) -> bool {
+    pub(crate) fn has_any_save_aura(&self, target: UnitId, start_ms: u32, end_ms: u32) -> bool {
         self.save_auras
             .iter()
             .any(|w| w.target == target && w.start_ms <= end_ms && w.end_ms >= start_ms)
@@ -1374,9 +1369,20 @@ impl Ledger {
             .any(|&t| t >= start_ms && t <= end_ms)
     }
 
+    pub(crate) fn has_failed_cast_matching(
+        &self,
+        mut pred: impl FnMut(u32) -> bool,
+        start_ms: u32,
+        end_ms: u32,
+    ) -> bool {
+        self.failed_casts
+            .iter()
+            .any(|&(t, id)| t >= start_ms && t <= end_ms && pred(id))
+    }
+
     #[cfg(test)]
-    pub(crate) fn dr_step_at(&self, target: &str, cat: DrCategory, at_ms: u32) -> u8 {
-        let Some(&st) = self.dr_final.get(&(target.to_string(), cat)) else {
+    pub(crate) fn dr_step_at(&self, target: UnitId, cat: DrCategory, at_ms: u32) -> u8 {
+        let Some(&st) = self.dr_final.get(&(target, cat)) else {
             return 0;
         };
         if st.active_count == 0 && st.step > 0 && at_ms.saturating_sub(st.last_end_ms) > DR_RESET_MS
@@ -1393,22 +1399,24 @@ mod tests {
     use super::*;
     use crate::parse::Event;
 
-    fn make_segment(duration_ms: u32, events: Vec<Event>) -> Segment {
+    fn make_segment(duration_ms: u32, events: Vec<Event>) -> (Segment, UnitId, UnitId) {
         let mut s = Segment::default();
         s.r.duration_ms = duration_ms;
-        s.me = "Player-0".into();
-        s.players.insert("Player-0".into(), parse::Player { team: 0, spec: 261, ..Default::default() });
-        s.players.insert("Player-1".into(), parse::Player { team: 1, spec: 257, ..Default::default() });
+        let p0 = s.guids.intern("Player-0");
+        let p1 = s.guids.intern("Player-1");
+        s.me = p0;
+        s.players.insert(p0, parse::Player { team: 0, spec: 261, ..Default::default() });
+        s.players.insert(p1, parse::Player { team: 1, spec: 257, ..Default::default() });
         s.events = events;
-        s
+        (s, p0, p1)
     }
 
-    fn ev(at: u32, kind: &str, src: &str, dst: &str, id: u32, name: &str) -> Event {
+    fn ev(at: u32, kind: EventKind, src: UnitId, dst: UnitId, id: u32, name: &str) -> Event {
         Event {
             at,
-            kind: kind.into(),
-            src: src.into(),
-            dst: dst.into(),
+            kind,
+            src,
+            dst,
             id,
             name: name.into(),
             school: 1,
@@ -1418,52 +1426,48 @@ mod tests {
 
     #[test]
     fn dr_full_half_immune_and_20s_reset_boundary() {
-        let mut immune_ev = ev(11_000, "SPELL_MISSED", "Player-0", "Player-1", 1833, "Cheap Shot");
+        let (mut s, p0, p1) = make_segment(40_000, vec![]);
+        let mut immune_ev = ev(11_000, EventKind::SpellMissed, p0, p1, 1833, "Cheap Shot");
         immune_ev.extra = "IMMUNE".into();
-        let s = make_segment(
-            40_000,
-            vec![
-                ev(1_000, "SPELL_AURA_APPLIED", "Player-0", "Player-1", 408, "Kidney Shot"),
-                ev(6_000, "SPELL_AURA_REMOVED", "Player-0", "Player-1", 408, "Kidney Shot"),
-                ev(7_000, "SPELL_AURA_APPLIED", "Player-0", "Player-1", 1833, "Cheap Shot"),
-                ev(9_000, "SPELL_AURA_REMOVED", "Player-0", "Player-1", 1833, "Cheap Shot"),
-                immune_ev,
-            ],
-        );
+        s.events = vec![
+            ev(1_000, EventKind::SpellAuraApplied, p0, p1, 408, "Kidney Shot"),
+            ev(6_000, EventKind::SpellAuraRemoved, p0, p1, 408, "Kidney Shot"),
+            ev(7_000, EventKind::SpellAuraApplied, p0, p1, 1833, "Cheap Shot"),
+            ev(9_000, EventKind::SpellAuraRemoved, p0, p1, 1833, "Cheap Shot"),
+            immune_ev,
+        ];
         let l = build(&s);
         assert_eq!(l.control_intervals.len(), 2);
         assert_eq!(l.control_intervals[0].dr_step_applied, 0);
         assert_eq!(l.control_intervals[1].dr_step_applied, 1);
         assert_eq!(l.dr_at_immune.get(&4), Some(&(2, false)));
         // Last stun ended at 9,000 ms: still immune at +19,999 ms (28,999), resets at +20,001 ms (29,001).
-        assert_eq!(l.dr_step_at("Player-1", DrCategory::Stun, 28_999), 2);
-        assert_eq!(l.dr_step_at("Player-1", DrCategory::Stun, 29_000), 2);
-        assert_eq!(l.dr_step_at("Player-1", DrCategory::Stun, 29_001), 0);
+        assert_eq!(l.dr_step_at(p1, DrCategory::Stun, 28_999), 2);
+        assert_eq!(l.dr_step_at(p1, DrCategory::Stun, 29_000), 2);
+        assert_eq!(l.dr_step_at(p1, DrCategory::Stun, 29_001), 0);
     }
 
     #[test]
     fn missing_removal_is_capped_and_root_break_does_not_close_interval() {
+        let (mut s, p0, p1) = make_segment(20_000, vec![]);
         let mut root_break = ev(
             2_500,
-            "SPELL_AURA_BROKEN_SPELL",
-            "Player-0",
-            "Player-1",
+            EventKind::SpellAuraBrokenSpell,
+            p0,
+            p1,
             122,
             "Frost Nova",
         );
         root_break.extra_id = 19434;
         root_break.extra = "Aimed Shot".into();
-        let s = make_segment(
-            20_000,
-            vec![
-                // Frost Nova (max 6000 ms) breaks at 2,500 ms but stays up until REMOVED at 4,000 ms.
-                ev(2_000, "SPELL_AURA_APPLIED", "Player-0", "Player-1", 122, "Frost Nova"),
-                root_break,
-                ev(4_000, "SPELL_AURA_REMOVED", "Player-0", "Player-1", 122, "Frost Nova"),
-                // Kidney Shot (max 5000 ms) never gets a REMOVED line; must cap at 15,000 ms.
-                ev(10_000, "SPELL_AURA_APPLIED", "Player-0", "Player-1", 408, "Kidney Shot"),
-            ],
-        );
+        s.events = vec![
+            // Frost Nova (max 6000 ms) breaks at 2,500 ms but stays up until REMOVED at 4,000 ms.
+            ev(2_000, EventKind::SpellAuraApplied, p0, p1, 122, "Frost Nova"),
+            root_break,
+            ev(4_000, EventKind::SpellAuraRemoved, p0, p1, 122, "Frost Nova"),
+            // Kidney Shot (max 5000 ms) never gets a REMOVED line; must cap at 15,000 ms.
+            ev(10_000, EventKind::SpellAuraApplied, p0, p1, 408, "Kidney Shot"),
+        ];
         let l = build(&s);
         let root = l.control_intervals.iter().find(|c| c.spell_id == 122).unwrap();
         assert_eq!(root.start_ms, 2_000);

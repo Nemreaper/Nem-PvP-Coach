@@ -4,7 +4,7 @@
 //! Each class lives in its own file (`warrior.rs`, `paladin.rs`, ...) so classes can be
 //! authored and audited independently without touching shared engine files.
 
-use crate::parse::{Event, Player, Segment};
+use crate::parse::{Event, EventKind, Player, Segment};
 use crate::{Cooldown, DATA, DeathRule, Finding, Spec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -321,10 +321,10 @@ impl DeathSave {
         match self.kind {
             DamageKind::Magic => hit.school & 126 != 0 && hit.school & 1 == 0,
             DamageKind::Physical => hit.school == 1,
-            DamageKind::Melee => hit.kind == "SWING_DAMAGE",
+            DamageKind::Melee => hit.kind == EventKind::SwingDamage,
             DamageKind::Direct => matches!(
-                hit.kind.as_str(),
-                "SWING_DAMAGE" | "RANGE_DAMAGE" | "SPELL_DAMAGE"
+                hit.kind,
+                EventKind::SwingDamage | EventKind::RangeDamage | EventKind::SpellDamage
             ),
             DamageKind::Any | DamageKind::Redirect => true,
         }

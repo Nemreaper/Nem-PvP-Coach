@@ -17,7 +17,26 @@ mod slips;
 pub use history::*;
 pub use insights::*;
 pub use slips::slip_title;
-const SUPPORTED_BUILD: &str = "12.1.7";
+pub const VERIFIED_BUILDS: &[&str] = &["12.1.7"];
+#[cfg(test)]
+const SUPPORTED_BUILD: &str = VERIFIED_BUILDS[0];
+
+/// True when `build` is in the verified WoW build table for full coaching analysis.
+pub fn is_verified_build(build: &str) -> bool {
+    VERIFIED_BUILDS.contains(&build)
+}
+
+/// Return `(cast_spell_ids, include_pet_casts)` for a tracked spell ID (canonical ID + aliases).
+pub fn spell_cast_matcher(spell_id: u32) -> (Vec<u32>, bool) {
+    if let Some(d) = classes::find_spell_by_cast(spell_id) {
+        let mut ids = Vec::with_capacity(1 + d.cast_aliases.len());
+        ids.push(d.id);
+        ids.extend_from_slice(d.cast_aliases);
+        (ids, d.include_pet_casts)
+    } else {
+        (vec![spell_id], false)
+    }
+}
 #[cfg(target_os = "macos")]
 pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
@@ -25,7 +44,7 @@ pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retai
 pub const RULE_VERSION: i32 = 6;
 /// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
 /// The window reads the logs it still has again; rounds whose logs are gone stay visible.
-pub const DATA_REVISION: u32 = 4;
+pub const DATA_REVISION: u32 = 5;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Outcome {
@@ -82,7 +101,11 @@ pub struct Round {
     /// Engine `(RULE_VERSION, DATA_REVISION)` that analyzed this round.
     #[serde(default)]
     pub rules: (i32, u32),
+    /// Compact 3-card summary findings for card/CLI views.
     pub findings: Vec<Finding>,
+    /// Untruncated owner findings persisted for Review counts and Trends insights.
+    #[serde(default)]
+    pub all_findings: Vec<Finding>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Match {
@@ -131,6 +154,9 @@ pub struct Cooldown {
     /// Leaving it unused is normally fine, so it is never a finding.
     #[serde(default)]
     pub situational: bool,
+    /// Deduplicated cast timestamps (ms from round start) for Review readiness display.
+    #[serde(default)]
+    pub cast_times: Vec<u32>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Control {

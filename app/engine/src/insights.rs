@@ -355,7 +355,12 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
         });
     }
     let mut emitted_kicks = vec![false; r.kicks.len()];
-    for f in &r.findings {
+    let findings_src = if !r.all_findings.is_empty() {
+        &r.all_findings
+    } else {
+        &r.findings
+    };
+    for f in findings_src {
         let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact)
             || r.slips.iter().any(|sl| sl.fact == f.fact);
         if listed || kick_summary(&f.fact) {
@@ -634,9 +639,9 @@ pub fn insights<M: Borrow<Match>>(
                 continue;
             }
 
-            // I2 & I3: actionable mistakes per scored round (supported build + current rules only
-            // so unsupported builds or legacy rule versions cannot distort habits or trend verdicts).
-            if r.replay.build != SUPPORTED_BUILD {
+            // I2 & I3: actionable mistakes per scored round (verified build + current rules only
+            // so unverified builds or legacy rule versions cannot distort habits or trend verdicts).
+            if !is_verified_build(&r.replay.build) {
                 unsupported_habit_rounds += 1;
                 unsupported_trend_rounds += 1;
             } else if !has_current_rules(r) {
@@ -741,8 +746,8 @@ pub fn insights<M: Borrow<Match>>(
                 }
             }
 
-            // I6: control readiness (12.1.7 + current rules only) & Medallion -> CC within 6 s
-            if r.replay.build != SUPPORTED_BUILD {
+            // I6: control readiness (verified build + current rules only) & Medallion -> CC within 6 s
+            if !is_verified_build(&r.replay.build) {
                 tempo.unsupported_rounds += 1;
             } else if !has_current_rules(r) {
                 tempo.older_rule_rounds += 1;
@@ -921,7 +926,7 @@ pub fn insights<M: Borrow<Match>>(
                 {
                     for r in &m.rounds {
                         if is_scored_round(r) {
-                            if r.replay.build != SUPPORTED_BUILD {
+                            if !is_verified_build(&r.replay.build) {
                                 trend.unsupported_rounds += 1;
                             } else if !has_current_rules(r) {
                                 trend.older_rule_rounds += 1;

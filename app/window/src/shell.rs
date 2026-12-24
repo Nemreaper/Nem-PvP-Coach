@@ -32,9 +32,9 @@ impl App {
             .pick_folder()
         {
             let logs = crate::paths::normalize_choice(&p);
-            let mut s = crate::paths::Settings::load(&self.data);
-            s.logs_dir = Some(logs.clone());
-            s.save(&self.data);
+            let _ = self.update_settings(|s| {
+                s.logs_dir = Some(logs.clone());
+            });
             self.logs = Some(logs.clone());
             self.folder = Folder::Unknown;
             self.error = None;
@@ -653,7 +653,16 @@ impl App {
                     size_bytes,
                 } => {
                     self.exporting.remove(&match_id);
-                    self.export_source_cache = Some((match_id, true));
+                    if let Some(m) = self.report.matches.iter().find(|m| m.id == match_id) {
+                        let keys = m
+                            .rounds
+                            .iter()
+                            .map(crate::app::RoundSliceKey::from_round)
+                            .collect();
+                        self.export_source_cache = Some(((match_id, keys), true));
+                    } else {
+                        self.export_source_cache = None;
+                    }
                     let kb = export::format_kb(size_bytes);
                     self.toast = Some(Toast::export_success(
                         format!("Exported {file_name} ({kb} KB)"),
@@ -663,7 +672,16 @@ impl App {
                 }
                 ExportOutcome::MissingLog { match_id } => {
                     self.exporting.remove(&match_id);
-                    self.export_source_cache = Some((match_id, false));
+                    if let Some(m) = self.report.matches.iter().find(|m| m.id == match_id) {
+                        let keys = m
+                            .rounds
+                            .iter()
+                            .map(crate::app::RoundSliceKey::from_round)
+                            .collect();
+                        self.export_source_cache = Some(((match_id, keys), false));
+                    } else {
+                        self.export_source_cache = None;
+                    }
                     self.toast = Some(Toast::export_warning(
                         "Can't export: original WoW combat log file was moved or deleted.",
                         now,
@@ -678,98 +696,130 @@ impl App {
                 }
             }
         }
+        self.poll_timelines();
         loop {
             match self.worker.rx.try_recv() {
-                Ok(msg) => {
-                    self.worker_seen = true;
-                    match msg {
-                        Msg::Progress { done, total } => {
-                            self.importing = Some((done, total));
-                            self.folder = Folder::Ok;
+                Ok(msg) => match msg {
+                    Msg::InitialReport { report, load_ms } => {
+                        self.db_loaded = true;
+                        self.load_ms = load_ms;
+                        if report.matches.is_empty() && !self.report.matches.is_empty() {
+                            continue;
                         }
-                        Msg::Report {
-                            report,
-                            changed,
-                            auto,
-                            files,
-                        } => {
-                            // The very first import of a folder has nothing to compare with.
-                            let first =
-                                self.report.matches.is_empty() && !auto && !self.manual_refresh;
-                            let prev = self.current().map(|m| m.id.clone());
-                            let had_default = self.filters.spec == self.default_spec()
-                                && self.rec_spec == self.default_spec();
-                            self.report = *report;
-                            self.report_gen = self.report_gen.wrapping_add(1);
-                            self.log_files = files;
-                            self.folder = Folder::Ok;
-                            self.importing = None;
-                            self.error = None;
-                            self.pending_reset = false;
-                            self.reset_failed = false;
-                            let n = self.report.matches.len();
-                            self.sel = prev
-                                .as_ref()
-                                .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
-                                .or(n.checked_sub(1));
-                            if had_default {
-                                self.reset_specs();
-                            }
-                            // A round still being written has new lines to read.
-                            self.snapshot = None;
-                            self.export_source_cache = None;
-                            self.status = watching(files);
-                            let told = !first && self.announce(&changed, prev.as_deref(), now);
-                            if !told && self.manual_refresh {
-                                self.toast = Some(Toast::info("No new matches", now));
-                            }
-                            self.manual_refresh = false;
-                            self.apply_args();
+                        let prev = self.current().map(|m| m.id.clone());
+                        let had_default = self.filters.spec == self.default_spec()
+                            && self.rec_spec == self.default_spec();
+                        self.report = (*report).into();
+                        self.report_gen = self.report_gen.wrapping_add(1);
+                        self.sel = prev
+                            .as_ref()
+                            .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
+                            .or_else(|| self.visible().first().copied());
+                        if had_default {
+                            self.reset_specs();
                         }
-                        Msg::Idle { files } => {
-                            self.folder = Folder::Ok;
-                            self.log_files = files;
-                            self.importing = None;
-                            self.export_source_cache = None;
-                            self.clear_failed_snapshot();
-                            self.status = watching(files);
-                            if self.manual_refresh {
-                                self.toast = Some(Toast::info("No new matches", now));
-                            }
-                            self.manual_refresh = false;
-                        }
-                        Msg::ResetCleared => {
-                            self.report = Default::default();
-                            self.report_gen = self.report_gen.wrapping_add(1);
-                            self.sel = None;
-                            self.snapshot = None;
-                            self.export_source_cache = None;
-                            self.news = None;
-                            self.pending_reset = false;
-                            self.reset_failed = false;
-                            self.error = None;
-                        }
-                        Msg::NoFolder => {
-                            self.folder = Folder::Missing;
-                            self.importing = None;
-                            self.pending_reset = false;
-                            self.status = "No WoW folder chosen".into();
-                            self.manual_refresh = false;
-                        }
-                        Msg::Error(e) => {
-                            self.error = Some(e);
-                            self.importing = None;
-                            if self.pending_reset {
-                                self.pending_reset = false;
-                                self.reset_failed = true;
-                            }
-                            self.status = "Import failed".into();
-                            self.manual_refresh = false;
-                        }
+                        self.export_source_cache = None;
+                        self.apply_args();
                     }
-                }
+                    Msg::Progress { done, total } => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.importing = Some((done, total));
+                        self.folder = Folder::Ok;
+                    }
+                    Msg::Report {
+                        report,
+                        changed,
+                        auto,
+                        files,
+                    } => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        // The very first import of a folder has nothing to compare with.
+                        let first =
+                            self.report.matches.is_empty() && !auto && !self.manual_refresh;
+                        let prev = self.current().map(|m| m.id.clone());
+                        let had_default = self.filters.spec == self.default_spec()
+                            && self.rec_spec == self.default_spec();
+                        self.report = (*report).into();
+                        self.report_gen = self.report_gen.wrapping_add(1);
+                        self.log_files = files;
+                        self.folder = Folder::Ok;
+                        self.importing = None;
+                        self.error = None;
+                        self.pending_reset = false;
+                        self.reset_failed = false;
+                        let n = self.report.matches.len();
+                        self.sel = prev
+                            .as_ref()
+                            .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
+                            .or(n.checked_sub(1));
+                        if had_default {
+                            self.reset_specs();
+                        }
+                        // Valid slices stay cached by (round_id, file, start, end); clear only errors.
+                        self.clear_failed_snapshot();
+                        self.export_source_cache = None;
+                        self.status = watching(files);
+                        let told = !first && self.announce(&changed, prev.as_deref(), now);
+                        if !told && self.manual_refresh {
+                            self.toast = Some(Toast::info("No new matches", now));
+                        }
+                        self.manual_refresh = false;
+                        self.apply_args();
+                    }
+                    Msg::Idle { files } => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.folder = Folder::Ok;
+                        self.log_files = files;
+                        self.importing = None;
+                        self.export_source_cache = None;
+                        self.clear_failed_snapshot();
+                        self.status = watching(files);
+                        if self.manual_refresh {
+                            self.toast = Some(Toast::info("No new matches", now));
+                        }
+                        self.manual_refresh = false;
+                    }
+                    Msg::ResetCleared => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.report = Default::default();
+                        self.report_gen = self.report_gen.wrapping_add(1);
+                        self.sel = None;
+                        self.clear_all_snapshots();
+                        self.export_source_cache = None;
+                        self.news = None;
+                        self.pending_reset = false;
+                        self.reset_failed = false;
+                        self.error = None;
+                    }
+                    Msg::NoFolder => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.folder = Folder::Missing;
+                        self.importing = None;
+                        self.pending_reset = false;
+                        self.status = "No WoW folder chosen".into();
+                        self.manual_refresh = false;
+                    }
+                    Msg::Error(e) => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.error = Some(e);
+                        self.importing = None;
+                        if self.pending_reset {
+                            self.pending_reset = false;
+                            self.reset_failed = true;
+                        }
+                        self.status = "Import failed".into();
+                        self.manual_refresh = false;
+                    }
+                },
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.db_loaded = true;
                     self.worker_seen = true;
                     self.importing = None;
                     self.manual_refresh = false;
@@ -1167,8 +1217,10 @@ impl eframe::App for App {
             );
         }
         if let Some(s) = &mut self.shot {
-            let ready = self.worker_seen
+            let ready = self.db_loaded
+                && self.worker_seen
                 && self.importing.is_none()
+                && self.timeline_inflight.is_none()
                 && (self.pending_args.is_none() || self.frames > 400)
                 && self.frames > 15;
             if ready && !s.requested {
@@ -1244,6 +1296,47 @@ mod tests {
     use super::*;
     use crate::app::{ReviewTab, TrendTab};
 
+    fn wait_db(app: &mut App) {
+        let start = std::time::Instant::now();
+        while !app.db_loaded && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.poll(0.0);
+            if !app.db_loaded {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(app.db_loaded, "startup DB load timed out");
+    }
+
+    fn wait_timeline(
+        app: &mut App,
+        round: &engine::Round,
+    ) -> Result<std::sync::Arc<crate::snapshot::Timelines>, String> {
+        let start = std::time::Instant::now();
+        loop {
+            app.poll_timelines();
+            if let crate::app::TimelineState::Ready(res) = app.timelines(round) {
+                return res;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "background timeline load timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn wait_frame_ready(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> String {
+        let start = std::time::Instant::now();
+        loop {
+            let txt = frame(app, ctx, size);
+            if app.timeline_inflight.is_none() || start.elapsed() > std::time::Duration::from_secs(5)
+            {
+                return txt;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn press(app: &mut App, ctx: &egui::Context, key: Key) {
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
@@ -1284,6 +1377,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
         assert_eq!(app.sel, Some(2), "starts on the newest match");
         assert_eq!(app.visible(), [2, 1, 0], "newest first");
         press(&mut app, &ctx, Key::ArrowDown);
@@ -1347,6 +1441,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
         for size in [egui::vec2(1180.0, 720.0), egui::vec2(1440.0, 900.0)] {
             app.page = Page::Matches;
             app.set_round(0);
@@ -1366,8 +1461,7 @@ mod tests {
 
             press(&mut app, &ctx, Key::Enter);
             assert_eq!(app.page, Page::Review);
-            frame(&mut app, &ctx, size);
-            let seen = frame(&mut app, &ctx, size);
+            let seen = wait_frame_ready(&mut app, &ctx, size);
             for word in [
                 "← Matches",
                 "ROUND 1 TIMELINE",
@@ -1475,8 +1569,7 @@ mod tests {
         // Saved results are current: Review says why there is no snapshot.
         let (mut app, ctx) = open(&dir, &logs);
         app.open(0);
-        frame(&mut app, &ctx, size);
-        let seen = frame(&mut app, &ctx, size);
+        let seen = wait_frame_ready(&mut app, &ctx, size);
         assert!(seen.contains("deleted, moved or replaced"), "{seen}");
         drop(app);
 
@@ -1539,6 +1632,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), Instant::now());
+        wait_db(&mut app);
         assert_eq!(app.sel, Some(1), "the unfinished lobby is listed");
         let mut log = std::fs::OpenOptions::new()
             .append(true)
@@ -1602,6 +1696,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
         let size = egui::vec2(1440.0, 900.0);
 
         // Matches tab shows the 6-round Mugambala strip (R1 L, R2 L, R3 W..R6 W).
@@ -1771,15 +1866,18 @@ mod tests {
         // Populate one match per PvP mode bracket.
         let brackets = ["2v2", "3v3", "Shuffle", "RBG", "Blitz", "Unrated BG"];
         for (idx, b) in brackets.iter().enumerate() {
-            app.report.matches.push(Match {
-                id: format!("m-{idx}"),
-                date: "12/17/2026 12:00:00.000-8".into(),
-                bracket: (*b).into(),
-                map: "Nagrand Arena".into(),
-                complete: true,
-                result: Outcome::Win,
-                ..Default::default()
-            });
+            app.report.matches.push(
+                Match {
+                    id: format!("m-{idx}"),
+                    date: "12/17/2026 12:00:00.000-8".into(),
+                    bracket: (*b).into(),
+                    map: "Nagrand Arena".into(),
+                    complete: true,
+                    result: Outcome::Win,
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
 
         // Default modes: 5 rated modes ON, Unrated BG OFF -> 5 visible.
@@ -1846,7 +1944,7 @@ mod tests {
         assert!(cfg.contains("unratedBG = true,"));
 
         // Verify persisted in settings.json.
-        let saved = crate::paths::Settings::load(&dir);
+        let saved = crate::paths::Settings::load(&dir).unwrap();
         assert!(!saved.log_modes.arena_2v2);
         assert!(saved.log_modes.unrated_bg);
 
@@ -1910,7 +2008,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
-        app.report = report;
+        app.report = report.into();
 
         let visible_brackets = |a: &App| -> Vec<String> {
             a.visible()
@@ -2243,7 +2341,8 @@ mod tests {
                 rounds: vec![unpreventable_round],
                 findings: vec![recap.clone()],
                 ..Default::default()
-            },
+            }
+            .into(),
             Match {
                 id: "m-prev".into(),
                 date: "12/17/2026 12:10:00.000-8".into(),
@@ -2256,7 +2355,8 @@ mod tests {
                 rounds: vec![preventable_round],
                 findings: vec![recap],
                 ..Default::default()
-            },
+            }
+            .into(),
         ];
 
         // "Has Mistakes" filter excludes the unpreventable death match and keeps the preventable one.
@@ -2389,7 +2489,7 @@ mod tests {
             });
         }
         app.report.records = engine::records(&matches);
-        app.report.matches = matches;
+        app.report.matches = matches.into_iter().map(std::sync::Arc::new).collect();
         app.report_gen = app.report_gen.wrapping_add(1);
         app.sel = Some(1999);
 
@@ -2561,7 +2661,7 @@ mod tests {
             });
         }
         app.report.records = engine::records(&matches);
-        app.report.matches = matches;
+        app.report.matches = matches.into_iter().map(std::sync::Arc::new).collect();
         app.report_gen = app.report_gen.wrapping_add(1);
         app.page = Page::Trends;
         let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
@@ -2665,7 +2765,7 @@ mod tests {
             });
         }
         app.report.records = engine::records(&matches);
-        app.report.matches = matches;
+        app.report.matches = matches.into_iter().map(std::sync::Arc::new).collect();
         app.report_gen = app.report_gen.wrapping_add(1);
         app.page = Page::Trends;
         let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
@@ -2718,6 +2818,26 @@ mod tests {
         assert!(
             txt.contains("Settings notice") && txt.contains("settings.json.bad"),
             "settings notice must render in UI: {txt}"
+        );
+
+        // Startup with no_detect leaves settings_dirty == false, yet default settings.json was written
+        // after backup so subsequent Settings::update actions (toggle_star, skip_logger, set_log_modes) succeed.
+        assert!(!app.settings_read_failed);
+        app.toggle_star("m-recovered");
+        app.skip_logger();
+        let mut modes = app.log_modes;
+        modes.unrated_bg = true;
+        app.set_log_modes(modes);
+        assert!(!app.settings_read_failed);
+        let saved = crate::paths::Settings::load(&dir)
+            .expect("settings.json must be valid JSON after corrupt recovery + updates");
+        assert_eq!(saved.starred, vec!["m-recovered".to_string()]);
+        assert!(saved.logger_skipped);
+        assert!(saved.log_modes.unrated_bg);
+        assert_eq!(
+            std::fs::read(dir.join("settings.json.bad")).unwrap(),
+            corrupt,
+            "settings.json.bad must still hold original corrupt bytes"
         );
 
         drop(app);
@@ -2834,12 +2954,13 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
         let round = app.report.matches[0].rounds[0].clone();
 
         // Remove the log so timelines() caches a failed snapshot.
         std::fs::remove_file(&log_path).unwrap();
-        assert!(app.timelines(&round).is_err());
-        assert!(app.snapshot.as_ref().is_some_and(|(_, r)| r.is_err()));
+        assert!(wait_timeline(&mut app, &round).is_err());
+        assert!(!app.timeline_failed.is_empty());
 
         // Restore the log and deliver Msg::Idle as happens when Refresh finds no changed manifest entry.
         std::fs::write(&log_path, &log_text).unwrap();
@@ -2853,11 +2974,11 @@ mod tests {
         app.poll(2.0);
 
         assert!(
-            app.snapshot.is_none(),
-            "Msg::Idle must clear cached failed snapshot"
+            app.timeline_failed.is_empty(),
+            "Msg::Idle must clear cached failed snapshots"
         );
         assert!(
-            app.timelines(&round).is_ok(),
+            wait_timeline(&mut app, &round).is_ok(),
             "restored log must load immediately after Idle refresh"
         );
 
@@ -2878,15 +2999,18 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
-        app.report.matches.push(Match {
-            id: "m-keep".into(),
-            date: "12/14/2026 12:00:00.000-8".into(),
-            bracket: "3v3".into(),
-            map: "Nagrand Arena".into(),
-            complete: true,
-            result: Outcome::Win,
-            ..Default::default()
-        });
+        app.report.matches.push(
+            Match {
+                id: "m-keep".into(),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                complete: true,
+                result: Outcome::Win,
+                ..Default::default()
+            }
+            .into(),
+        );
         app.report_gen = app.report_gen.wrapping_add(1);
         app.sel = Some(0);
         app.folder = Folder::Ok;
@@ -3094,6 +3218,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
         app.logger_status = AddonStatus::NotInstalled;
         let size = egui::vec2(1180.0, 720.0);
 
@@ -3119,7 +3244,7 @@ mod tests {
         // Review at 1180x720 with BOTH onboarding banner AND partial-lobby strip open:
         // collect drawn text along with its clip-intersected vertical bounds and prove all 6 players fit!
         app.page = Page::Review;
-        frame(&mut app, &ctx, size);
+        wait_frame_ready(&mut app, &ctx, size);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
             ..Default::default()
@@ -3189,6 +3314,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
 
         // Filter Matches to Starred (empty), while Trends opens match index 2 with list [2, 1, 0].
         app.filters.shelf = crate::app::Shelf::Starred;
@@ -3227,40 +3353,43 @@ mod tests {
             class: "Rogue".into(),
             name: "Subtlety".into(),
         };
-        app.report.matches = vec![Match {
-            id: "cal-m1".into(),
-            date: "12/14/2026 12:00:00.000-8".into(),
-            bracket: "3v3".into(),
-            map: "Nagrand Arena".into(),
-            own: own.clone(),
-            complete: true,
-            result: Outcome::Loss,
-            rounds: vec![engine::Round {
-                id: "cal-r1".into(),
+        app.report.matches = vec![
+            Match {
+                id: "cal-m1".into(),
                 date: "12/14/2026 12:00:00.000-8".into(),
                 bracket: "3v3".into(),
                 map: "Nagrand Arena".into(),
-                duration_ms: 90_000,
+                own: own.clone(),
                 complete: true,
-                has_end: true,
                 result: Outcome::Loss,
-                own,
-                rules: (engine::RULE_VERSION, engine::DATA_REVISION),
-                slips: vec![engine::Slip {
-                    rule: "ctl.stacked".into(),
-                    at_ms: 25_000,
-                    impact: engine::MistakeImpact::High,
-                    confidence: "High".into(),
-                    spell_id: 1833,
-                    target: None,
-                    fact: "Cheap Shot overlapped Hammer of Justice on Holy Priest with 2.1 s left."
-                        .into(),
-                    tip: "Wait until Hammer of Justice is about to fade.".into(),
+                rounds: vec![engine::Round {
+                    id: "cal-r1".into(),
+                    date: "12/14/2026 12:00:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    duration_ms: 90_000,
+                    complete: true,
+                    has_end: true,
+                    result: Outcome::Loss,
+                    own,
+                    rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+                    slips: vec![engine::Slip {
+                        rule: "ctl.stacked".into(),
+                        at_ms: 25_000,
+                        impact: engine::MistakeImpact::High,
+                        confidence: "High".into(),
+                        spell_id: 1833,
+                        target: None,
+                        fact: "Cheap Shot overlapped Hammer of Justice on Holy Priest with 2.1 s left."
+                            .into(),
+                        tip: "Wait until Hammer of Justice is about to fade.".into(),
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        }];
+            }
+            .into(),
+        ];
         app.report.records = engine::records(&app.report.matches);
         app.report_gen = app.report_gen.wrapping_add(1);
         app.open(0);
@@ -3270,6 +3399,354 @@ mod tests {
             txt.contains("Not fair"),
             "Review verdict strip must show Not fair control: {txt}"
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_1_app_startup_with_locked_settings_blocks_overwrite_and_surfaces_notice() {
+        let dir = std::env::temp_dir().join(format!("mc-p0-1-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let original = serde_json::json!({
+            "starred": ["important-match-1"],
+            "logger_skipped": false
+        });
+        let settings_path = dir.join("settings.json");
+        let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+        std::fs::write(&settings_path, &original_bytes).unwrap();
+
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&settings_path)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        struct RestoreMode(std::path::PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        #[cfg(unix)]
+        let _restore_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            RestoreMode(settings_path.clone())
+        };
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        assert!(
+            app.settings_read_failed,
+            "startup read failure must set settings_read_failed"
+        );
+        assert!(
+            app.settings_notice.is_some(),
+            "startup read failure must surface settings_notice"
+        );
+
+        // User actions must NOT wipe or overwrite the unreadable settings.json.
+        app.toggle_star("another-match");
+        app.skip_logger();
+        assert!(app.settings_read_failed);
+
+        #[cfg(windows)]
+        drop(_lock);
+        #[cfg(unix)]
+        drop(_restore_mode);
+
+        assert_eq!(
+            std::fs::read(&settings_path).unwrap(),
+            original_bytes,
+            "settings.json must stay byte-identical while unreadable"
+        );
+
+        // Once readable again, toggle_star merges against the disk copy and preserves important-match-1.
+        app.toggle_star("another-match");
+        assert!(!app.settings_read_failed);
+        let reloaded = crate::paths::Settings::load(&dir).unwrap();
+        assert_eq!(
+            reloaded.starred,
+            vec!["important-match-1".to_string(), "another-match".to_string()]
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_6_unverified_build_shows_analysis_unavailable_instead_of_clean_round() {
+        let dir = std::env::temp_dir().join(format!("mc-p1-6-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        let own = engine::Spec {
+            id: 254,
+            class: "Hunter".into(),
+            name: "Marksmanship".into(),
+        };
+        app.report.matches = vec![
+            Match {
+                id: "m-unverified".into(),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: own.clone(),
+                duration_ms: 90_000,
+                complete: true,
+                result: Outcome::Win,
+                rounds: vec![engine::Round {
+                    id: "r-unverified".into(),
+                    date: "12/14/2026 12:00:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    duration_ms: 90_000,
+                    complete: true,
+                    has_end: true,
+                    result: Outcome::Win,
+                    own,
+                    rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+                    replay: engine::Replay {
+                        build: "12.2.0".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .into(),
+        ];
+        app.report.records = engine::records(&app.report.matches);
+        app.report_gen = app.report_gen.wrapping_add(1);
+
+        // Matches row shows "Unverified build", never "Clean match".
+        app.page = Page::Matches;
+        let matches_txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        assert!(
+            matches_txt.contains("Unverified build"),
+            "Matches row must label unverified builds: {matches_txt}"
+        );
+        assert!(
+            !matches_txt.contains("Clean match"),
+            "Matches row must not say Clean match for unverified build: {matches_txt}"
+        );
+
+        // Review tab shows "Analysis unavailable for build 12.2.0.", never "Clean round".
+        app.open(0);
+        let review_txt = wait_frame_ready(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        assert!(
+            review_txt.contains("Analysis unavailable for build 12.2.0."),
+            "Review must report unverified build: {review_txt}"
+        );
+        assert!(
+            !review_txt.contains("Clean round"),
+            "Review must not say Clean round for unverified build: {review_txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_8_fast_source_check_cache_keying_and_worker_timeline_load() {
+        use crate::worker::testlog::{death, line, round_start};
+        let dir = std::env::temp_dir().join(format!("mc-p1-8-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("WoWCombatLog.txt");
+        let log_text = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        ) + &round_start(10, 0)
+            + &death(60, 0, true)
+            + &line(70, "ARENA_MATCH_END,0,60,0,0");
+        std::fs::write(&log_path, &log_text).unwrap();
+        engine::import(&logs, dir.join("coach.sqlite")).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        wait_db(&mut app);
+
+        let m = app.report.matches[0].clone();
+        let round = m.rounds[0].clone();
+
+        // Fast source availability check succeeds and caches by (match_id, Vec<RoundSliceKey>).
+        assert!(app.source_log_available(&m));
+        let mut shifted_match = (*m).clone();
+        shifted_match.rounds[0].replay.end = log_text.len() as u64 + 1000;
+        assert!(
+            !app.source_log_available(&shifted_match),
+            "changing round slice bounds must miss export_source_cache and fail fast check"
+        );
+
+        // Worker timeline load returns Loading immediately, then Ready(Ok) once background finishes.
+        let initial = app.timelines(&round);
+        assert!(
+            matches!(initial, crate::app::TimelineState::Loading),
+            "timelines() must not block UI thread on first request"
+        );
+        let loaded = wait_timeline(&mut app, &round).expect("timeline must load on worker");
+        assert!(!loaded.is_empty());
+
+        // Same key hits cache synchronously; changed slice end misses cache cleanly.
+        assert!(matches!(
+            app.timelines(&round),
+            crate::app::TimelineState::Ready(Ok(_))
+        ));
+        let mut moved_round = round.clone();
+        moved_round.replay.end = log_text.len() as u64 + 1000;
+        assert!(
+            matches!(app.timelines(&moved_round), crate::app::TimelineState::Loading),
+            "timeline cache must be keyed by (round_id, file, start, end)"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_9_six_round_shuffle_with_undecided_sixth_round_does_not_blame_missing_data() {
+        let dir = std::env::temp_dir().join(format!("mc-p1-9-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        let own = engine::Spec {
+            id: 254,
+            class: "Hunter".into(),
+            name: "Marksmanship".into(),
+        };
+        let mut rounds = Vec::new();
+        for i in 0..6 {
+            let outcome = match i {
+                0 | 2 | 3 => Outcome::Win,
+                1 | 4 => Outcome::Loss,
+                _ => Outcome::Unknown,
+            };
+            rounds.push(engine::Round {
+                id: format!("shuf-r{i}"),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "Shuffle".into(),
+                map: "Nagrand Arena".into(),
+                duration_ms: 60_000,
+                complete: true,
+                has_end: i == 5,
+                result: outcome,
+                own: own.clone(),
+                rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+                ..Default::default()
+            });
+        }
+        app.report.matches = vec![
+            Match {
+                id: "shuf-6-undecided".into(),
+                date: "12/14/2026 12:00:00.000-8".into(),
+                bracket: "Shuffle".into(),
+                map: "Nagrand Arena".into(),
+                own,
+                duration_ms: 360_000,
+                complete: false,
+                result: Outcome::Unknown,
+                rounds,
+                ..Default::default()
+            }
+            .into(),
+        ];
+        app.report.records = engine::records(&app.report.matches);
+        app.report_gen = app.report_gen.wrapping_add(1);
+        app.open(0);
+
+        let txt = wait_frame_ready(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+        assert!(
+            txt.contains("All 6 rounds recorded, but 1 round ended without a death"),
+            "6-round Shuffle with undecided 6th round must explain all 6 recorded: {txt}"
+        );
+        assert!(
+            !txt.contains("Check your combat logger"),
+            "must not blame combat logger when all 6 rounds were recorded: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_2_and_p2_3_async_startup_load_and_cached_mistakes() {
+        use crate::worker::testlog::{death, line, round_start};
+        let dir = std::env::temp_dir().join(format!("mc-p2-23-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log_text = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        ) + &round_start(10, 0)
+            + &death(60, 0, true)
+            + &line(70, "ARENA_MATCH_END,0,60,0,0");
+        std::fs::write(logs.join("WoWCombatLog.txt"), &log_text).unwrap();
+        engine::import(&logs, dir.join("coach.sqlite")).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs),
+            ..Default::default()
+        };
+        // P2-2: App::new returns without loading SQLite synchronously on the UI thread.
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        assert!(!app.db_loaded);
+        assert!(app.report.matches.is_empty());
+
+        wait_db(&mut app);
+        assert_eq!(app.report.matches.len(), 1);
+
+        // P2-3: cached_mistakes returns the same Rc allocation until key changes.
+        let round = app.report.matches[0].rounds[0].clone();
+        let a = app.cached_mistakes(&round);
+        let b = app.cached_mistakes(&round);
+        assert!(std::rc::Rc::ptr_eq(&a, &b));
+
+        app.lobby = !app.lobby;
+        let c = app.cached_mistakes(&round);
+        assert!(!std::rc::Rc::ptr_eq(&a, &c));
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

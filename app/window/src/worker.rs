@@ -21,6 +21,11 @@ pub enum Cmd {
 }
 
 pub enum Msg {
+    /// Initial database load completed on the worker thread (off the UI thread).
+    InitialReport {
+        report: Box<Report>,
+        load_ms: f64,
+    },
     Progress {
         done: usize,
         total: usize,
@@ -45,12 +50,36 @@ pub struct Worker {
     pub rx: Receiver<Msg>,
 }
 
+const PREFIX_HASH_LEN: usize = 4096;
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileCursor {
+    size: u64,
+    modified: u64,
+    #[serde(default)]
+    resume_offset: u64,
+    #[serde(default)]
+    build: String,
+    #[serde(default)]
+    prefix_len: usize,
+    #[serde(default)]
+    prefix_hash: u64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Manifest {
     rule: i32,
     #[serde(default)]
     data: u32,
-    files: BTreeMap<String, (u64, u64)>,
+    #[serde(default)]
+    files: BTreeMap<String, FileCursor>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetryState {
+    meta: (u64, u64),
+    attempts: usize,
+    next_at: Option<Instant>,
 }
 
 struct Watch {
@@ -72,15 +101,40 @@ pub fn signature(r: &engine::Round) -> Sig {
     (r.complete, r.has_end, r.result)
 }
 
-/// Every wait has a fixed upper limit. A match end or round start is imported on the
-/// next poll. A death or preparation aura waits for a quiet log, but never longer than
-/// `MAX_WAIT`. A failed import is tried again after `RETRY`.
+/// Every wait has a fixed upper limit. A match end is imported on the next poll.
+/// A death or preparation aura waits for a quiet log, but never longer than `MAX_WAIT`.
+/// A failed file import retries with bounded backoff (`5s`, `30s`, `5m`) and then stops
+/// until the file's size or modified time changes (or the user triggers Refresh).
 const POLL: Duration = Duration::from_millis(1500);
 const QUIET: Duration = Duration::from_secs(4);
 const MAX_WAIT: Duration = Duration::from_secs(8);
-const RETRY: Duration = Duration::from_secs(5);
+const RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(300),
+];
 /// How far behind the end a new watch starts, to include a line still being written.
 const TAIL: u64 = 4096;
+
+fn fnv1a_prefix(path: &Path, max_len: usize) -> Option<(usize, u64)> {
+    let mut f = File::open(path).ok()?;
+    let cap = max_len.min(PREFIX_HASH_LEN);
+    let mut buf = vec![0u8; cap];
+    let mut read_total = 0usize;
+    while read_total < cap {
+        let n = f.read(&mut buf[read_total..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &buf[..read_total] {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some((read_total, h))
+}
 
 struct State {
     ctx: egui::Context,
@@ -90,19 +144,14 @@ struct State {
     manifest: Manifest,
     logs: Option<PathBuf>,
     known: HashMap<String, Sig>,
+    cache: engine::HistoryCache,
     watch: HashMap<PathBuf, Watch>,
-    retry: Option<Instant>,
+    file_retries: HashMap<String, RetryState>,
     #[cfg(test)]
     db_loads: usize,
 }
 
-pub fn spawn(
-    ctx: egui::Context,
-    data: &Path,
-    logs: Option<PathBuf>,
-    known: HashMap<String, Sig>,
-    watch: bool,
-) -> Worker {
+pub fn spawn(ctx: egui::Context, data: &Path, logs: Option<PathBuf>, watch: bool) -> Worker {
     let (tx, cmd_rx) = channel();
     let (out, rx) = channel();
     let db = data.join("coach.sqlite");
@@ -126,26 +175,31 @@ pub fn spawn(
         manifest_path,
         manifest,
         logs,
-        known,
+        known: HashMap::new(),
+        cache: engine::HistoryCache::default(),
         watch: HashMap::new(),
-        retry: None,
+        file_retries: HashMap::new(),
         #[cfg(test)]
         db_loads: 0,
     };
     std::thread::Builder::new()
         .name("import".into())
         .spawn(move || {
+            // Load saved DB off the UI thread first so saved matches appear immediately.
+            st.load_initial_db();
             // Watch first, then import, so nothing written during an import is missed.
             st.reset_watch();
             st.sync(false);
             loop {
                 match cmd_rx.recv_timeout(POLL) {
                     Ok(Cmd::Refresh) => {
+                        st.file_retries.clear();
                         st.reset_watch();
                         st.sync(false);
                     }
                     Ok(Cmd::SetLogs(p)) => {
                         st.logs = Some(p);
+                        st.file_retries.clear();
                         st.reset_watch();
                         st.sync(false);
                     }
@@ -173,9 +227,9 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn import_file_isolated<F>(path: &Path, f: F) -> Result<engine::ImportSummary, String>
+fn import_file_isolated<F>(path: &Path, f: F) -> Result<engine::IncrementalImport, String>
 where
-    F: FnOnce() -> engine::Result<engine::ImportSummary>,
+    F: FnOnce() -> engine::Result<engine::IncrementalImport>,
 {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
@@ -210,6 +264,47 @@ impl State {
         self.ctx.request_repaint();
     }
 
+    fn load_initial_db(&mut self) {
+        let t = Instant::now();
+        if !self.db.exists() {
+            self.send(Msg::InitialReport {
+                report: Box::new(Report::default()),
+                load_ms: 0.0,
+            });
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.db_loads += 1;
+        }
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine::HistoryCache::load(&self.db)
+        }));
+        match loaded {
+            Ok(Ok(cache)) => {
+                let report = cache.build_report(0, &[]);
+                self.known.clear();
+                for r in report.matches.iter().flat_map(|m| &m.rounds) {
+                    self.known.insert(r.id.clone(), signature(r));
+                }
+                self.cache = cache;
+                self.send(Msg::InitialReport {
+                    report: Box::new(report),
+                    load_ms: t.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            Ok(Err(e)) => {
+                self.send(Msg::Error(format!("Saved results could not be read: {e}")));
+            }
+            Err(payload) => {
+                self.send(Msg::Error(format!(
+                    "Saved results could not be read: {}",
+                    panic_payload_message(payload)
+                )));
+            }
+        }
+    }
+
     fn reset(&mut self) {
         // Delete the import manifest BEFORE the database so a partial failure can never
         // delete `coach.sqlite` while leaving a stale `imported-files.json` behind.
@@ -221,6 +316,7 @@ impl State {
             return;
         }
         self.manifest.files.clear();
+        self.file_retries.clear();
         if let Err(e) = remove_if_exists(&self.db) {
             self.send(Msg::Error(format!(
                 "Could not remove {}: {e}",
@@ -229,92 +325,156 @@ impl State {
             return;
         }
         self.known.clear();
+        self.cache = engine::HistoryCache::default();
         self.send(Msg::ResetCleared);
         self.reset_watch();
         self.sync(false);
     }
 
-    /// Import every log whose size or date changed since the last import.
+    /// Determine `(resume_offset, initial_build)` for `path`, resetting to `(0, "")` if the
+    /// file shrunk, its prefix bytes changed, or no valid cursor exists.
+    fn resume_point(&self, key: &str, path: &Path, size: u64) -> (u64, String) {
+        let Some(prev) = self.manifest.files.get(key) else {
+            return (0, String::new());
+        };
+        if prev.resume_offset == 0 || size < prev.size || size < prev.resume_offset {
+            return (0, String::new());
+        }
+        if prev.prefix_len == 0 {
+            return (0, String::new());
+        }
+        match fnv1a_prefix(path, prev.prefix_len) {
+            Some((got_len, got_hash))
+                if got_len == prev.prefix_len && got_hash == prev.prefix_hash =>
+            {
+                (prev.resume_offset, prev.build.clone())
+            }
+            _ => (0, String::new()),
+        }
+    }
+
     fn sync(&mut self, auto: bool) {
+        self.sync_at(auto, Instant::now());
+    }
+
+    /// Import every log whose size or date changed since the last import, respecting per-file
+    /// bounded backoff retries (`5s`, `30s`, `5m`, then stop until size/mtime changes).
+    fn sync_at(&mut self, auto: bool, now: Instant) {
         let Some(logs) = self.logs.clone().filter(|l| l.is_dir()) else {
             self.send(Msg::NoFolder);
             return;
         };
         let files = list_logs(&logs);
-        let changed: Vec<_> = files
-            .iter()
-            .filter(|(p, size, modified)| {
-                self.manifest.files.get(&p.to_string_lossy().to_string())
-                    != Some(&(*size, *modified))
-            })
-            .cloned()
-            .collect();
+        let mut changed: Vec<(PathBuf, u64, u64)> = Vec::new();
+        for (p, size, modified) in &files {
+            let key = p.to_string_lossy().to_string();
+            if self
+                .manifest
+                .files
+                .get(&key)
+                .is_some_and(|c| c.size == *size && c.modified == *modified)
+            {
+                self.file_retries.remove(&key);
+                continue;
+            }
+            if let Some(rs) = self.file_retries.get(&key).copied() {
+                if rs.meta != (*size, *modified) {
+                    self.file_retries.remove(&key);
+                } else if rs.next_at.is_none_or(|t| now < t) {
+                    continue;
+                }
+            }
+            changed.push((p.clone(), *size, *modified));
+        }
         if changed.is_empty() {
             self.send(Msg::Idle { files: files.len() });
             return;
+        }
+        // Populate in-memory cache once if DB already exists and cache is still empty (e.g. unit tests).
+        if self.cache.is_empty() && self.db.exists() {
+            #[cfg(test)]
+            {
+                self.db_loads += 1;
+            }
+            match engine::HistoryCache::load(&self.db) {
+                Ok(c) => self.cache = c,
+                Err(e) => {
+                    self.send(Msg::Error(format!("Could not read saved results: {e}")));
+                    return;
+                }
+            }
         }
         let total = changed.len();
         let mut imported_any = false;
         let mut errors = vec![];
         for (i, (path, size, modified)) in changed.iter().enumerate() {
             self.send(Msg::Progress { done: i, total });
+            let key = path.to_string_lossy().to_string();
+            let (from_offset, initial_build) = self.resume_point(&key, path, *size);
             let db = &self.db;
-            match import_file_isolated(path, || engine::import_to_db(path, db)) {
+            let cache = &mut self.cache;
+            match import_file_isolated(path, || {
+                cache.import_file(db, path, from_offset, &initial_build)
+            }) {
                 Ok(summary) => {
-                    self.manifest
-                        .files
-                        .insert(path.to_string_lossy().to_string(), (*size, *modified));
+                    self.file_retries.remove(&key);
+                    let (prefix_len, prefix_hash) =
+                        fnv1a_prefix(path, PREFIX_HASH_LEN).unwrap_or((0, 0));
+                    self.manifest.files.insert(
+                        key,
+                        FileCursor {
+                            size: *size,
+                            modified: *modified,
+                            resume_offset: summary.resume_offset,
+                            build: summary.resume_build,
+                            prefix_len,
+                            prefix_hash,
+                        },
+                    );
                     errors.extend(summary.warnings);
                     imported_any = true;
                 }
-                Err(msg) => errors.push(msg),
+                Err(msg) => {
+                    errors.push(msg);
+                    let prev_attempts = self
+                        .file_retries
+                        .get(&key)
+                        .filter(|rs| rs.meta == (*size, *modified))
+                        .map_or(0, |rs| rs.attempts);
+                    let attempts = prev_attempts + 1;
+                    let next_at = RETRY_BACKOFF.get(attempts - 1).map(|&d| now + d);
+                    self.file_retries.insert(
+                        key,
+                        RetryState {
+                            meta: (*size, *modified),
+                            attempts,
+                            next_at,
+                        },
+                    );
+                }
             }
         }
         if let Ok(s) = serde_json::to_string(&self.manifest) {
             let _ = crate::logger_addon::write_atomic(&self.manifest_path, &s);
         }
-        self.retry = (!errors.is_empty()).then(|| Instant::now() + RETRY);
         if !imported_any {
             self.send(Msg::Error(errors.join("\n")));
             return;
         }
-        #[cfg(test)]
-        {
-            self.db_loads += 1;
-        }
-        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine::load(&self.db)
-        }));
-        match loaded {
-            Ok(Ok(mut report)) => {
-                let mut fresh = vec![];
-                for r in report.matches.iter().flat_map(|m| &m.rounds) {
-                    let sig = signature(r);
-                    if self.known.insert(r.id.clone(), sig) != Some(sig) {
-                        fresh.push(r.id.clone());
-                    }
-                }
-                report.warnings.extend(errors);
-                report.files = files.len();
-                self.send(Msg::Report {
-                    report: Box::new(report),
-                    changed: fresh,
-                    auto,
-                    files: files.len(),
-                });
-            }
-            Ok(Err(e)) => {
-                errors.push(format!("Could not read saved results: {e}"));
-                self.send(Msg::Error(errors.join("\n")));
-            }
-            Err(payload) => {
-                errors.push(format!(
-                    "Importer panicked while reading saved results: {}",
-                    panic_payload_message(payload)
-                ));
-                self.send(Msg::Error(errors.join("\n")));
+        let report = self.cache.build_report(files.len(), &errors);
+        let mut fresh = vec![];
+        for r in report.matches.iter().flat_map(|m| &m.rounds) {
+            let sig = signature(r);
+            if self.known.insert(r.id.clone(), sig) != Some(sig) {
+                fresh.push(r.id.clone());
             }
         }
+        self.send(Msg::Report {
+            report: Box::new(report),
+            changed: fresh,
+            auto,
+            files: files.len(),
+        });
     }
 
     fn reset_watch(&mut self) {
@@ -335,15 +495,28 @@ impl State {
         }
     }
 
-    /// Look for new match ends, round starts, deaths and preparation auras, and import
-    /// when one is due. A new log file counts as due after the same bounded wait.
     fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    /// Look for new match ends, deaths, and preparation auras, and import when due.
+    /// Does not import on `ARENA_MATCH_START` alone.
+    fn tick_at(&mut self, now: Instant) {
         let Some(logs) = self.logs.clone().filter(|l| l.is_dir()) else {
             return;
         };
-        let now = Instant::now();
-        let mut ready = self.retry.is_some_and(|t| now >= t);
-        for (p, size, _) in list_logs(&logs) {
+        let files = list_logs(&logs);
+        let mut ready = false;
+        for (p, size, modified) in files {
+            let key = p.to_string_lossy().to_string();
+            if let Some(rs) = self.file_retries.get(&key).copied() {
+                if rs.meta != (size, modified) {
+                    self.file_retries.remove(&key);
+                    ready = true;
+                } else if rs.next_at.is_some_and(|t| now >= t) {
+                    ready = true;
+                }
+            }
             let w = self.watch.entry(p.clone()).or_insert(Watch {
                 at: 0,
                 seen: 0,
@@ -376,8 +549,7 @@ impl State {
             for w in self.watch.values_mut() {
                 w.pending = None;
             }
-            self.retry = None;
-            self.sync(true);
+            self.sync_at(true, now);
         }
     }
 }
@@ -447,7 +619,6 @@ fn scan(path: &Path, from: u64, to: u64, in_arena: bool) -> Found {
                 continue;
             }
             if has(line, b"ARENA_MATCH_START") {
-                found.now = true;
                 found.in_arena = true;
             } else if has(line, b"ARENA_MATCH_END") {
                 found.now = true;
@@ -547,13 +718,19 @@ mod tests {
         assert!(!f_out.later, "UNIT_DIED outside arena must not set later");
         assert!(!f_out.in_arena);
 
-        // Start arena -> inside arena -> UNIT_DIED sets `later == true`.
+        // Start arena -> inside arena -> UNIT_DIED sets `later == true` (ARENA_MATCH_START alone does not set `now`).
+        let start_only = line(10, "ARENA_MATCH_START,1505,42,3v3,1");
+        std::fs::write(&p, &start_only).unwrap();
+        let len_s = std::fs::metadata(&p).unwrap().len();
+        let f_start = scan(&p, 0, len_s, false);
+        assert!(!f_start.now && !f_start.later && f_start.in_arena);
+
         let inside = line(10, "ARENA_MATCH_START,1505,42,3v3,1")
             + &line(20, "UNIT_DIED,0,nil,0,0,Player-1,\"P1\",0x548,0,0");
         std::fs::write(&p, &inside).unwrap();
         let len2 = std::fs::metadata(&p).unwrap().len();
         let f_in = scan(&p, 0, len2, false);
-        assert!(f_in.now && f_in.later && f_in.in_arena);
+        assert!(!f_in.now && f_in.later && f_in.in_arena);
 
         // Incremental scan continuing while `in_arena == true` sees UNIT_DIED as due.
         let death_only = line(30, "UNIT_DIED,0,nil,0,0,Player-2,\"P2\",0x548,0,0");
@@ -591,8 +768,8 @@ mod tests {
         let (mut st, rx) = state(&dir);
         st.sync(false);
         assert_eq!(
-            st.db_loads, 1,
-            "sync across 3 changed files must perform exactly one DB load"
+            st.db_loads, 0,
+            "sync across 3 changed files uses in-memory HistoryCache without full DB re-load"
         );
         let reports = drain(&rx);
         assert_eq!(reports.len(), 1);
@@ -612,9 +789,10 @@ mod tests {
 
         let good_path = Path::new("WoWCombatLog-good.txt");
         let ok = import_file_isolated(good_path, || {
-            Ok(engine::ImportSummary {
+            Ok(engine::IncrementalImport {
                 files: 1,
                 warnings: vec![],
+                ..Default::default()
             })
         })
         .expect("subsequent file must still succeed");
@@ -746,8 +924,9 @@ mod tests {
             manifest: Manifest::default(),
             logs: Some(dir.join("Logs")),
             known: HashMap::new(),
+            cache: engine::HistoryCache::default(),
             watch: HashMap::new(),
-            retry: None,
+            file_retries: HashMap::new(),
             db_loads: 0,
         };
         (st, rx)
@@ -788,7 +967,7 @@ mod tests {
             .open(&path)
             .unwrap();
         // Append, then keep writing once a second and polling until a report arrives.
-        let mut put = |st: &mut State, at: u32, text: String, limit: u32| {
+        let put = |st: &mut State, log: &mut std::fs::File, at: u32, text: String, limit: u32| {
             log.write_all(text.as_bytes()).unwrap();
             for waited in 0..=limit {
                 st.tick();
@@ -811,35 +990,41 @@ mod tests {
         let wins = [true, false, true, true, false, true];
         for (n, &win) in wins.iter().enumerate().take(5) {
             let t = 100 * n as u32;
-            put(&mut st, t, round_start(t, n), 0);
+            // P2-1: ARENA_MATCH_START alone must NOT trigger an immediate import.
+            log.write_all(round_start(t, n).as_bytes()).unwrap();
+            st.tick();
+            assert!(
+                drain(&rx).is_empty(),
+                "ARENA_MATCH_START alone must not trigger import on round {}",
+                n + 1
+            );
             // A death waits for quiet, which never comes here: the upper limit applies.
             let (waited, _) = put(
                 &mut st,
+                &mut log,
                 t + 60,
                 death(t + 60, n, win),
                 MAX_WAIT.as_secs() as u32 + 1,
             );
             assert!(waited >= 7, "{waited}");
         }
-        // Part of round six is seen first: no result for it yet.
-        let (_, (_, partial)) = put(&mut st, 500, round_start(500, 5), 0);
-        let m = partial.matches.last().unwrap();
-        assert_eq!((m.rounds.len(), m.complete), (6, false));
-        assert!(!m.rounds[5].complete);
-        let sixth = m.rounds[5].id.clone();
-        // Its death and the match end arrive, and a 3v3 starts directly after.
+        // Round six starts without importing immediately; then its death and match end arrive.
+        log.write_all(round_start(500, 5).as_bytes()).unwrap();
+        st.tick();
+        assert!(drain(&rx).is_empty());
         let end = death(560, 5, wins[5])
             + &line(570, "ARENA_MATCH_END,0,300,0,0")
             + &line(571, "ARENA_MATCH_START,1505,42,3v3,1");
-        let (waited, (changed, report)) = put(&mut st, 571, end, 0);
+        let (waited, (changed, report)) = put(&mut st, &mut log, 571, end, 0);
         assert_eq!(waited, 0);
-        assert!(changed.contains(&sixth), "the finished round is news");
         assert_eq!(report.matches.len(), 2);
         let shuffle = &report.matches[0];
+        let sixth = shuffle.rounds[5].id.clone();
+        assert!(changed.contains(&sixth), "the finished round is news");
         assert!(shuffle.complete);
         assert_eq!(shuffle.result, engine::Outcome::Win);
         let (waited, (changed, report)) =
-            put(&mut st, 700, line(700, "ARENA_MATCH_END,0,100,0,0"), 0);
+            put(&mut st, &mut log, 700, line(700, "ARENA_MATCH_END,0,100,0,0"), 0);
         let arena = &report.matches[1];
         assert_eq!(
             (waited, arena.bracket.as_str(), arena.rounds[0].has_end),
@@ -848,6 +1033,167 @@ mod tests {
         assert_eq!(changed, std::slice::from_ref(&arena.id));
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn p2_1_incremental_worker_resumes_and_resets_on_shrink_prefix_or_build_change() {
+        let dir = std::env::temp_dir().join(format!("mc-worker-p2-1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("WoWCombatLog-inc.txt");
+        let key = path.to_string_lossy().to_string();
+
+        let header = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        );
+        let r1 = line(10, "ARENA_MATCH_START,1505,42,3v3,1")
+            + &line(50, "ARENA_MATCH_END,0,40,0,0");
+        let r2 = line(100, "ARENA_MATCH_START,1505,42,3v3,1")
+            + &line(140, "ARENA_MATCH_END,0,40,0,0");
+
+        let v1 = format!("{header}{r1}");
+        std::fs::write(&path, &v1).unwrap();
+        let (mut st, rx) = state(&dir);
+        st.sync(false);
+        let rep1 = drain(&rx);
+        assert_eq!(rep1.len(), 1);
+        assert_eq!(rep1[0].1.matches.len(), 1);
+        let cursor1 = st.manifest.files.get(&key).unwrap().clone();
+        assert_eq!(cursor1.resume_offset, v1.len() as u64);
+        assert_eq!(cursor1.build, "12.1.7");
+
+        // Append round 2: resume_point must start at v1.len() with build "12.1.7".
+        let v2 = format!("{v1}{r2}");
+        std::fs::write(&path, &v2).unwrap();
+        let len2 = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(st.resume_point(&key, &path, len2), (v1.len() as u64, "12.1.7".into()));
+        st.sync(false);
+        let rep2 = drain(&rx);
+        assert_eq!(rep2.len(), 1);
+        assert_eq!(rep2[0].1.matches.len(), 2);
+
+        // 1. Shrink file -> resume_point resets to (0, "").
+        std::fs::write(&path, &v1).unwrap();
+        let len_shrunk = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(st.resume_point(&key, &path, len_shrunk), (0, String::new()));
+
+        // 2. Prefix / BUILD_VERSION change with >= size -> resume_point resets to (0, "").
+        let v2_new_build = v2.replace("BUILD_VERSION,12.1.7", "BUILD_VERSION,12.2.0");
+        assert_eq!(v2_new_build.len(), v2.len());
+        std::fs::write(&path, &v2_new_build).unwrap();
+        assert_eq!(
+            st.resume_point(&key, &path, v2_new_build.len() as u64),
+            (0, String::new()),
+            "prefix/BUILD_VERSION change must reset resume_offset to 0"
+        );
+        // Force re-import after build change (touching size by appending a comment/newline)
+        let v2_new_build_plus = format!("{v2_new_build}\r\n");
+        std::fs::write(&path, &v2_new_build_plus).unwrap();
+        st.sync(false);
+        let _ = drain(&rx);
+        assert_eq!(st.manifest.files.get(&key).unwrap().build, "12.2.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_7_failing_file_backs_off_5s_30s_5m_and_stops_until_metadata_changes() {
+        let dir = std::env::temp_dir().join(format!("mc-worker-p1-7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("WoWCombatLog-locked.txt");
+        let body = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        ) + &line(10, "ARENA_MATCH_START,1505,42,3v3,1")
+            + &line(50, "ARENA_MATCH_END,0,40,0,0");
+        std::fs::write(&path, &body).unwrap();
+        let key = path.to_string_lossy().to_string();
+
+        // Make file unreadable so import fails cleanly (Windows exclusive lock; Unix 0o000).
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let (mut st, rx) = state(&dir);
+        st.reset_watch();
+        let t0 = Instant::now();
+
+        // Attempt 1 fails -> schedules +5s.
+        st.sync_at(false, t0);
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::Error(_))));
+        let r1 = st.file_retries[&key];
+        assert_eq!(r1.attempts, 1);
+        assert_eq!(r1.next_at, Some(t0 + Duration::from_secs(5)));
+
+        // Before 5s -> tick_at does nothing.
+        st.tick_at(t0 + Duration::from_secs(4));
+        assert!(rx.try_iter().next().is_none());
+
+        // At +5s -> attempt 2 fails -> schedules +30s.
+        let t1 = t0 + Duration::from_secs(5);
+        st.tick_at(t1);
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::Error(_))));
+        let r2 = st.file_retries[&key];
+        assert_eq!(r2.attempts, 2);
+        assert_eq!(r2.next_at, Some(t1 + Duration::from_secs(30)));
+
+        // At +35s -> attempt 3 fails -> schedules +5m (300s).
+        let t2 = t1 + Duration::from_secs(30);
+        st.tick_at(t2);
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::Error(_))));
+        let r3 = st.file_retries[&key];
+        assert_eq!(r3.attempts, 3);
+        assert_eq!(r3.next_at, Some(t2 + Duration::from_secs(300)));
+
+        // At +335s -> attempt 4 fails -> next_at becomes None (stops retrying).
+        let t3 = t2 + Duration::from_secs(300);
+        st.tick_at(t3);
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::Error(_))));
+        let r4 = st.file_retries[&key];
+        assert_eq!(r4.attempts, 4);
+        assert_eq!(r4.next_at, None);
+
+        // Even an hour later, no more retries fire while size/mtime is unchanged.
+        st.tick_at(t3 + Duration::from_secs(3600));
+        assert!(rx.try_iter().next().is_none());
+
+        // Unlock and append a byte (size changes) -> immediately retries and succeeds!
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\r\n")
+            .unwrap();
+        st.tick_at(t3 + Duration::from_secs(3601));
+        let reps = drain(&rx);
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].1.matches.len(), 1);
+        assert!(!st.file_retries.contains_key(&key));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -901,6 +1247,7 @@ mod tests {
         // 3) Corrupt coach.sqlite during sync -> surfaces Msg::Error cleanly without panicking
         std::fs::write(&st.db, b"CORRUPT SQLITE BYTES").unwrap();
         st.manifest.files.clear();
+        st.cache = engine::HistoryCache::default();
         st.sync(false);
         assert!(
             rx.try_iter().any(|m| matches!(m, Msg::Error(_))),

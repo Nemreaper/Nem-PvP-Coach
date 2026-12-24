@@ -15,12 +15,59 @@ use crate::{
 use eframe::egui;
 use engine::{Match, Outcome, Report};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
     time::Instant,
 };
+
+const TIMELINE_CACHE_CAP: usize = 8;
+
+/// UI wrapper over `engine::Report` holding `Arc<Match>` so Review and exports never deep-clone.
+#[derive(Default)]
+pub struct UiReport {
+    pub matches: Vec<Arc<Match>>,
+    pub records: engine::Records,
+    pub warnings: Vec<String>,
+}
+
+impl From<Report> for UiReport {
+    fn from(r: Report) -> Self {
+        Self {
+            matches: r.matches.into_iter().map(Arc::new).collect(),
+            records: r.records,
+            warnings: r.warnings,
+        }
+    }
+}
+
+/// Cache key for round log slices: invalidated automatically if a round's file or byte bounds move.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct RoundSliceKey {
+    pub round_id: String,
+    pub file: PathBuf,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl RoundSliceKey {
+    pub(crate) fn from_round(r: &engine::Round) -> Self {
+        Self {
+            round_id: r.id.clone(),
+            file: r.replay.file.clone(),
+            start: r.replay.start,
+            end: r.replay.end,
+        }
+    }
+}
+
+/// Asynchronous loading state for a round's `Timelines` snapshot.
+#[derive(Clone)]
+pub(crate) enum TimelineState {
+    Loading,
+    Ready(Result<Arc<Timelines>, String>),
+}
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Page {
@@ -226,7 +273,7 @@ pub(crate) struct TrendsCache {
 
 pub struct App {
     pub data: PathBuf,
-    pub report: Report,
+    pub report: UiReport,
     pub(crate) report_gen: u64,
     pub sel: Option<usize>,
     pub round: usize,
@@ -264,13 +311,21 @@ pub struct App {
     pub status: String,
     pub error: Option<String>,
     pub settings_notice: Option<String>,
+    pub settings_read_failed: bool,
     pub(crate) pending_reset: bool,
     pub(crate) reset_failed: bool,
     pub confirm_reset: bool,
     /// Match whose "not every round logged" strip was closed.
     pub(crate) strip_closed: Option<String>,
-    /// The log lines of the round on screen, read once.
-    pub(crate) snapshot: Option<(String, Result<Rc<Timelines>, String>)>,
+    /// Bounded cache of round log snapshots keyed by `(round_id, file, start, end)`.
+    pub(crate) timeline_cache: HashMap<RoundSliceKey, Arc<Timelines>>,
+    pub(crate) timeline_order: VecDeque<RoundSliceKey>,
+    pub(crate) timeline_failed: HashMap<RoundSliceKey, String>,
+    pub(crate) timeline_inflight: Option<RoundSliceKey>,
+    pub(crate) timeline_req_tx: mpsc::Sender<(RoundSliceKey, String)>,
+    pub(crate) timeline_res_rx: mpsc::Receiver<(RoundSliceKey, Result<Arc<Timelines>, String>)>,
+    /// Cached mistake list for the round currently on screen.
+    pub(crate) mistakes_cache: Option<((u64, RoundSliceKey, bool), Rc<Vec<model::Mistake>>)>,
     pub(crate) matches_cache: Option<Rc<MatchesCache>>,
     pub(crate) trends_cache: Option<Rc<TrendsCache>>,
     pub(crate) zoom: Option<f32>,
@@ -280,6 +335,7 @@ pub struct App {
     pub(crate) started: Instant,
     pub(crate) first_frame: bool,
     pub(crate) load_ms: f64,
+    pub(crate) db_loaded: bool,
     pub(crate) worker_seen: bool,
     pub(crate) shot: Option<Shot>,
     pub(crate) frames: u32,
@@ -287,7 +343,7 @@ pub struct App {
     pub(crate) export_tx: mpsc::Sender<ExportOutcome>,
     pub(crate) export_rx: mpsc::Receiver<ExportOutcome>,
     pub(crate) exporting: BTreeSet<String>,
-    pub(crate) export_source_cache: Option<(String, bool)>,
+    pub(crate) export_source_cache: Option<((String, Vec<RoundSliceKey>), bool)>,
     pub(crate) pending_args: Option<Args>,
     pub(crate) manual_refresh: bool,
     /// When the owner last clicked or pressed a key.
@@ -309,7 +365,11 @@ impl App {
         started: Instant,
     ) -> Self {
         install(&cc.egui_ctx);
-        let (mut settings, settings_notice) = Settings::load_with_notice(&data);
+        let (mut settings, mut settings_notice, settings_read_failed) =
+            match Settings::load_with_notice(&data) {
+                Ok((s, notice)) => (s, notice, false),
+                Err(e) => (Settings::default(), Some(e), true),
+            };
         let logs = args
             .logs
             .clone()
@@ -321,9 +381,14 @@ impl App {
                     paths::detect_logs()
                 }
             });
-        if args.logs.is_none() && settings.logs_dir.is_none() && logs.is_some() {
+        let mut settings_dirty = false;
+        if !settings_read_failed
+            && args.logs.is_none()
+            && settings.logs_dir.is_none()
+            && logs.is_some()
+        {
             settings.logs_dir = logs.clone();
-            settings.save(&data);
+            settings_dirty = true;
         }
         let addons_dir = settings
             .addons_dir
@@ -336,46 +401,67 @@ impl App {
                 }
             })
             .or_else(|| logs.as_deref().and_then(paths::addons_from_logs));
-        if !args.no_detect && settings.addons_dir.is_none() && addons_dir.is_some() {
+        if !settings_read_failed
+            && !args.no_detect
+            && settings.addons_dir.is_none()
+            && addons_dir.is_some()
+        {
             settings.addons_dir = addons_dir.clone();
-            settings.save(&data);
+            settings_dirty = true;
+        }
+        if settings_dirty && let Err(e) = settings.save(&data) {
+            settings_notice = match settings_notice {
+                Some(prev) => Some(format!("{prev}\n{e}")),
+                None => Some(e),
+            };
         }
         let logger_skipped = settings.logger_skipped;
         let log_modes = settings.log_modes;
         let logger_status = logger_addon::detect_status(addons_dir.as_deref(), logger_skipped);
-        let t = Instant::now();
-        let db = data.join("coach.sqlite");
-        let (report, error) = if db.exists() {
-            match engine::load(&db) {
-                Ok(r) => (r, None),
-                Err(e) => (
-                    Report::default(),
-                    Some(format!("Saved results could not be read: {e}")),
-                ),
-            }
-        } else {
-            (Report::default(), None)
-        };
-        let load_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let known = report
-            .matches
-            .iter()
-            .flat_map(|m| &m.rounds)
-            .map(|r| (r.id.clone(), worker::signature(r)))
-            .collect();
+        // P2-2: Move startup SQLite load off the UI thread; the worker sends Msg::InitialReport first.
         let worker = worker::spawn(
             cc.egui_ctx.clone(),
             &data,
             logs.clone(),
-            known,
             args.shot.is_none(),
         );
+        let (timeline_req_tx, timeline_req_rx) = mpsc::channel::<(RoundSliceKey, String)>();
+        let (timeline_res_tx, timeline_res_rx) =
+            mpsc::channel::<(RoundSliceKey, Result<Arc<Timelines>, String>)>();
+        {
+            let ctx = cc.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("timeline".into())
+                .spawn(move || {
+                    while let Ok(mut req) = timeline_req_rx.recv() {
+                        while let Ok(newer) = timeline_req_rx.try_recv() {
+                            req = newer;
+                        }
+                        let (key, date) = req;
+                        let res = Timelines::read_slice(&key.file, key.start, key.end, &date)
+                            .map(Arc::new);
+                        if timeline_res_tx.send((key, res)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+        }
         let updater = Updater::spawn(
             cc.egui_ctx.clone(),
             !cfg!(test) && args.shot.is_none(),
         );
         let (export_tx, export_rx) = mpsc::channel();
-        let (calibration, calibration_notice) = CalibrationStore::load_with_notice(&data);
+        let (calibration, calibration_notice) = match CalibrationStore::load_with_notice(&data) {
+            Ok((c, notice)) => (c, notice),
+            Err(e) => (
+                CalibrationStore {
+                    entries: Vec::new(),
+                    read_failed: true,
+                },
+                Some(e),
+            ),
+        };
         let settings_notice = match (settings_notice, calibration_notice) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (a, b) => a.or(b),
@@ -424,13 +510,20 @@ impl App {
             log_files: 0,
             importing: None,
             status: String::new(),
-            error,
+            error: None,
             settings_notice,
+            settings_read_failed,
             pending_reset: false,
             reset_failed: false,
             confirm_reset: false,
             strip_closed: None,
-            snapshot: None,
+            timeline_cache: HashMap::new(),
+            timeline_order: VecDeque::new(),
+            timeline_failed: HashMap::new(),
+            timeline_inflight: None,
+            timeline_req_tx,
+            timeline_res_rx,
+            mistakes_cache: None,
             matches_cache: None,
             trends_cache: None,
             zoom: args.zoom,
@@ -439,7 +532,8 @@ impl App {
             scroll_list: true,
             started,
             first_frame: true,
-            load_ms,
+            load_ms: 0.0,
+            db_loaded: false,
             worker_seen: false,
             shot: args.shot.clone().map(|path| Shot {
                 path,
@@ -456,7 +550,7 @@ impl App {
             manual_refresh: false,
             last_input: f64::NEG_INFINITY,
             news: None,
-            report,
+            report: UiReport::default(),
         };
         app.sel = app.visible().first().copied();
         app.reset_specs();
@@ -476,7 +570,7 @@ impl App {
         self.rec_spec = self.default_spec();
     }
 
-    pub fn current(&self) -> Option<&Match> {
+    pub fn current(&self) -> Option<&Arc<Match>> {
         self.sel.and_then(|i| self.report.matches.get(i))
     }
 
@@ -698,7 +792,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|s| m.own.label() == *s)
             {
-                spec_refs.push(m);
+                spec_refs.push(m.as_ref());
                 *bracket_counts.entry(m.bracket.as_str()).or_insert(0) += 1;
                 if self.starred.contains(&m.id) {
                     starred_count += 1;
@@ -881,6 +975,7 @@ impl App {
             .matches
             .iter()
             .filter(|m| self.log_modes.allows_bracket(&m.bracket))
+            .map(|m| m.as_ref())
             .collect();
         let filtered: Vec<(usize, &Match)> = engine::filter_matches(
             &self.report.matches,
@@ -960,22 +1055,88 @@ impl App {
         cache
     }
 
-    /// Clear a cached failed/missing-log timeline snapshot so restored logs load on refresh.
+    /// Clear cached failed/missing-log timeline snapshots so restored logs load on refresh.
     pub(crate) fn clear_failed_snapshot(&mut self) {
-        if self.snapshot.as_ref().is_some_and(|(_, r)| r.is_err()) {
-            self.snapshot = None;
+        self.timeline_failed.clear();
+    }
+
+    /// Clear all cached round snapshots and mistakes (used on Reset).
+    pub(crate) fn clear_all_snapshots(&mut self) {
+        self.timeline_cache.clear();
+        self.timeline_order.clear();
+        self.timeline_failed.clear();
+        self.timeline_inflight = None;
+        self.mistakes_cache = None;
+    }
+
+    /// Drain completed background timeline loads into the bounded slice cache.
+    pub(crate) fn poll_timelines(&mut self) {
+        while let Ok((key, res)) = self.timeline_res_rx.try_recv() {
+            if self.timeline_inflight.as_ref() == Some(&key) {
+                self.timeline_inflight = None;
+            }
+            match res {
+                Ok(t) => {
+                    self.timeline_failed.remove(&key);
+                    if !self.timeline_cache.contains_key(&key) {
+                        self.timeline_order.push_back(key.clone());
+                        while self.timeline_order.len() > TIMELINE_CACHE_CAP {
+                            if let Some(evict) = self.timeline_order.pop_front() {
+                                self.timeline_cache.remove(&evict);
+                            }
+                        }
+                    }
+                    self.timeline_cache.insert(key, t);
+                }
+                Err(e) => {
+                    self.timeline_failed.insert(key, e);
+                }
+            }
+        }
+    }
+
+    /// Cached mistakes list for the active round and lobby toggle.
+    pub(crate) fn cached_mistakes(&mut self, r: &engine::Round) -> Rc<Vec<model::Mistake>> {
+        let key = (self.report_gen, RoundSliceKey::from_round(r), self.lobby);
+        if let Some((k, v)) = &self.mistakes_cache
+            && *k == key
+        {
+            return Rc::clone(v);
+        }
+        let v = Rc::new(model::mistakes(r, self.lobby));
+        self.mistakes_cache = Some((key, Rc::clone(&v)));
+        v
+    }
+
+    /// Safely read, update, and atomically persist `settings.json`.
+    /// Aborts without overwriting if `settings.json` cannot be read or saved, surfacing a notice.
+    pub(crate) fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        match Settings::update(&self.data, f) {
+            Ok(updated) => {
+                self.settings_read_failed = false;
+                Ok(updated)
+            }
+            Err(e) => {
+                if Settings::load(&self.data).is_err() {
+                    self.settings_read_failed = true;
+                }
+                self.settings_notice = Some(e.clone());
+                Err(e)
+            }
         }
     }
 
     pub fn toggle_star(&mut self, id: &str) {
-        if let Some(i) = self.starred.iter().position(|s| s == id) {
-            self.starred.remove(i);
-        } else {
-            self.starred.push(id.into());
+        let id_owned = id.to_string();
+        if let Ok(updated) = self.update_settings(|s| {
+            if let Some(i) = s.starred.iter().position(|x| x == &id_owned) {
+                s.starred.remove(i);
+            } else {
+                s.starred.push(id_owned);
+            }
+        }) {
+            self.starred = updated.starred;
         }
-        let mut s = Settings::load(&self.data);
-        s.starred = self.starred.clone();
-        s.save(&self.data);
     }
 
     pub fn refresh_logger_status(&mut self) {
@@ -989,9 +1150,9 @@ impl App {
             .pick_folder()
         {
             let addons = paths::normalize_addons_choice(&p);
-            let mut s = Settings::load(&self.data);
-            s.addons_dir = Some(addons.clone());
-            s.save(&self.data);
+            let _ = self.update_settings(|s| {
+                s.addons_dir = Some(addons.clone());
+            });
             self.addons_dir = Some(addons);
             self.logger_error = None;
             self.refresh_logger_status();
@@ -1012,11 +1173,12 @@ impl App {
                 self.logger_error = None;
                 self.logger_skipped = false;
                 self.logger_just_installed = true;
-                let mut s = Settings::load(&self.data);
-                s.addons_dir = Some(dir);
-                s.logger_skipped = false;
-                s.log_modes = self.log_modes;
-                s.save(&self.data);
+                let modes = self.log_modes;
+                let _ = self.update_settings(|s| {
+                    s.addons_dir = Some(dir);
+                    s.logger_skipped = false;
+                    s.log_modes = modes;
+                });
                 self.refresh_logger_status();
                 self.toast = Some(Toast::info(
                     "Installed. Type /reload if WoW is already open.",
@@ -1032,9 +1194,9 @@ impl App {
     pub fn skip_logger(&mut self) {
         self.logger_skipped = true;
         self.logger_error = None;
-        let mut s = Settings::load(&self.data);
-        s.logger_skipped = true;
-        s.save(&self.data);
+        let _ = self.update_settings(|s| {
+            s.logger_skipped = true;
+        });
         self.refresh_logger_status();
     }
 
@@ -1059,9 +1221,9 @@ impl App {
             return;
         }
         self.log_modes = modes;
-        let mut s = Settings::load(&self.data);
-        s.log_modes = modes;
-        s.save(&self.data);
+        let _ = self.update_settings(|s| {
+            s.log_modes = modes;
+        });
         if let Some(i) = self.sel
             && let Some(m) = self.report.matches.get(i)
             && !self.log_modes.allows_bracket(&m.bracket)
@@ -1080,32 +1242,38 @@ impl App {
         }
     }
 
-    /// The round's log lines, read the first time they are asked for.
-    pub(crate) fn timelines(&mut self, r: &engine::Round) -> Result<Rc<Timelines>, String> {
-        if let Some((id, t)) = &self.snapshot
-            && *id == r.id
-        {
-            return t.clone();
+    /// Request or read the round's log snapshot without blocking the UI thread.
+    pub(crate) fn timelines(&mut self, r: &engine::Round) -> TimelineState {
+        let key = RoundSliceKey::from_round(r);
+        if let Some(t) = self.timeline_cache.get(&key) {
+            return TimelineState::Ready(Ok(Arc::clone(t)));
         }
-        let t = Timelines::read(r).map(Rc::new);
-        self.snapshot = Some((r.id.clone(), t.clone()));
-        t
+        if let Some(e) = self.timeline_failed.get(&key) {
+            return TimelineState::Ready(Err(e.clone()));
+        }
+        if self.timeline_inflight.as_ref() != Some(&key) {
+            let _ = self.timeline_req_tx.send((key.clone(), r.date.clone()));
+            self.timeline_inflight = Some(key);
+        }
+        TimelineState::Loading
     }
 
     /// Cached check for whether `m`'s source combat log is still present on disk.
     pub(crate) fn source_log_available(&mut self, m: &Match) -> bool {
-        if let Some((id, ok)) = &self.export_source_cache
+        let keys: Vec<RoundSliceKey> = m.rounds.iter().map(RoundSliceKey::from_round).collect();
+        if let Some(((id, cached_keys), ok)) = &self.export_source_cache
             && id == &m.id
+            && cached_keys == &keys
         {
             return *ok;
         }
         let ok = export::source_log_available(m);
-        self.export_source_cache = Some((m.id.clone(), ok));
+        self.export_source_cache = Some(((m.id.clone(), keys), ok));
         ok
     }
 
     /// Launch a non-blocking single-match `.zip` export on a background thread.
-    pub fn export_match(&mut self, m: Match, ctx: egui::Context) {
+    pub fn export_match(&mut self, m: Arc<Match>, ctx: egui::Context) {
         if !self.exporting.insert(m.id.clone()) {
             return;
         }
@@ -1143,6 +1311,11 @@ impl App {
                 self.page = page_named(p);
             }
             return;
+        }
+        if let Some(s) = &args.spec {
+            let s = (s != "all").then(|| s.clone());
+            self.filters.spec = s.clone();
+            self.rec_spec = s;
         }
         if let Some(q) = &args.select {
             let q = q.to_lowercase();

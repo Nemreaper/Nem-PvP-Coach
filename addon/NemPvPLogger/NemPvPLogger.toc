@@ -3,6 +3,7 @@
 ## Notes: Automatically records PvP combat logs for Nem PvP Coach.
 ## Author: Nemreaper
 ## Version: 1.0.0
+## SavedVariablesPerCharacter: NemPvPLoggerOwned
 
 Config.lua
 NemPvPLogger.lua

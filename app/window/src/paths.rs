@@ -171,48 +171,88 @@ pub struct Settings {
     pub log_modes: LogModes,
 }
 impl Settings {
-    pub fn load(dir: &Path) -> Self {
-        Self::load_with_notice(dir).0
-    }
-
-    /// Load `settings.json`. If the file exists but cannot be parsed, preserve the original
-    /// corrupt bytes in `settings.json.bad` before returning defaults and a user-visible notice.
-    pub fn load_with_notice(dir: &Path) -> (Self, Option<String>) {
+    /// Load `settings.json`, returning `Ok(Default)` only if the file does not exist.
+    /// Any I/O error or parse error returns `Err` so callers never silently overwrite
+    /// unreadable or corrupt user data with defaults.
+    pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join("settings.json");
         let bytes = match fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => {
-                return (
-                    Self::default(),
-                    Some(format!(
-                        "Could not read settings.json ({e}). Default settings were loaded."
-                    )),
-                );
+                return Err(format!(
+                    "Could not read settings.json ({e}). Saving settings is paused to protect existing data."
+                ));
+            }
+        };
+        serde_json::from_slice::<Self>(&bytes).map_err(|e| {
+            format!(
+                "Could not parse settings.json ({e}). Saving settings is paused to protect existing data."
+            )
+        })
+    }
+
+    /// Load `settings.json` at startup.
+    /// - Missing file -> `Ok((Default, None))`.
+    /// - I/O read failure -> `Err(notice)` (caller must block saves until a re-read succeeds).
+    /// - Corrupt JSON -> backs up original bytes to `settings.json.bad`, atomically writes default
+    ///   `settings.json` so subsequent `Settings::update` calls succeed, and returns
+    ///   `Ok((Default, Some(notice)))`; returns `Err(notice)` if backup or default write fails.
+    pub fn load_with_notice(dir: &Path) -> Result<(Self, Option<String>), String> {
+        let path = dir.join("settings.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Could not read settings.json ({e}). Default settings were loaded and saving is paused until settings.json can be read again."
+                ));
             }
         };
         match serde_json::from_slice::<Self>(&bytes) {
-            Ok(settings) => (settings, None),
+            Ok(settings) => Ok((settings, None)),
             Err(_) => {
                 let bad_path = dir.join("settings.json.bad");
-                if crate::logger_addon::write_atomic_bytes(&bad_path, &bytes).is_err() {
-                    let _ = fs::write(&bad_path, &bytes);
+                if let Err(e) = crate::logger_addon::write_atomic_bytes(&bad_path, &bytes)
+                    .or_else(|_| fs::write(&bad_path, &bytes))
+                {
+                    return Err(format!(
+                        "Saved settings could not be parsed and backing them up to settings.json.bad failed ({e}). Saving is paused to protect settings.json."
+                    ));
                 }
-                (
-                    Self::default(),
+                let defaults = Self::default();
+                if let Err(e) = defaults.save(dir) {
+                    return Err(format!(
+                        "Saved settings could not be parsed (backed up to settings.json.bad), and writing default settings.json failed ({e}). Saving is paused."
+                    ));
+                }
+                Ok((
+                    defaults,
                     Some(
                         "Saved settings could not be read and were reset to defaults. The original file was backed up to settings.json.bad."
                             .into(),
                     ),
-                )
+                ))
             }
         }
     }
 
-    pub fn save(&self, dir: &Path) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = crate::logger_addon::write_atomic(&dir.join("settings.json"), &s);
-        }
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let s = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Could not serialize settings.json: {e}"))?;
+        crate::logger_addon::write_atomic(&dir.join("settings.json"), &s)
+            .map_err(|e| format!("Could not save settings.json: {e}"))
+    }
+
+    /// Read `settings.json`, apply `f`, and save atomically.
+    /// Aborts without writing if reading or parsing `settings.json` fails.
+    pub fn update(dir: &Path, f: impl FnOnce(&mut Self)) -> Result<Self, String> {
+        let mut s = Self::load(dir)?;
+        f(&mut s);
+        s.save(dir)?;
+        Ok(s)
     }
 }
 
@@ -238,52 +278,81 @@ pub struct CalibrationEntry {
 pub struct CalibrationStore {
     #[serde(default)]
     pub entries: Vec<CalibrationEntry>,
+    /// True when the startup read failed with an I/O error; blocks saves until a re-read succeeds.
+    #[serde(skip)]
+    pub read_failed: bool,
 }
 
 impl CalibrationStore {
-    #[allow(dead_code)]
-    pub fn load(dir: &Path) -> Self {
-        Self::load_with_notice(dir).0
-    }
-
-    /// Load `calibration.json`. If the file exists but cannot be parsed, preserve the original
-    /// corrupt bytes in `calibration.json.bad` before returning an empty store and a notice.
-    pub fn load_with_notice(dir: &Path) -> (Self, Option<String>) {
+    pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join("calibration.json");
         let bytes = match fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => {
-                return (
-                    Self::default(),
-                    Some(format!(
-                        "Could not read calibration.json ({e}). Calibration verdicts were reset."
-                    )),
-                );
+                return Err(format!(
+                    "Could not read calibration.json ({e}). Saving calibration verdicts is paused to protect existing data."
+                ));
+            }
+        };
+        serde_json::from_slice::<Self>(&bytes).map_err(|e| {
+            format!(
+                "Could not parse calibration.json ({e}). Saving calibration verdicts is paused to protect existing data."
+            )
+        })
+    }
+
+    /// Load `calibration.json` at startup.
+    /// - Missing file -> `Ok((Default, None))`.
+    /// - I/O read failure -> `Err(notice)` (caller must set `read_failed = true` and block saves).
+    /// - Corrupt JSON -> backs up original bytes to `calibration.json.bad` and returns
+    ///   `Ok((Default, Some(notice)))` if backup succeeded, or `Err(notice)` if backup failed.
+    pub fn load_with_notice(dir: &Path) -> Result<(Self, Option<String>), String> {
+        let path = dir.join("calibration.json");
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Could not read calibration.json ({e}). Saving calibration verdicts is paused until calibration.json can be read again."
+                ));
             }
         };
         match serde_json::from_slice::<Self>(&bytes) {
-            Ok(store) => (store, None),
+            Ok(store) => Ok((store, None)),
             Err(_) => {
                 let bad_path = dir.join("calibration.json.bad");
-                if crate::logger_addon::write_atomic_bytes(&bad_path, &bytes).is_err() {
-                    let _ = fs::write(&bad_path, &bytes);
+                if let Err(e) = crate::logger_addon::write_atomic_bytes(&bad_path, &bytes)
+                    .or_else(|_| fs::write(&bad_path, &bytes))
+                {
+                    return Err(format!(
+                        "Saved calibration verdicts could not be parsed and backing them up to calibration.json.bad failed ({e}). Saving is paused to protect calibration.json."
+                    ));
                 }
-                (
+                Ok((
                     Self::default(),
                     Some(
                         "Saved calibration verdicts could not be read and were reset. The original file was backed up to calibration.json.bad."
                             .into(),
                     ),
-                )
+                ))
             }
         }
     }
 
-    pub fn save(&self, dir: &Path) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = crate::logger_addon::write_atomic(&dir.join("calibration.json"), &s);
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        if self.read_failed {
+            return Err(
+                "Saving calibration.json is paused because the file could not be read at startup."
+                    .into(),
+            );
         }
+        let s = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Could not serialize calibration.json: {e}"))?;
+        crate::logger_addon::write_atomic(&dir.join("calibration.json"), &s)
+            .map_err(|e| format!("Could not save calibration.json: {e}"))
     }
 
     pub fn verdict_for(
@@ -300,7 +369,8 @@ impl CalibrationStore {
     }
 
     /// Toggle a verdict for a specific finding and persist atomically.
-    /// Clicking the already-active verdict clears it and returns `None`.
+    /// Clicking the already-active verdict clears it and returns `Ok(None)`.
+    /// If reading or saving fails, leaves existing disk data untouched and returns `Err`.
     pub fn toggle(
         &mut self,
         dir: &Path,
@@ -309,7 +379,13 @@ impl CalibrationStore {
         rule: &str,
         fact: &str,
         verdict: CalibrationVerdict,
-    ) -> Option<CalibrationVerdict> {
+    ) -> Result<Option<CalibrationVerdict>, String> {
+        if self.read_failed {
+            let reloaded = Self::load(dir)?;
+            self.entries = reloaded.entries;
+            self.read_failed = false;
+        }
+        let prev = self.entries.clone();
         let out = if let Some(idx) = self.entries.iter().position(|e| {
             e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact
         }) {
@@ -330,8 +406,11 @@ impl CalibrationStore {
             });
             Some(verdict)
         };
-        self.save(dir);
-        out
+        if let Err(e) = self.save(dir) {
+            self.entries = prev;
+            return Err(e);
+        }
+        Ok(out)
     }
 
     /// Return `(fair_count, total_count, fair_pct)` for a given rule slug.
@@ -740,7 +819,7 @@ mod tests {
             r#"{"logs_dir": "C:/WoW/_retail_/Logs", "starred": ["m1"]}"#,
         )
         .unwrap();
-        let s = Settings::load(&t);
+        let s = Settings::load(&t).unwrap();
         assert_eq!(s.starred, vec!["m1"]);
         assert_eq!(s.addons_dir, None);
         assert!(!s.logger_skipped);
@@ -811,7 +890,7 @@ mod tests {
         let corrupt = b"{ \"logs_dir\": \"C:/WoW\", \"starred\": [\"m1\", corrupt";
         fs::write(t.join("settings.json"), corrupt).unwrap();
 
-        let (mut loaded, notice) = Settings::load_with_notice(&t);
+        let (mut loaded, notice) = Settings::load_with_notice(&t).unwrap();
         assert!(
             notice
                 .as_deref()
@@ -827,13 +906,13 @@ mod tests {
 
         // Saving defaults afterwards atomically replaces settings.json without touching .bad.
         loaded.logs_dir = Some(PathBuf::from("C:/Detected/Logs"));
-        loaded.save(&t);
+        loaded.save(&t).unwrap();
         assert_eq!(
             fs::read(t.join("settings.json.bad")).unwrap(),
             corrupt,
             "settings.json.bad must remain untouched after saving defaults"
         );
-        let (reloaded, notice2) = Settings::load_with_notice(&t);
+        let (reloaded, notice2) = Settings::load_with_notice(&t).unwrap();
         assert!(notice2.is_none());
         assert_eq!(reloaded.logs_dir, Some(PathBuf::from("C:/Detected/Logs")));
 
@@ -854,10 +933,12 @@ mod tests {
         let _ = fs::remove_dir_all(&t);
         fs::create_dir_all(&t).unwrap();
 
-        let mut store = CalibrationStore::load(&t);
+        let mut store = CalibrationStore::load(&t).unwrap();
         assert!(store.entries.is_empty());
 
-        let v1 = store.toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::Fair);
+        let v1 = store
+            .toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::Fair)
+            .unwrap();
         assert_eq!(v1, Some(CalibrationVerdict::Fair));
         assert_eq!(
             store.verdict_for("r1", 10_000, "ctl.walled", "Fact A"),
@@ -865,16 +946,20 @@ mod tests {
         );
 
         // Reload from disk verifies atomic persistence.
-        let reloaded = CalibrationStore::load(&t);
+        let reloaded = CalibrationStore::load(&t).unwrap();
         assert_eq!(
             reloaded.verdict_for("r1", 10_000, "ctl.walled", "Fact A"),
             Some(CalibrationVerdict::Fair)
         );
 
         // Switching to NotFair updates in place; clicking NotFair again clears it.
-        let v2 = store.toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair);
+        let v2 = store
+            .toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair)
+            .unwrap();
         assert_eq!(v2, Some(CalibrationVerdict::NotFair));
-        let v3 = store.toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair);
+        let v3 = store
+            .toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair)
+            .unwrap();
         assert_eq!(v3, None);
         assert!(store.entries.is_empty());
 
@@ -912,7 +997,7 @@ mod tests {
         let corrupt = b"{ \"entries\": [{\"round_id\": \"r1\", broken";
         fs::write(t.join("calibration.json"), corrupt).unwrap();
 
-        let (mut loaded, notice) = CalibrationStore::load_with_notice(&t);
+        let (mut loaded, notice) = CalibrationStore::load_with_notice(&t).unwrap();
         assert!(
             notice
                 .as_deref()
@@ -927,13 +1012,15 @@ mod tests {
         );
 
         // Saving a fresh verdict afterwards atomically replaces calibration.json without touching .bad.
-        loaded.toggle(&t, "r2", 5_000, "ctl.walled", "Fact B", CalibrationVerdict::Fair);
+        loaded
+            .toggle(&t, "r2", 5_000, "ctl.walled", "Fact B", CalibrationVerdict::Fair)
+            .unwrap();
         assert_eq!(
             fs::read(t.join("calibration.json.bad")).unwrap(),
             corrupt,
             "calibration.json.bad must remain untouched after saving new verdicts"
         );
-        let (reloaded, notice2) = CalibrationStore::load_with_notice(&t);
+        let (reloaded, notice2) = CalibrationStore::load_with_notice(&t).unwrap();
         assert!(notice2.is_none());
         assert_eq!(
             reloaded.verdict_for("r2", 5_000, "ctl.walled", "Fact B"),
@@ -958,7 +1045,7 @@ mod tests {
 
         // 1) 0-byte empty settings.json -> backs up to .bad and returns defaults + notice
         fs::write(t.join("settings.json"), b"").unwrap();
-        let (s, notice) = Settings::load_with_notice(&t);
+        let (s, notice) = Settings::load_with_notice(&t).unwrap();
         assert!(notice.is_some());
         assert!(s.starred.is_empty());
         assert_eq!(fs::read(t.join("settings.json.bad")).unwrap(), b"");
@@ -969,7 +1056,7 @@ mod tests {
             r#"{"schema_version": 999, "future_flag": true, "starred": ["m9"], "log_modes": {"arena_2v2": false, "extra_mode": true}}"#,
         )
         .unwrap();
-        let (s2, notice2) = Settings::load_with_notice(&t);
+        let (s2, notice2) = Settings::load_with_notice(&t).unwrap();
         assert!(notice2.is_none());
         assert_eq!(s2.starred, vec!["m9"]);
         assert!(!s2.log_modes.arena_2v2);
@@ -982,7 +1069,7 @@ mod tests {
             "[]",
         ] {
             fs::write(t.join("settings.json"), bad).unwrap();
-            let (sb, nb) = Settings::load_with_notice(&t);
+            let (sb, nb) = Settings::load_with_notice(&t).unwrap();
             assert!(nb.is_some(), "expected notice for {bad}");
             assert!(sb.starred.is_empty());
         }
@@ -993,7 +1080,7 @@ mod tests {
             r#"{"entries":[{"round_id":"r1","at_ms":-5,"rule":"x","fact":"y","verdict":"fair"}]}"#,
         )
         .unwrap();
-        let (c_neg, n_neg) = CalibrationStore::load_with_notice(&t);
+        let (c_neg, n_neg) = CalibrationStore::load_with_notice(&t).unwrap();
         assert!(n_neg.is_some());
         assert!(c_neg.entries.is_empty());
 
@@ -1005,7 +1092,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (c_max, n_max) = CalibrationStore::load_with_notice(&t);
+        let (c_max, n_max) = CalibrationStore::load_with_notice(&t).unwrap();
         assert!(n_max.is_none());
         assert_eq!(c_max.entries.len(), 1);
         assert_eq!(c_max.entries[0].at_ms, u32::MAX);
@@ -1022,7 +1109,7 @@ mod tests {
 
         // Missing directory load returns defaults cleanly with no notice
         let missing = base.join("never-created");
-        let (s_missing, n_missing) = Settings::load_with_notice(&missing);
+        let (s_missing, n_missing) = Settings::load_with_notice(&missing).unwrap();
         assert!(n_missing.is_none());
         assert!(s_missing.starred.is_empty());
 
@@ -1032,13 +1119,13 @@ mod tests {
             starred: vec!["ok".into()],
             ..Default::default()
         };
-        s.save(&unicode_dir);
-        let (reloaded, notice) = Settings::load_with_notice(&unicode_dir);
+        s.save(&unicode_dir).unwrap();
+        let (reloaded, notice) = Settings::load_with_notice(&unicode_dir).unwrap();
         assert!(notice.is_none());
         assert_eq!(reloaded.starred, vec!["ok"]);
 
         // Read-only target (settings.json on Windows; parent dir on Unix, where rename(2) replaces read-only files):
-        // saving must not panic or destroy the existing file
+        // saving must return Err without panicking or destroying the existing file
         #[cfg(windows)]
         {
             let settings_path = unicode_dir.join("settings.json");
@@ -1053,7 +1140,7 @@ mod tests {
         }
 
         s.starred.push("should-not-overwrite".into());
-        s.save(&unicode_dir);
+        let save_err = s.save(&unicode_dir);
 
         // Clear read-only before assertions and cleanup
         #[cfg(windows)]
@@ -1069,7 +1156,11 @@ mod tests {
             fs::set_permissions(&unicode_dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let (still_good, _) = Settings::load_with_notice(&unicode_dir);
+        assert!(
+            save_err.is_err(),
+            "P1-11: read-only settings.json save must surface Err"
+        );
+        let (still_good, _) = Settings::load_with_notice(&unicode_dir).unwrap();
         assert_eq!(still_good.starred, vec!["ok"]);
 
         // Stale .copying dir from interrupted copy_once is cleaned and replaced cleanly
@@ -1083,6 +1174,222 @@ mod tests {
         copy_once(&old, &new);
         assert_eq!(fs::read(new.join("coach.sqlite")).unwrap(), b"good");
         assert!(!new.join("half.tmp").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p0_1_unreadable_settings_and_calibration_stay_byte_identical_and_recover() {
+        let base = std::env::temp_dir().join(format!("mc-p0-1-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let settings_path = base.join("settings.json");
+        let cal_path = base.join("calibration.json");
+        let original_settings = Settings {
+            logs_dir: Some(PathBuf::from("C:/WoW/_retail_/Logs")),
+            starred: vec!["star-1".into(), "star-2".into()],
+            addons_dir: Some(PathBuf::from("C:/WoW/_retail_/Interface/AddOns")),
+            logger_skipped: false,
+            log_modes: LogModes::default(),
+        };
+        original_settings.save(&base).unwrap();
+        let original_settings_bytes = fs::read(&settings_path).unwrap();
+
+        let mut original_cal = CalibrationStore::default();
+        original_cal
+            .toggle(&base, "r-keep", 12_000, "ctl.walled", "Kept verdict", CalibrationVerdict::Fair)
+            .unwrap();
+        let original_cal_bytes = fs::read(&cal_path).unwrap();
+
+        // Make both files unreadable (exclusive lock on Windows; mode 0o000 + dir 0o555 on Unix).
+        #[cfg(windows)]
+        let (_lock_s, _lock_c) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let ls = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&settings_path)
+                .unwrap();
+            let lc = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&cal_path)
+                .unwrap();
+            (ls, lc)
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(&cal_path, fs::Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let load_s = Settings::load_with_notice(&base);
+        let update_s = Settings::update(&base, |s| s.starred.push("star-3".into()));
+
+        let load_c = CalibrationStore::load_with_notice(&base);
+        let mut blocked_cal = CalibrationStore {
+            entries: Vec::new(),
+            read_failed: true,
+        };
+        let save_c = blocked_cal.save(&base);
+        let toggle_c = blocked_cal.toggle(
+            &base,
+            "r-new",
+            5_000,
+            "ctl.empty",
+            "New verdict",
+            CalibrationVerdict::NotFair,
+        );
+
+        // Restore readability before assertions and cleanup.
+        #[cfg(windows)]
+        drop((_lock_s, _lock_c));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&cal_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert!(load_s.is_err(), "unreadable settings.json must return Err");
+        assert!(update_s.is_err(), "Settings::update must abort on read error");
+        assert!(load_c.is_err(), "unreadable calibration.json must return Err");
+        assert!(save_c.is_err(), "blocked CalibrationStore::save must return Err");
+        assert!(toggle_c.is_err(), "blocked CalibrationStore::toggle must return Err");
+
+        // Both files must remain byte-identical on disk (zero wipe/overwrite).
+        assert_eq!(fs::read(&settings_path).unwrap(), original_settings_bytes);
+        assert_eq!(fs::read(&cal_path).unwrap(), original_cal_bytes);
+
+        // Once readable again, updates merge cleanly on top of preserved data.
+        let updated = Settings::update(&base, |s| s.starred.push("star-3".into())).unwrap();
+        assert_eq!(updated.starred, vec!["star-1", "star-2", "star-3"]);
+        assert_eq!(
+            updated.logs_dir,
+            Some(PathBuf::from("C:/WoW/_retail_/Logs"))
+        );
+
+        let toggled = blocked_cal
+            .toggle(
+                &base,
+                "r-new",
+                5_000,
+                "ctl.empty",
+                "New verdict",
+                CalibrationVerdict::NotFair,
+            )
+            .unwrap();
+        assert_eq!(toggled, Some(CalibrationVerdict::NotFair));
+        assert!(!blocked_cal.read_failed);
+        assert_eq!(
+            blocked_cal.verdict_for("r-keep", 12_000, "ctl.walled", "Kept verdict"),
+            Some(CalibrationVerdict::Fair),
+            "existing calibration verdict must be preserved after recovery"
+        );
+        assert_eq!(
+            blocked_cal.verdict_for("r-new", 5_000, "ctl.empty", "New verdict"),
+            Some(CalibrationVerdict::NotFair)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p1_11_calibration_save_error_is_surfaced_without_corrupting_file() {
+        let base = std::env::temp_dir().join(format!("mc-p1-11-cal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let cal_path = base.join("calibration.json");
+        let mut store = CalibrationStore::default();
+        store
+            .toggle(&base, "r1", 1000, "ctl.walled", "Fact", CalibrationVerdict::Fair)
+            .unwrap();
+        let before = fs::read(&cal_path).unwrap();
+
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&cal_path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&cal_path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let err = store.toggle(
+            &base,
+            "r2",
+            2000,
+            "ctl.empty",
+            "Fact 2",
+            CalibrationVerdict::NotFair,
+        );
+
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&cal_path).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&cal_path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert!(err.is_err(), "read-only calibration.json toggle must surface Err");
+        assert_eq!(fs::read(&cal_path).unwrap(), before);
+        assert_eq!(
+            store.verdict_for("r2", 2000, "ctl.empty", "Fact 2"),
+            None,
+            "failed save must roll back in-memory entries"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p0_1_corrupt_settings_writes_defaults_after_backup_so_update_succeeds() {
+        let base = std::env::temp_dir().join(format!("mc-p0-1-corrupt-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let corrupt = b"{ truncated corrupt json [1, 2";
+        fs::write(base.join("settings.json"), corrupt).unwrap();
+
+        let (loaded, notice) = Settings::load_with_notice(&base).unwrap();
+        assert!(notice.is_some());
+        assert!(loaded.starred.is_empty());
+        assert_eq!(
+            fs::read(base.join("settings.json.bad")).unwrap(),
+            corrupt,
+            "settings.json.bad must hold exact original corrupt bytes"
+        );
+
+        // Default settings.json must already be valid on disk so subsequent Settings::update works.
+        let disk_default = Settings::load(&base).expect("default settings.json must parse cleanly");
+        assert!(disk_default.starred.is_empty());
+
+        let updated = Settings::update(&base, |s| {
+            s.starred.push("m-after-corrupt".into());
+            s.logger_skipped = true;
+        })
+        .expect("Settings::update must succeed after corrupt backup + default write");
+        assert_eq!(updated.starred, vec!["m-after-corrupt".to_string()]);
+        assert!(updated.logger_skipped);
+
+        let reloaded = Settings::load(&base).unwrap();
+        assert_eq!(reloaded.starred, vec!["m-after-corrupt".to_string()]);
+        assert!(reloaded.logger_skipped);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,10 +1,10 @@
 //! The Review tab: a slim match strip, the mistake feed on the left, and on the right
 //! the timeline, the selected moment's verdict and what the log says about that second.
 use crate::{
-    app::{App, Page, ReviewTab},
+    app::{App, Page, ReviewTab, TimelineState},
     draw::*,
     model::{self, Mistake},
-    snapshot::{Readiness, Row, Timelines, Verb},
+    snapshot::{Readiness, Row, Verb},
     theme::*,
     util::*,
 };
@@ -12,7 +12,7 @@ use eframe::egui::{
     self, Align2, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use engine::{Match, Outcome, Round};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const STRIP_H: f32 = 50.0;
 
@@ -32,9 +32,9 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         return;
     };
     app.round = app.round.min(m.rounds.len() - 1);
-    let r = m.rounds[app.round].clone();
+    let r = &m.rounds[app.round];
     let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP_H));
-    context_strip(app, ui, strip, &m, &r);
+    context_strip(app, ui, strip, &m, r);
     let mut top = strip.bottom();
     if is_shuffle(&m) && !m.complete && app.strip_closed.as_ref() != Some(&m.id) {
         let info = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), 28.0));
@@ -50,19 +50,19 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         pos2(left.right() + 22.0, top + 16.0),
         pos2(full.right() - 22.0, full.bottom() - 16.0),
     );
-    let mistakes = model::mistakes(&r, app.lobby);
-    let at_ms = moment(app, &r, &mistakes);
+    let mistakes = app.cached_mistakes(r);
+    let at_ms = moment(app, r, &mistakes);
     let pick = app
         .focus
         .as_ref()
         .filter(|f| f.round == app.round)
         .and_then(|f| f.pick.as_deref());
     let on = model::selected(&mistakes, pick, at_ms).map(Mistake::key);
-    feed(app, ui, left, &r, &mistakes, on.as_deref(), now);
-    stage(app, ui, main, &r, &mistakes, on.as_deref(), at_ms, now);
+    feed(app, ui, left, r, &mistakes, on.as_deref(), now);
+    stage(app, ui, main, r, &mistakes, on.as_deref(), at_ms, now);
 }
 
-fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
+fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Round) {
     let p = ui.painter().clone();
     p.hline(
         rect.x_range(),
@@ -149,7 +149,7 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match, r: &Round) {
         "Original combat log file is no longer in your WoW Logs folder"
     };
     if export_resp.on_hover_text(export_tip).clicked() {
-        app.export_match(m.clone(), ui.ctx().clone());
+        app.export_match(Arc::clone(m), ui.ctx().clone());
     }
 
     // Round switcher on the right: six slots for a Shuffle, sitting 12px left of Export .zip.
@@ -269,7 +269,17 @@ fn partial_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match) {
         pos2(rect.right() - 86.0, rect.top() + 3.0),
         vec2(62.0, 22.0),
     );
-    let partial_msg = if app.logger_status == crate::logger_addon::AddonStatus::NotInstalled {
+    let partial_msg = if shuffle_all_recorded(m) {
+        let undecided = m
+            .rounds
+            .iter()
+            .filter(|r| !matches!(r.result, Outcome::Win | Outcome::Loss))
+            .count();
+        let rword = if undecided == 1 { "round" } else { "rounds" };
+        format!(
+            "All 6 rounds recorded, but {undecided} {rword} ended without a death, so there is no lobby result."
+        )
+    } else if app.logger_status == crate::logger_addon::AddonStatus::NotInstalled {
         format!(
             "{} of 6 rounds logged, so there is no lobby result. Complete 6-round lobbies record automatically once NemPvPLogger is active.",
             m.rounds.len()
@@ -400,7 +410,16 @@ fn feed(
                     ReviewTab::Mistakes => {
                         lobby_toggle(app, ui, r);
                         if mistakes.is_empty() {
-                            wrapped(ui, "Clean round. No mistakes flagged.", body(14.0), WIN);
+                            if let Some(build) = unverified_build(r) {
+                                wrapped(
+                                    ui,
+                                    &format!("Analysis unavailable for build {build}."),
+                                    body(14.0),
+                                    GOLD,
+                                );
+                            } else {
+                                wrapped(ui, "Clean round. No mistakes flagged.", body(14.0), WIN);
+                            }
                         }
                         for m in mistakes {
                             card_for(app, ui, m, on, now);
@@ -602,8 +621,13 @@ fn cooldowns_tab(app: &mut App, ui: &mut Ui, r: &Round) {
             }
         }
     });
+    let findings = if !r.all_findings.is_empty() {
+        &r.all_findings
+    } else {
+        &r.findings
+    };
     let flagged = |spell: &str| {
-        r.findings
+        findings
             .iter()
             .any(|f| model::unused(&f.fact).is_some_and(|u| u.0 == spell))
     };
@@ -938,15 +962,15 @@ fn verdict_strip(
             WIN_BG,
             WIN_BORDER,
             "Mark this finding as fair for local rule calibration",
+        ) && let Err(e) = app.calibration.toggle(
+            &app.data,
+            round_id,
+            m.at_ms,
+            rule,
+            &m.text,
+            CalibrationVerdict::Fair,
         ) {
-            app.calibration.toggle(
-                &app.data,
-                round_id,
-                m.at_ms,
-                rule,
-                &m.text,
-                CalibrationVerdict::Fair,
-            );
+            app.settings_notice = Some(e);
         }
         if draw_btn(
             ui,
@@ -958,15 +982,15 @@ fn verdict_strip(
             LOSS_BG,
             LOSS_BORDER,
             "Mark this finding as not fair for local rule calibration",
+        ) && let Err(e) = app.calibration.toggle(
+            &app.data,
+            round_id,
+            m.at_ms,
+            rule,
+            &m.text,
+            CalibrationVerdict::NotFair,
         ) {
-            app.calibration.toggle(
-                &app.data,
-                round_id,
-                m.at_ms,
-                rule,
-                &m.text,
-                CalibrationVerdict::NotFair,
-            );
+            app.settings_notice = Some(e);
         }
     }
 
@@ -1026,7 +1050,7 @@ fn card_title(ui: &mut Ui, title: &str, note: &str) {
     ui.add_space(5.0);
 }
 
-fn arena_card(ui: &mut Ui, t: &Result<Rc<Timelines>, String>, at_ms: u32) {
+fn arena_card(ui: &mut Ui, t: &TimelineState, at_ms: u32) {
     ui.spacing_mut().item_spacing.y = 0.0;
     card_title(
         ui,
@@ -1034,8 +1058,12 @@ fn arena_card(ui: &mut Ui, t: &Result<Rc<Timelines>, String>, at_ms: u32) {
         "Health and control from the log",
     );
     let units = match t {
-        Ok(t) if !t.is_empty() => t.units(at_ms),
-        Ok(_) => {
+        TimelineState::Loading => {
+            wrapped(ui, "Loading round snapshot…", body(13.0), INK2);
+            return;
+        }
+        TimelineState::Ready(Ok(t)) if !t.is_empty() => t.units(at_ms),
+        TimelineState::Ready(Ok(_)) => {
             wrapped(
                 ui,
                 "This round has no player details in the log. Turn on Advanced Combat Logging.",
@@ -1044,7 +1072,7 @@ fn arena_card(ui: &mut Ui, t: &Result<Rc<Timelines>, String>, at_ms: u32) {
             );
             return;
         }
-        Err(e) => {
+        TimelineState::Ready(Err(e)) => {
             wrapped(ui, e, body(13.0), INK2);
             return;
         }
@@ -1223,14 +1251,23 @@ fn row_job(row: &Row, own_buff: bool) -> egui::text::LayoutJob {
 fn casts_card(
     app: &mut App,
     ui: &mut Ui,
-    t: &Result<Rc<Timelines>, String>,
+    t: &TimelineState,
     r: &Round,
     selected: Option<&Mistake>,
     at_ms: u32,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let t = match t {
-        Ok(t) if !t.is_empty() => t,
+        TimelineState::Loading => {
+            card_title(
+                ui,
+                &format!("CASTS AROUND {}", clock(at_ms)),
+                "3 seconds either side",
+            );
+            wrapped(ui, "Loading round snapshot…", body(13.0), INK2);
+            return;
+        }
+        TimelineState::Ready(Ok(t)) if !t.is_empty() => t,
         _ => {
             card_title(
                 ui,
@@ -1434,7 +1471,7 @@ fn casts_card(
         );
         p.rect_filled(cell, 4.0, WELL);
         p.rect_stroke(cell, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        let (state, color) = match t.readiness(at_ms, c.id, c.cd_ms, c.charges) {
+        let (state, color) = match t.cooldown_readiness(at_ms, c) {
             Readiness::Ready if spell == Some(c.spell.as_str()) => {
                 ("READY (HELD)".to_string(), ORANGE_HI)
             }

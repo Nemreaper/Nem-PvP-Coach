@@ -3,7 +3,7 @@
 //! Exports only the selected match's raw combat-log slices (each validated round of a
 //! Solo Shuffle match stitched cleanly without intervening gaps) plus a small
 //! `match_meta.json` into `<data_dir>/exports/<slug>.zip`.
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, Timelike};
 use engine::{Match, Outcome, Round};
 use flate2::{Compression, write::DeflateEncoder};
 use serde::{Deserialize, Serialize};
@@ -74,8 +74,9 @@ impl From<io::Error> for ExportError {
     }
 }
 
-/// Fast check for whether every round's source combat log is still present and matches
-/// its recorded start and end boundaries. Used to style `Export .zip` in the Review strip.
+/// Fast O(1) check for whether every round's source combat log is still present and matches
+/// its recorded start and end boundary lines. Never scans the full round body on the UI thread;
+/// full body verification happens on the background export thread in `read_validated_round_slice`.
 pub fn source_log_available(m: &Match) -> bool {
     if m.rounds.is_empty() {
         return false;
@@ -90,7 +91,7 @@ pub fn source_log_available(m: &Match) -> bool {
         if total > MAX_EXPORT_BYTES {
             return false;
         }
-        if !verify_round_boundaries(r) {
+        if !verify_round_boundaries_fast(r) {
             return false;
         }
     }
@@ -102,11 +103,7 @@ fn file_len(path: &Path) -> Option<u64> {
 }
 
 fn parse_log_timestamp_ms(date: &str) -> Option<i64> {
-    let end = date.find('.')? + 4;
-    let t = NaiveDateTime::parse_from_str(date.get(..end)?, "%m/%d/%Y %H:%M:%S%.3f").ok()?;
-    let offset = date.get(end..)?.parse::<i64>().unwrap_or(0);
-    let offset_ms = offset.checked_mul(3_600_000)?;
-    t.and_utc().timestamp_millis().checked_sub(offset_ms)
+    engine::parse_timestamp_ms(date)
 }
 
 fn bracket_from_start_fields(label: &str, rated: Option<&str>) -> Option<&'static str> {
@@ -283,7 +280,7 @@ impl<'a> RoundSliceValidator<'a> {
         if kind == "ARENA_MATCH_END" {
             return;
         }
-        self.last_event_at = at;
+        self.last_event_at = self.last_event_at.max(at);
         if kind == "COMBATANT_INFO" {
             if let Some((guid, team, spec_id)) = parse_combatant_info(body) {
                 self.players.insert(guid.to_string(), (team, spec_id));
@@ -366,7 +363,7 @@ impl<'a> RoundSliceValidator<'a> {
                     return false;
                 }
                 if let Some((team, spec_id)) = local_player {
-                    let derived_complete = self.first_death.is_some() || self.prep;
+                    let derived_complete = self.first_death.is_some() || self.prep || r.has_end;
                     let derived_outcome = match self.first_death {
                         Some((_, dead_team)) if (1 - dead_team) == team => Outcome::Win,
                         Some((_, 0 | 1)) => Outcome::Loss,
@@ -477,7 +474,33 @@ fn is_start_on_line_boundary(file: &mut File, start: u64) -> bool {
     file.read_exact(&mut prev).is_ok() && prev[0] == b'\n'
 }
 
-fn verify_round_boundaries(r: &Round) -> bool {
+/// Read the last `\n`-terminated line ending at `end` (bounded to `start..end`, max 64 KiB).
+fn read_last_line_bounded(file: &mut File, start: u64, end: u64) -> Option<String> {
+    const MAX_TAIL: u64 = 64 * 1024;
+    if end <= start {
+        return None;
+    }
+    let window_start = start.max(end.saturating_sub(MAX_TAIL));
+    let len = (end - window_start) as usize;
+    file.seek(SeekFrom::Start(window_start)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    if !buf.ends_with(b"\n") {
+        return None;
+    }
+    let body = &buf[..buf.len() - 1];
+    let line_start = match body.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => pos + 1,
+        None if window_start == start => 0,
+        None => return None,
+    };
+    String::from_utf8(buf[line_start..].to_vec()).ok()
+}
+
+/// Fast O(1) boundary check for UI button state: inspects file length, line boundary,
+/// start line, and last line only (never scans up to 256 MiB of round body on the UI thread).
+fn verify_round_boundaries_fast(r: &Round) -> bool {
+    const MAX_HEAD: u64 = 64 * 1024;
     let path = &r.replay.file;
     let (start, end) = (r.replay.start, r.replay.end);
     if path.as_os_str().is_empty() || end <= start || end - start > MAX_EXPORT_BYTES {
@@ -498,51 +521,72 @@ fn verify_round_boundaries(r: &Round) -> bool {
     if file.seek(SeekFrom::Start(start)).is_err() {
         return false;
     }
-    let slice_len = end - start;
-    let mut reader = BufReader::new((&mut file).take(slice_len));
-    let mut prev_buf = Vec::new();
-    let Ok(first_n) = reader.read_until(b'\n', &mut prev_buf) else {
+    let head_cap = (end - start).min(MAX_HEAD);
+    let mut reader = BufReader::new((&mut file).take(head_cap));
+    let mut first_buf = Vec::new();
+    let Ok(first_n) = reader.read_until(b'\n', &mut first_buf) else {
         return false;
     };
-    if first_n == 0 || !prev_buf.ends_with(b"\n") {
+    if first_n == 0 || !first_buf.ends_with(b"\n") {
         return false;
     }
-    let Ok(first_line) = std::str::from_utf8(&prev_buf) else {
+    let Ok(first_line) = std::str::from_utf8(&first_buf) else {
         return false;
     };
     let Some(start_ms) = validate_round_start_line(first_line, r) else {
         return false;
     };
-    let mut validator = RoundSliceValidator::new(r, start_ms);
-    let mut total_read = first_n as u64;
-    let mut next_buf = Vec::new();
-    loop {
-        next_buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut next_buf) else {
+
+    let single_line = start + first_n as u64 == end;
+    let last_line = if single_line {
+        first_line.to_string()
+    } else {
+        let Some(line) = read_last_line_bounded(&mut file, start, end) else {
             return false;
         };
-        if n == 0 {
-            break;
-        }
-        total_read += n as u64;
-        if validator.line_count > 1
-            && let Ok(mid_line) = std::str::from_utf8(&prev_buf)
-        {
-            if is_boundary_event_line(mid_line) {
-                return false;
-            }
-            validator.observe_event_line(mid_line);
-        }
-        std::mem::swap(&mut prev_buf, &mut next_buf);
-        validator.line_count += 1;
-    }
-    if total_read != slice_len || !prev_buf.ends_with(b"\n") {
-        return false;
-    }
-    let Ok(last_line) = std::str::from_utf8(&prev_buf) else {
+        line
+    };
+    let Some((date, body)) = last_line.trim_end().split_once("  ") else {
         return false;
     };
-    validator.finish(last_line)
+    let Some(end_ms) = parse_log_timestamp_ms(date) else {
+        return false;
+    };
+    let Some(elapsed_ms) = end_ms
+        .checked_sub(start_ms)
+        .and_then(|d| u32::try_from(d).ok())
+    else {
+        return false;
+    };
+
+    let shuffle = r.bracket == "Shuffle";
+    if r.has_end {
+        let Some(end_info) = parse_arena_match_end(body) else {
+            return false;
+        };
+        if shuffle {
+            return elapsed_ms >= r.duration_ms && end_info.duration_sec >= r.duration_ms / 1000;
+        }
+        if end_info.duration_sec.checked_mul(1000) != Some(r.duration_ms) {
+            return false;
+        }
+        if let Some([a, b]) = r.team_mmr {
+            let mmr_matches = (end_info.mmr0 == a && end_info.mmr1 == b)
+                || (end_info.mmr0 == b && end_info.mmr1 == a);
+            if !mmr_matches {
+                return false;
+            }
+        }
+        true
+    } else if single_line {
+        r.duration_ms == 0
+    } else if is_boundary_event_line(&last_line) {
+        false
+    } else if shuffle {
+        elapsed_ms >= r.duration_ms && (r.complete || elapsed_ms == r.duration_ms)
+    } else {
+        elapsed_ms == r.duration_ms
+    }
 }
 
 /// Read ONLY the selected match's validated per-round combat-log slices from the original
@@ -1460,6 +1504,14 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        for _ in 0..200 {
+            app.poll(0.0);
+            if app.db_loaded {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.db_loaded, "startup DB load must finish");
         app.page = Page::Review;
 
         fn render_texts(
@@ -1951,6 +2003,7 @@ print('PYTHON_TESTZIP_OK', names)
         assert!(source_log_available(m));
 
         // Equal-length winner flip (0 -> 1) with identical timestamp, duration, and MMR.
+        // Full background export validation rejects it cleanly before creating exports/.
         let flipped_win = win_log.replace(
             "ARENA_MATCH_END,0,10,1800,1810",
             "ARENA_MATCH_END,1,10,1800,1810",
@@ -1959,7 +2012,6 @@ print('PYTHON_TESTZIP_OK', names)
         fs::write(&log_path, &flipped_win).unwrap();
 
         let dest_flip = dir.join("dest-flip");
-        assert!(!source_log_available(m));
         assert!(matches!(
             export_match_to_dir(m, &dest_flip),
             Err(ExportError::MissingLog)
@@ -1975,7 +2027,6 @@ print('PYTHON_TESTZIP_OK', names)
         fs::write(&log_path, &swapped_mmr).unwrap();
 
         let dest_mmr = dir.join("dest-mmr");
-        assert!(!source_log_available(m));
         assert!(matches!(
             export_match_to_dir(m, &dest_mmr),
             Err(ExportError::MissingLog)

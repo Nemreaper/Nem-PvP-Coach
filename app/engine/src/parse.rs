@@ -1,9 +1,146 @@
 use super::*;
 use std::{
+    collections::HashMap,
     fs::File,
     hash::{Hash, Hasher},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Seek, SeekFrom},
 };
+
+pub(super) type UnitId = u32;
+pub(super) const NO_UNIT: UnitId = 0;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum EventKind {
+    #[default]
+    None,
+    SwingDamage,
+    SpellDamage,
+    SpellPeriodicDamage,
+    RangeDamage,
+    DamageShield,
+    DamageSplit,
+    SpellCastSuccess,
+    SpellCastStart,
+    SpellCastFailed,
+    SpellInterrupt,
+    SpellDispel,
+    SpellStolen,
+    SpellMissed,
+    SwingMissed,
+    RangeMissed,
+    SpellPeriodicMissed,
+    SpellAuraApplied,
+    SpellAuraRefresh,
+    SpellAuraRemoved,
+    SpellAuraBroken,
+    SpellAuraBrokenSpell,
+    UnitDied,
+}
+
+impl EventKind {
+    #[inline]
+    pub(super) fn parse(kind: &str) -> Self {
+        match kind {
+            "SWING_DAMAGE" => Self::SwingDamage,
+            "SPELL_DAMAGE" => Self::SpellDamage,
+            "SPELL_PERIODIC_DAMAGE" => Self::SpellPeriodicDamage,
+            "RANGE_DAMAGE" => Self::RangeDamage,
+            "DAMAGE_SHIELD" => Self::DamageShield,
+            "DAMAGE_SPLIT" => Self::DamageSplit,
+            "SPELL_CAST_SUCCESS" => Self::SpellCastSuccess,
+            "SPELL_CAST_START" => Self::SpellCastStart,
+            "SPELL_CAST_FAILED" => Self::SpellCastFailed,
+            "SPELL_INTERRUPT" => Self::SpellInterrupt,
+            "SPELL_DISPEL" => Self::SpellDispel,
+            "SPELL_STOLEN" => Self::SpellStolen,
+            "SPELL_MISSED" => Self::SpellMissed,
+            "SWING_MISSED" => Self::SwingMissed,
+            "RANGE_MISSED" => Self::RangeMissed,
+            "SPELL_PERIODIC_MISSED" => Self::SpellPeriodicMissed,
+            "SPELL_AURA_APPLIED" => Self::SpellAuraApplied,
+            "SPELL_AURA_REFRESH" => Self::SpellAuraRefresh,
+            "SPELL_AURA_REMOVED" => Self::SpellAuraRemoved,
+            "SPELL_AURA_BROKEN" => Self::SpellAuraBroken,
+            "SPELL_AURA_BROKEN_SPELL" => Self::SpellAuraBrokenSpell,
+            "UNIT_DIED" => Self::UnitDied,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_damage(self) -> bool {
+        matches!(
+            self,
+            Self::SwingDamage
+                | Self::SpellDamage
+                | Self::SpellPeriodicDamage
+                | Self::RangeDamage
+                | Self::DamageShield
+                | Self::DamageSplit
+        )
+    }
+
+    #[inline]
+    pub(super) const fn is_core(self) -> bool {
+        matches!(
+            self,
+            Self::SpellCastSuccess
+                | Self::SpellCastStart
+                | Self::SpellCastFailed
+                | Self::SpellInterrupt
+                | Self::SpellDispel
+                | Self::SpellStolen
+                | Self::SpellMissed
+                | Self::SwingMissed
+                | Self::RangeMissed
+                | Self::SpellPeriodicMissed
+                | Self::SpellAuraApplied
+                | Self::SpellAuraRefresh
+                | Self::SpellAuraRemoved
+                | Self::SpellAuraBroken
+                | Self::SpellAuraBrokenSpell
+                | Self::UnitDied
+        )
+    }
+}
+
+/// Per-segment GUID interner mapping unit GUID strings to compact 1-based `UnitId`s (`0` = none).
+#[derive(Default)]
+pub(super) struct GuidInterner {
+    to_id: HashMap<String, UnitId>,
+    to_str: Vec<String>,
+}
+
+impl GuidInterner {
+    pub(super) fn intern(&mut self, guid: &str) -> UnitId {
+        if guid.is_empty() {
+            return NO_UNIT;
+        }
+        if let Some(&id) = self.to_id.get(guid) {
+            return id;
+        }
+        if self.to_str.is_empty() {
+            self.to_str.push(String::new());
+        }
+        let id = self.to_str.len() as UnitId;
+        let owned = guid.to_string();
+        self.to_str.push(owned.clone());
+        self.to_id.insert(owned, id);
+        id
+    }
+
+    #[inline]
+    pub(super) fn get(&self, guid: &str) -> Option<UnitId> {
+        self.to_id.get(guid).copied()
+    }
+
+    #[inline]
+    pub(super) fn resolve(&self, id: UnitId) -> &str {
+        self.to_str.get(id as usize).map_or("", String::as_str)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Player {
     pub team: u32,
@@ -15,9 +152,10 @@ pub(super) struct Player {
 #[derive(Default)]
 pub(super) struct Event {
     pub at: u32,
-    pub kind: String,
-    pub src: String,
-    pub dst: String,
+    pub kind: EventKind,
+    pub src: UnitId,
+    pub dst: UnitId,
+    pub adv_unit: UnitId,
     pub id: u32,
     pub name: String,
     pub extra_id: u32,
@@ -26,28 +164,40 @@ pub(super) struct Event {
     pub school: u32,
     pub player_death: bool,
     pub overkill: u64,
-    pub position: Option<(String, f32, f32)>,
-    pub health: Option<(String, u32, u32)>,
+    pub position: Option<(f32, f32)>,
+    pub health: Option<(u32, u32)>,
 }
 #[derive(Default)]
 pub(super) struct Segment {
     pub r: Round,
-    pub players: BTreeMap<String, Player>,
-    pub owners: BTreeMap<String, String>,
-    pub me: String,
+    pub guids: GuidInterner,
+    pub players: BTreeMap<UnitId, Player>,
+    pub owners: HashMap<UnitId, UnitId>,
+    pub me: UnitId,
     pub events: Vec<Event>,
-    pub death: Option<(u32, String, u32)>,
+    pub death: Option<(u32, UnitId, u32)>,
     pub own_death: Option<u32>,
     start: i64,
     winner: Option<u32>,
     mmr: Option<[u32; 2]>,
     prep: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Stored {
     pub start: i64,
     pub roster: u64,
     pub round: Round,
+}
+pub(super) struct ParsedFile {
+    pub rows: Vec<Stored>,
+    pub warnings: Vec<String>,
+    pub resume_offset: u64,
+    pub resume_build: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PANIC_MAP_ID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 #[inline]
 const fn is_leap_year(y: i32) -> bool {
@@ -201,13 +351,23 @@ fn owned(flags: &str) -> bool {
 }
 impl Segment {
     fn finish(mut self) -> Stored {
+        #[cfg(test)]
+        if TEST_PANIC_MAP_ID.with(std::cell::Cell::get) == Some(self.r.map_id) {
+            panic!("injected round finish panic for map {}", self.r.map_id);
+        }
+        let mut sorted_players: Vec<(UnitId, &str)> = self
+            .players
+            .keys()
+            .map(|&id| (id, self.guids.resolve(id)))
+            .collect();
+        sorted_players.sort_unstable_by(|a, b| a.1.cmp(b.1));
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if self.players.len() == 6 {
-            for id in self.players.keys() {
-                id.hash(&mut h)
+        if sorted_players.len() == 6 {
+            for &(_, guid) in &sorted_players {
+                guid.hash(&mut h)
             }
         }
-        let roster = if self.players.len() == 6 {
+        let roster = if sorted_players.len() == 6 {
             h.finish()
         } else {
             0
@@ -218,7 +378,7 @@ impl Segment {
             self.events.retain(|e| e.at <= *at);
         }
         self.r.complete = if shuffle {
-            self.death.is_some() || self.prep
+            self.death.is_some() || self.prep || self.r.has_end
         } else {
             self.r.has_end
         };
@@ -226,7 +386,8 @@ impl Segment {
         self.r.reason = "No confirmed winner or local team.".into();
         if let Some(me) = self.players.get(&self.me) {
             self.r.own = spec(me.spec);
-            for p in self.players.values() {
+            for &(pid, _) in &sorted_players {
+                let p = &self.players[&pid];
                 if p.team == me.team {
                     self.r.allies.push(spec(p.spec))
                 } else {
@@ -298,20 +459,36 @@ impl Segment {
         else {
             return;
         };
+        let shuffle_post_death = self.r.bracket == "Shuffle"
+            && self.death.is_some_and(|(death_at, _, _)| at > death_at);
         let is_absorbed = raw_kind == Some("SPELL_ABSORBED");
+        // Fast path: in Shuffle after the deciding death, only ARENA_MATCH_END, Arena Prep
+        // (32727), and replay.end (plus local player discovery if still unset) matter.
+        if shuffle_post_death
+            && raw_kind.is_some_and(|k| {
+                k != "ARENA_MATCH_END" && k != "SPELL_AURA_APPLIED" && self.me != NO_UNIT
+            })
+        {
+            self.r.replay.end = end;
+            return;
+        }
         // Only quoted spell names may contain commas in the event prefix.
-        split_csv_ranges(body, ranges, if is_absorbed { 10 } else { usize::MAX });
-        let get = |i: usize| -> &str {
-            ranges
-                .get(i)
-                .map_or("", |&(s, e)| &body[s..e])
-        };
-        let kind = get(0);
-        if self.prep && kind != "ARENA_MATCH_END" {
+        split_csv_ranges(
+            body,
+            ranges,
+            if is_absorbed || shuffle_post_death {
+                10
+            } else {
+                usize::MAX
+            },
+        );
+        let get = |i: usize| -> &str { ranges.get(i).map_or("", |&(s, e)| &body[s..e]) };
+        let kind_str = get(0);
+        if self.prep && kind_str != "ARENA_MATCH_END" {
             return;
         }
         self.r.replay.end = end;
-        if kind == "ARENA_MATCH_END" {
+        if kind_str == "ARENA_MATCH_END" {
             self.r.has_end = true;
             if self.r.bracket != "Shuffle" {
                 self.winner = get(1).parse().ok();
@@ -329,8 +506,25 @@ impl Segment {
             }
             return;
         }
+        if shuffle_post_death {
+            let field_count = ranges.len();
+            if field_count >= 10 {
+                if self.me == NO_UNIT {
+                    let (src_s, dst_s) = (get(1), get(5));
+                    for (id_s, flags) in [(src_s, get(3)), (dst_s, get(7))] {
+                        if id_s.starts_with("Player-") && owned(flags) {
+                            self.me = self.guids.intern(id_s);
+                        }
+                    }
+                }
+                if kind_str == "SPELL_AURA_APPLIED" && get(9) == "32727" && at > 1000 {
+                    self.prep = true;
+                }
+            }
+            return;
+        }
         self.r.duration_ms = self.r.duration_ms.max(at);
-        if kind == "COMBATANT_INFO" {
+        if kind_str == "COMBATANT_INFO" {
             let (Ok(team @ 0..=1), Ok(spec)) = (get(2).parse::<u32>(), get(25).parse()) else {
                 return;
             };
@@ -360,8 +554,9 @@ impl Segment {
                         .collect()
                 })
                 .unwrap_or_default();
+            let pid = self.guids.intern(get(1));
             self.players.insert(
-                get(1).into(),
+                pid,
                 Player {
                     gear,
                     team,
@@ -376,61 +571,66 @@ impl Segment {
         if field_count < 10 {
             return;
         }
-        let (src, dst) = (get(1), get(5));
-        for (id, flags) in [(src, get(3)), (dst, get(7))] {
-            if id != self.me && id.starts_with("Player-") && owned(flags) {
-                self.me.clear();
-                self.me.push_str(id);
+        let (src_s, dst_s) = (get(1), get(5));
+        for (id_s, flags) in [(src_s, get(3)), (dst_s, get(7))] {
+            if id_s.starts_with("Player-") && owned(flags) {
+                let uid = self.guids.intern(id_s);
+                self.me = uid;
             }
         }
-        if kind == "SPELL_ABSORBED" {
+        if kind_str == "SPELL_ABSORBED" {
             return;
         }
-        let swing = kind == "SWING_DAMAGE";
-        let swing_missed = kind == "SWING_MISSED";
+        let kind = EventKind::parse(kind_str);
+        let swing = kind == EventKind::SwingDamage;
+        let swing_missed = kind == EventKind::SwingMissed;
         let id = if swing || swing_missed {
             0
         } else {
             get(9).parse().unwrap_or(0)
         };
-        if kind == "SPELL_AURA_APPLIED" && id == 32727 && self.r.bracket == "Shuffle" && at > 1000 {
+        if kind == EventKind::SpellAuraApplied
+            && id == 32727
+            && self.r.bracket == "Shuffle"
+            && at > 1000
+        {
             self.prep = true;
             return;
         }
-        let player_death = ((kind == "UNIT_DIED" && get(9) == "0")
-            || (kind == "SPELL_AURA_APPLIED" && id == 211319))
-            && self.players.contains_key(dst);
-        if player_death {
-            if dst == self.me {
+        let dst_player = self
+            .guids
+            .get(dst_s)
+            .filter(|uid| self.players.contains_key(uid));
+        let player_death = ((kind == EventKind::UnitDied && get(9) == "0")
+            || (kind == EventKind::SpellAuraApplied && id == 211319))
+            && dst_player.is_some();
+        if let Some(dead_uid) = dst_player.filter(|_| player_death) {
+            if dead_uid == self.me {
                 self.own_death.get_or_insert(at);
             }
-            self.death.get_or_insert((at, dst.into(), id));
+            self.death.get_or_insert((at, dead_uid, id));
         }
         let base = if swing { 9 } else { 12 };
-        if kind == "SPELL_SUMMON"
-            && self.players.contains_key(src)
-            && self.owners.get(dst).map(String::as_str) != Some(src)
+        if kind_str == "SPELL_SUMMON"
+            && let Some(src_uid) = self
+                .guids
+                .get(src_s)
+                .filter(|uid| self.players.contains_key(uid))
         {
-            self.owners.insert(dst.into(), src.into());
+            let dst_uid = self.guids.intern(dst_s);
+            self.owners.insert(dst_uid, src_uid);
         }
-        let adv_unit = get(base);
-        if adv_unit.starts_with("Creature-") || adv_unit.starts_with("Pet-") {
-            let adv_owner = get(base + 1);
-            if self.players.contains_key(adv_owner)
-                && self.owners.get(adv_unit).map(String::as_str) != Some(adv_owner)
-            {
-                self.owners.insert(adv_unit.into(), adv_owner.into());
-            }
+        let adv_unit_s = get(base);
+        if (adv_unit_s.starts_with("Creature-") || adv_unit_s.starts_with("Pet-"))
+            && let Some(owner_uid) = self
+                .guids
+                .get(get(base + 1))
+                .filter(|uid| self.players.contains_key(uid))
+        {
+            let pet_uid = self.guids.intern(adv_unit_s);
+            self.owners.insert(pet_uid, owner_uid);
         }
-        let damage = if matches!(
-            kind,
-            "SWING_DAMAGE"
-                | "SPELL_DAMAGE"
-                | "SPELL_PERIODIC_DAMAGE"
-                | "RANGE_DAMAGE"
-                | "DAMAGE_SHIELD"
-                | "DAMAGE_SPLIT"
-        ) {
+        let damage = if kind.is_damage() {
             get(if field_count >= base + 29 {
                 base + 19
             } else {
@@ -441,49 +641,40 @@ impl Segment {
         } else {
             None
         };
-        let has_adv_unit = adv_unit.starts_with("Player-");
-        let position = if has_adv_unit {
+        let adv_player_uid = if adv_unit_s.starts_with("Player-") {
+            self.guids
+                .get(adv_unit_s)
+                .unwrap_or_else(|| self.guids.intern(adv_unit_s))
+        } else {
+            NO_UNIT
+        };
+        let position = if adv_player_uid != NO_UNIT {
             get(base + 14)
                 .parse()
                 .ok()
                 .zip(get(base + 15).parse().ok())
-                .map(|(x, y)| (adv_unit.into(), x, y))
         } else {
             None
         };
-        let health = if has_adv_unit {
+        let health = if adv_player_uid != NO_UNIT {
             get(base + 2)
                 .parse::<u32>()
                 .ok()
                 .zip(get(base + 3).parse::<u32>().ok())
                 .filter(|&(cur, max)| max > 0 && cur <= max)
-                .map(|(cur, max)| (adv_unit.into(), cur, max))
         } else {
             None
         };
-        let is_core_kind = matches!(
-            kind,
-            "SPELL_CAST_SUCCESS"
-                | "SPELL_CAST_START"
-                | "SPELL_CAST_FAILED"
-                | "SPELL_INTERRUPT"
-                | "SPELL_DISPEL"
-                | "SPELL_STOLEN"
-                | "SPELL_MISSED"
-                | "SWING_MISSED"
-                | "RANGE_MISSED"
-                | "SPELL_PERIODIC_MISSED"
-                | "SPELL_AURA_APPLIED"
-                | "SPELL_AURA_REFRESH"
-                | "SPELL_AURA_REMOVED"
-                | "SPELL_AURA_BROKEN"
-                | "SPELL_AURA_BROKEN_SPELL"
-                | "UNIT_DIED"
-        );
-        if damage.is_none() && !is_core_kind {
-            if position.is_some() || health.is_some() {
+        let adv_unit = if position.is_some() || health.is_some() {
+            adv_player_uid
+        } else {
+            NO_UNIT
+        };
+        if damage.is_none() && !kind.is_core() {
+            if adv_unit != NO_UNIT {
                 self.events.push(Event {
                     at,
+                    adv_unit,
                     position,
                     health,
                     ..Default::default()
@@ -493,7 +684,10 @@ impl Segment {
         }
         let has_extra_spell = matches!(
             kind,
-            "SPELL_INTERRUPT" | "SPELL_DISPEL" | "SPELL_STOLEN" | "SPELL_AURA_BROKEN_SPELL"
+            EventKind::SpellInterrupt
+                | EventKind::SpellDispel
+                | EventKind::SpellStolen
+                | EventKind::SpellAuraBrokenSpell
         );
         let extra_id = if has_extra_spell {
             get(12).parse().unwrap_or(0)
@@ -506,7 +700,10 @@ impl Segment {
             get(13).trim_matches('"').into()
         } else if matches!(
             kind,
-            "SPELL_CAST_FAILED" | "SPELL_MISSED" | "RANGE_MISSED" | "SPELL_PERIODIC_MISSED"
+            EventKind::SpellCastFailed
+                | EventKind::SpellMissed
+                | EventKind::RangeMissed
+                | EventKind::SpellPeriodicMissed
         ) {
             get(12).trim_matches('"').into()
         } else {
@@ -534,19 +731,22 @@ impl Segment {
         let needs_name = damage.is_some()
             || matches!(
                 kind,
-                "SPELL_AURA_APPLIED"
-                    | "SPELL_AURA_REFRESH"
-                    | "SPELL_CAST_SUCCESS"
-                    | "SPELL_CAST_START"
-                    | "SPELL_DISPEL"
-                    | "SPELL_MISSED"
-                    | "RANGE_MISSED"
+                EventKind::SpellAuraApplied
+                    | EventKind::SpellAuraRefresh
+                    | EventKind::SpellCastSuccess
+                    | EventKind::SpellCastStart
+                    | EventKind::SpellDispel
+                    | EventKind::SpellMissed
+                    | EventKind::RangeMissed
             );
+        let src = self.guids.intern(src_s);
+        let dst = self.guids.intern(dst_s);
         self.events.push(Event {
             at,
-            kind: kind.into(),
-            src: src.into(),
-            dst: dst.into(),
+            kind,
+            src,
+            dst,
+            adv_unit,
             id,
             name: if !needs_name {
                 String::new()
@@ -576,14 +776,62 @@ impl Segment {
         });
     }
 }
-pub(super) fn parse(file: &Path) -> Result<Vec<Stored>> {
-    let reader = BufReader::with_capacity(256 * 1024, File::open(file)?);
-    parse_reader(reader, file)
+
+fn panic_payload_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected panic".to_string()
+    }
+}
+
+pub(super) fn parse(file: &Path) -> Result<ParsedFile> {
+    parse_from_offset(file, 0, "")
+}
+
+pub(super) fn parse_from_offset(
+    file: &Path,
+    start_offset: u64,
+    initial_build: &str,
+) -> Result<ParsedFile> {
+    let mut f = File::open(file)?;
+    let (effective_offset, effective_build) = if start_offset > 0 {
+        let len = f.metadata()?.len();
+        if start_offset <= len {
+            // Confirm resume offset sits on a line boundary; otherwise restart from 0.
+            let mut prev = [0u8; 1];
+            let on_boundary = f.seek(SeekFrom::Start(start_offset - 1)).is_ok()
+                && std::io::Read::read_exact(&mut f, &mut prev).is_ok()
+                && prev[0] == b'\n';
+            if on_boundary {
+                (start_offset, initial_build.to_string())
+            } else {
+                f.seek(SeekFrom::Start(0))?;
+                (0, String::new())
+            }
+        } else {
+            f.seek(SeekFrom::Start(0))?;
+            (0, String::new())
+        }
+    } else {
+        (0, initial_build.to_string())
+    };
+    let reader = BufReader::with_capacity(256 * 1024, f);
+    parse_reader_from(reader, file, effective_offset, effective_build)
 }
 
 #[cfg(test)]
 pub(crate) fn parse_str(log: &str) -> Vec<Stored> {
-    parse_reader(std::io::Cursor::new(log.as_bytes()), Path::new("test.txt")).unwrap()
+    parse_reader_from(
+        std::io::Cursor::new(log.as_bytes()),
+        Path::new("test.txt"),
+        0,
+        String::new(),
+    )
+    .unwrap()
+    .rows
 }
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -619,22 +867,53 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::
     }
 }
 
-fn parse_reader<R: BufRead>(reader: R, file: &Path) -> Result<Vec<Stored>> {
-    let mut out = vec![];
-    parse_reader_each(reader, file, |s| out.push(s.finish()))?;
-    Ok(out)
+fn parse_reader_from<R: BufRead>(
+    reader: R,
+    file: &Path,
+    start_offset: u64,
+    initial_build: String,
+) -> Result<ParsedFile> {
+    let mut rows = vec![];
+    let mut warnings = vec![];
+    let (resume_offset, resume_build) = parse_reader_each_from(
+        reader,
+        file,
+        start_offset,
+        initial_build,
+        |s| {
+            let round_id = s.r.id.clone();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || s.finish())) {
+                Ok(stored) => rows.push(stored),
+                Err(payload) => warnings.push(format!(
+                    "{}: skipped round {round_id} after unexpected error ({})",
+                    file.display(),
+                    panic_payload_text(payload)
+                )),
+            }
+        },
+    )?;
+    Ok(ParsedFile {
+        rows,
+        warnings,
+        resume_offset,
+        resume_build,
+    })
 }
 
-fn parse_reader_each<R: BufRead>(
+fn parse_reader_each_from<R: BufRead>(
     mut reader: R,
     file: &Path,
+    start_offset: u64,
+    initial_build: String,
     mut on_segment: impl FnMut(Segment),
-) -> Result<()> {
+) -> Result<(u64, String)> {
     let mut bytes = Vec::new();
     let mut ranges = Vec::with_capacity(64);
-    let mut offset: u64 = 0;
+    let mut offset: u64 = start_offset;
     let mut current: Option<Segment> = None;
-    let mut build = String::new();
+    let mut build = initial_build;
+    let mut resume_offset = start_offset;
+    let mut resume_build = build.clone();
 
     let mut process_line = |line_bytes: &[u8], begin: u64, end: u64| {
         let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -652,11 +931,16 @@ fn parse_reader_each<R: BufRead>(
                 on_segment(s);
             }
             if kind == "COMBAT_LOG_VERSION" {
-                build = body.split(',').nth(5).unwrap_or("").into()
+                build = body.split(',').nth(5).unwrap_or("").into();
             }
             if kind != "ARENA_MATCH_START" {
+                resume_offset = end;
+                resume_build = build.clone();
                 return;
             }
+            // Any earlier segment was finalized before this ARENA_MATCH_START line.
+            resume_offset = begin;
+            resume_build = build.clone();
             let Some(start) = stamp(date) else { return };
             let mut f = body.split(',');
             let Ok(map_id) = f.nth(1).unwrap_or("").parse() else {
@@ -705,7 +989,13 @@ fn parse_reader_each<R: BufRead>(
             s.line_with(date, body, end, &mut ranges);
             if s.r.has_end {
                 on_segment(current.take().unwrap());
+                resume_offset = end;
+                resume_build = build.clone();
             }
+        } else {
+            // Outside any open arena segment: safe to advance resume cursor past this line.
+            resume_offset = end;
+            resume_build = build.clone();
         }
     };
 
@@ -745,7 +1035,7 @@ fn parse_reader_each<R: BufRead>(
     if let Some(s) = current {
         on_segment(s);
     }
-    Ok(())
+    Ok((resume_offset, resume_build))
 }
 
 #[cfg(test)]
@@ -780,54 +1070,50 @@ mod tests {
             seg.line(d, b, 0);
         }
 
-        let dispel = seg.events.iter().find(|e| e.kind == "SPELL_DISPEL").unwrap();
+        let dispel = seg.events.iter().find(|e| e.kind == EventKind::SpellDispel).unwrap();
         assert_eq!(dispel.extra_id, 119611);
         assert_eq!(dispel.extra, "Renewing Mist");
 
-        let stolen = seg.events.iter().find(|e| e.kind == "SPELL_STOLEN").unwrap();
+        let stolen = seg.events.iter().find(|e| e.kind == EventKind::SpellStolen).unwrap();
         assert_eq!(stolen.extra_id, 212295);
         assert_eq!(stolen.extra, "Nether Ward");
 
         let swings: Vec<_> = seg
             .events
             .iter()
-            .filter(|e| e.kind == "SWING_MISSED")
+            .filter(|e| e.kind == EventKind::SwingMissed)
             .collect();
         assert_eq!(swings.len(), 2);
         assert_eq!(swings[0].extra, "DODGE");
         assert_eq!(swings[1].extra, "ABSORB");
 
-        let range_m = seg.events.iter().find(|e| e.kind == "RANGE_MISSED").unwrap();
+        let range_m = seg.events.iter().find(|e| e.kind == EventKind::RangeMissed).unwrap();
         assert_eq!(range_m.extra, "IMMUNE");
         assert_eq!(range_m.school, 1);
 
         let per_m = seg
             .events
             .iter()
-            .find(|e| e.kind == "SPELL_PERIODIC_MISSED")
+            .find(|e| e.kind == EventKind::SpellPeriodicMissed)
             .unwrap();
         assert_eq!(per_m.extra, "ABSORB");
         assert_eq!(per_m.school, 32);
 
         // SWING_DAMAGE assigns advanced health sample to the attacker (Player-0).
-        let swing_dmg = seg.events.iter().find(|e| e.kind == "SWING_DAMAGE").unwrap();
-        assert_eq!(
-            swing_dmg.health,
-            Some(("Player-0".into(), 700_000, 1_000_000))
-        );
+        let swing_dmg = seg.events.iter().find(|e| e.kind == EventKind::SwingDamage).unwrap();
+        assert_eq!(seg.guids.resolve(swing_dmg.adv_unit), "Player-0");
+        assert_eq!(swing_dmg.health, Some((700_000, 1_000_000)));
 
         // SPELL_DAMAGE assigns advanced health sample to the target (Player-1).
-        let spell_dmg = seg.events.iter().find(|e| e.kind == "SPELL_DAMAGE").unwrap();
-        assert_eq!(
-            spell_dmg.health,
-            Some(("Player-1".into(), 500_000, 1_000_000))
-        );
+        let spell_dmg = seg.events.iter().find(|e| e.kind == EventKind::SpellDamage).unwrap();
+        assert_eq!(seg.guids.resolve(spell_dmg.adv_unit), "Player-1");
+        assert_eq!(spell_dmg.health, Some((500_000, 1_000_000)));
 
         // Invalid health (cur > max, and max == 0) must be rejected, while hex school stays intact.
         let casts: Vec<_> = seg
             .events
             .iter()
-            .filter(|e| e.kind == "SPELL_CAST_SUCCESS")
+            .filter(|e| e.kind == EventKind::SpellCastSuccess)
             .collect();
         assert_eq!(casts.len(), 2);
         assert_eq!(casts[0].health, None, "cur > max must be rejected");
@@ -836,7 +1122,7 @@ mod tests {
         assert_eq!(casts[1].school, 32);
 
         // SPELL_ABSORBED stays excluded in Wave 1.
-        assert!(seg.events.iter().all(|e| e.kind != "SPELL_ABSORBED"));
+        assert!(seg.events.iter().all(|e| e.id != 146739 || e.kind == EventKind::SpellPeriodicMissed));
     }
 
     #[test]
@@ -863,15 +1149,17 @@ mod tests {
         assert_eq!(next, Some((second.len() as u64, false)));
         assert_eq!(buf.as_slice(), second);
 
-        // End-to-end parse_reader check: reverting to unbounded read_until would parse the
+        // End-to-end parse_reader_from check: reverting to unbounded read_until would parse the
         // oversized ARENA_MATCH_START and return 1 round, causing this assertion to fail.
-        let rounds = parse_reader(
+        let parsed = parse_reader_from(
             std::io::Cursor::new(oversized.as_slice()),
             Path::new("oversized.txt"),
+            0,
+            String::new(),
         )
         .unwrap();
         assert!(
-            rounds.is_empty(),
+            parsed.rows.is_empty(),
             "oversized >4 MiB ARENA_MATCH_START line must be skipped by the 4 MiB line cap"
         );
     }
@@ -963,6 +1251,100 @@ mod tests {
     }
 
     #[test]
+    fn p1_7_round_panic_is_isolated_and_other_rounds_survive() {
+        let log = "\
+12/1/2026 01:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n\
+12/1/2026 01:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+12/1/2026 01:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n\
+12/1/2026 01:02:00.000-8  ARENA_MATCH_START,1911,42,3v3,1\r\n\
+12/1/2026 01:03:00.000-8  ARENA_MATCH_END,0,60,0,0\r\n\
+12/1/2026 01:04:00.000-8  ARENA_MATCH_START,2167,42,3v3,1\r\n\
+12/1/2026 01:05:00.000-8  ARENA_MATCH_END,0,60,0,0\r\n";
+
+        struct PanicGuard;
+        impl Drop for PanicGuard {
+            fn drop(&mut self) {
+                TEST_PANIC_MAP_ID.with(|c| c.set(None));
+            }
+        }
+        let _guard = PanicGuard;
+        TEST_PANIC_MAP_ID.with(|c| c.set(Some(1911)));
+
+        let parsed = parse_reader_from(
+            std::io::Cursor::new(log.as_bytes()),
+            Path::new("panic-test.txt"),
+            0,
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(parsed.rows.len(), 2, "rounds 1 and 3 must survive round 2 panic");
+        assert_eq!(parsed.rows[0].round.map_id, 1505);
+        assert_eq!(parsed.rows[1].round.map_id, 2167);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(parsed.warnings[0].contains("skipped round"));
+        assert!(parsed.warnings[0].contains("injected round finish panic"));
+    }
+
+    #[test]
+    fn p1_9_and_p2_5_shuffle_sixth_round_no_death_and_post_death_skip() {
+        let mut log = String::from(
+            "12/1/2026 01:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n",
+        );
+        // Round 1: deciding death at 10s, followed by noisy post-death casts, then prep aura 32727
+        log += "12/1/2026 01:00:01.000-8  ARENA_MATCH_START,1505,42,Rated Solo Shuffle,1\r\n";
+        for (i, spec_id) in [254, 260, 264, 264, 103, 267].iter().enumerate() {
+            let team = u8::from(i >= 3);
+            log += &format!(
+                "12/1/2026 01:00:01.000-8  COMBATANT_INFO,Player-{i},{team},{}{spec_id},[],(),[]\r\n",
+                "0,".repeat(22)
+            );
+        }
+        log += "12/1/2026 01:00:02.000-8  SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,Player-3,\"P3\",0x548,0,19434,\"Aimed Shot\",1\r\n";
+        log += "12/1/2026 01:00:11.000-8  UNIT_DIED,0,nil,0,0,Player-3,\"P3\",0x548,0,0\r\n";
+        log += "12/1/2026 01:00:13.000-8  SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,Player-4,\"P4\",0x548,0,19434,\"Aimed Shot\",1\r\n";
+        log += "12/1/2026 01:00:15.000-8  SPELL_AURA_APPLIED,Player-0,\"P0\",0x511,0,Player-0,\"P0\",0x511,0,32727,\"Arena Preparation\",1,BUFF\r\n";
+        // Round 2 (acting as final Shuffle round ending via ARENA_MATCH_END with NO death)
+        log += "12/1/2026 01:01:00.000-8  ARENA_MATCH_START,1505,42,Rated Solo Shuffle,1\r\n";
+        for (i, spec_id) in [254, 260, 264, 264, 103, 267].iter().enumerate() {
+            let team = u8::from(i >= 3);
+            log += &format!(
+                "12/1/2026 01:01:00.000-8  COMBATANT_INFO,Player-{i},{team},{}{spec_id},[],(),[]\r\n",
+                "0,".repeat(22)
+            );
+        }
+        log += "12/1/2026 01:01:02.000-8  SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,Player-3,\"P3\",0x548,0,19434,\"Aimed Shot\",1\r\n";
+        log += "12/1/2026 01:01:20.000-8  ARENA_MATCH_END,0,80,0,0\r\n";
+
+        let mut segs = Vec::new();
+        parse_reader_each_from(
+            std::io::Cursor::new(log.as_bytes()),
+            Path::new("shuffle.txt"),
+            0,
+            String::new(),
+            |s| segs.push(s),
+        )
+        .unwrap();
+        assert_eq!(segs.len(), 2);
+        // P2-5: Post-death cast at +12s (01:00:13) was skipped, while prep and replay.end were kept.
+        assert!(segs[0].prep, "prep aura 32727 after death must still be recognized");
+        assert!(
+            segs[0].events.iter().all(|e| e.at <= 10_000),
+            "post-death Shuffle events must not be stored"
+        );
+        let r1 = segs.remove(0).finish().round;
+        assert!(r1.complete);
+        assert_eq!(r1.result, Outcome::Win);
+        assert_eq!(r1.duration_ms, 10_000);
+        assert!(r1.replay.end > r1.replay.start);
+
+        // P1-9: Final Shuffle round ending with ARENA_MATCH_END and no death has complete == true, has_end == true, result == Unknown.
+        let r2 = segs.remove(0).finish().round;
+        assert!(r2.has_end);
+        assert!(r2.complete, "Shuffle round with has_end must be marked complete");
+        assert_eq!(r2.result, Outcome::Unknown);
+    }
+
+    #[test]
     #[ignore]
     fn bench_stage2_hotspots() {
         use std::time::Instant;
@@ -975,7 +1357,7 @@ mod tests {
         fn parse_only(path: &Path) -> Vec<Segment> {
             let reader = BufReader::with_capacity(256 * 1024, File::open(path).unwrap());
             let mut segs = Vec::new();
-            parse_reader_each(reader, path, |s| segs.push(s)).unwrap();
+            parse_reader_each_from(reader, path, 0, String::new(), |s| segs.push(s)).unwrap();
             segs
         }
 
@@ -1049,9 +1431,9 @@ mod tests {
                 t_analyze.push(dt_analyze);
 
                 let t3 = Instant::now();
-                let rows = parse(&path).unwrap();
+                let parsed = parse(&path).unwrap();
                 let dt_full = t3.elapsed().as_secs_f64() * 1000.0;
-                std::hint::black_box(rows.len());
+                std::hint::black_box(parsed.rows.len());
                 t_parse_full.push(dt_full);
 
                 let db = db_dir.join(format!("run-{i}.sqlite"));

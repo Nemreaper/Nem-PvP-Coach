@@ -2,6 +2,27 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [0.9.3] - 2026-12-24
+
+### Coaching Accuracy & Review (`RULE_VERSION = 6`, `DATA_REVISION = 5`)
+- Persisted untruncated owner findings so Review mistake counts and Trends insights track every slip instead of stopping at the 3-card summary cap.
+- Improved Review cooldown readiness tracking to match aliased spells and pet casts.
+- Fixed teammate pet interrupt attribution during round analysis.
+- Gated full coaching analysis to verified WoW builds so unverified patches do not skew coaching results.
+- Ensured 6th Solo Shuffle rounds complete cleanly and switched Penance and dispel checks to locale-independent spell-ID matching.
+
+### Data Safety & Reliability
+- Protected settings and calibration data against read errors so transient I/O failures never overwrite saved state, with safe `.bad` backup recovery for corrupt files.
+- Added `sync_all()` durability to atomic file persistence.
+- Added isolated round panic recovery and retry backoff so a malformed round cannot stall log imports.
+
+### Performance & Responsiveness
+- Moved Timeline log loading to the background worker and switched live log scanning to incremental parsing for smoother active-session updates.
+- Reduced memory overhead and improved UI rendering performance across views.
+
+### NemPvPLogger Addon
+- Preserved combat-log ownership across `/reload` and added bounded retry handling during logger startup.
+
 ## [0.9.2] - 2026-12-23
 
 ### Performance

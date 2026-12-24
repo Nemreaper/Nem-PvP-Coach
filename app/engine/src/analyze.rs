@@ -1,6 +1,9 @@
 use super::*;
 use classes::{ClassRoundContext, SpellCategory, SpellDef};
-use parse::{Event, Segment};
+use parse::{Event, EventKind, Segment, UnitId};
+
+/// Discipline Priest Penance & Dark Reprimand cast/channel spell IDs (locale-independent).
+const PENANCE_CAST_IDS: &[u32] = &[47540, 400169, 373129, 47666, 47750];
 
 /// Apply the current situational marks to a stored round, which may predate them.
 pub(crate) fn mark_situational(r: &mut crate::Round) {
@@ -9,32 +12,37 @@ pub(crate) fn mark_situational(r: &mut crate::Round) {
             .iter()
             .any(|d| d.id == c.id && d.situational);
     }
-    r.findings.retain(|f| {
+    let keep = |f: &Finding| {
         !r.cooldowns
             .iter()
             .any(|c| c.situational && f.fact.starts_with(&format!("No {} cast", c.spell)))
-    });
+    };
+    r.findings.retain(keep);
+    r.all_findings.retain(keep);
 }
 impl Event {
     pub(super) fn cast(&self) -> bool {
-        self.kind == "SPELL_CAST_SUCCESS"
+        self.kind == EventKind::SpellCastSuccess
     }
     pub(super) fn apply(&self) -> bool {
         matches!(
-            self.kind.as_str(),
-            "SPELL_AURA_APPLIED" | "SPELL_AURA_REFRESH"
+            self.kind,
+            EventKind::SpellAuraApplied | EventKind::SpellAuraRefresh
         )
     }
     pub(super) fn remove(&self) -> bool {
         matches!(
-            self.kind.as_str(),
-            "SPELL_AURA_REMOVED" | "SPELL_AURA_BROKEN" | "SPELL_AURA_BROKEN_SPELL"
+            self.kind,
+            EventKind::SpellAuraRemoved
+                | EventKind::SpellAuraBroken
+                | EventKind::SpellAuraBrokenSpell
         )
     }
 }
-fn actor(s: &Segment, id: &str) -> Spec {
+fn actor(s: &Segment, id: UnitId) -> Spec {
+    let owner = ledger::resolve_owner(s, id);
     s.players
-        .get(s.owners.get(id).map_or(id, String::as_str))
+        .get(&owner)
         .map(|p| spec(p.spec))
         .unwrap_or_else(|| spec(0))
 }
@@ -45,7 +53,7 @@ fn control(s: &Segment) -> Vec<Control> {
         let duration_ms = end.saturating_sub(e.at);
         rows.push(Control {
             spell: e.name.clone(),
-            caster_class: actor(s, &e.src).class,
+            caster_class: actor(s, e.src).class,
             at_ms: e.at,
             duration_ms,
             share_pct: 100. * duration_ms as f64 / s.r.duration_ms.max(1) as f64,
@@ -56,7 +64,7 @@ fn control(s: &Segment) -> Vec<Control> {
         if e.dst != s.me || !classes::is_control_aura(e.id) {
             continue;
         }
-        let key = (&e.src, e.id);
+        let key = (e.src, e.id);
         if e.apply() {
             open.entry(key).or_insert(e);
         }
@@ -105,14 +113,14 @@ fn idle(times: &[u32], start: u32, end: u32, cd_ms: u32, charges: u32) -> (u32, 
 }
 const CAST_DEDUP_WINDOW_MS: u32 = 250;
 
-fn same_source_or_owner_pair(s: &Segment, include_pet_casts: bool, a: &str, b: &str) -> bool {
+fn same_source_or_owner_pair(s: &Segment, include_pet_casts: bool, a: UnitId, b: UnitId) -> bool {
     if a == b {
         return true;
     }
     if !include_pet_casts {
         return false;
     }
-    s.owners.get(a).is_some_and(|o| o == b) || s.owners.get(b).is_some_and(|o| o == a)
+    s.owners.get(&a).is_some_and(|&o| o == b) || s.owners.get(&b).is_some_and(|&o| o == a)
 }
 
 fn is_duplicate_cast(s: &Segment, spell: &SpellDef, prev: &Event, curr: &Event) -> bool {
@@ -121,7 +129,7 @@ fn is_duplicate_cast(s: &Segment, spell: &SpellDef, prev: &Event, curr: &Event) 
     };
     dt <= CAST_DEDUP_WINDOW_MS
         && prev.dst == curr.dst
-        && same_source_or_owner_pair(s, spell.include_pet_casts, &prev.src, &curr.src)
+        && same_source_or_owner_pair(s, spell.include_pet_casts, prev.src, curr.src)
 }
 
 fn dedup_spell_casts<'a>(s: &Segment, spell: &SpellDef, casts: Vec<&'a Event>) -> Vec<&'a Event> {
@@ -142,12 +150,9 @@ fn dedup_spell_casts<'a>(s: &Segment, spell: &SpellDef, casts: Vec<&'a Event>) -
     }
     deduped
 }
-fn is_actor_source(s: &Segment, src: &str, include_pet_casts: bool) -> bool {
+fn is_actor_source(s: &Segment, src: UnitId, include_pet_casts: bool) -> bool {
     src == s.me
-        || (include_pet_casts
-            && s.owners
-                .get(src)
-                .is_some_and(|owner| owner == &s.me))
+        || (include_pet_casts && s.owners.get(&src).is_some_and(|&owner| owner == s.me))
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +174,7 @@ fn match_kick_results<'a>(
     let matches_pair = |cast: &Event, ev: &Event| {
         ev.at.abs_diff(cast.at) <= 500
             && ev.dst == cast.dst
-            && same_source_or_owner_pair(s, include_pet, &cast.src, &ev.src)
+            && same_source_or_owner_pair(s, include_pet, cast.src, ev.src)
             && (ev.id == cast.id || spell.is_some_and(|d| d.matches_cast(ev.id)))
     };
 
@@ -177,7 +182,7 @@ fn match_kick_results<'a>(
     for (cast_idx, cast) in casts.iter().enumerate() {
         for (ev_idx, ev) in s.events.iter().enumerate() {
             if !consumed.contains(&ev_idx)
-                && ev.kind == "SPELL_INTERRUPT"
+                && ev.kind == EventKind::SpellInterrupt
                 && matches_pair(cast, ev)
             {
                 int_candidates.push((ev.at.abs_diff(cast.at), cast_idx, ev_idx));
@@ -198,7 +203,7 @@ fn match_kick_results<'a>(
         }
         for (ev_idx, ev) in s.events.iter().enumerate() {
             if !consumed.contains(&ev_idx)
-                && ev.kind == "SPELL_MISSED"
+                && ev.kind == EventKind::SpellMissed
                 && ev.extra == "IMMUNE"
                 && matches_pair(cast, ev)
             {
@@ -229,7 +234,7 @@ fn attempt(s: &Segment, k: &Event) -> (Kick, Option<String>) {
                 .iter()
                 .filter(|e| {
                     e.cast()
-                        && is_actor_source(s, &e.src, d.include_pet_casts)
+                        && is_actor_source(s, e.src, d.include_pet_casts)
                         && d.matches_cast(e.id)
                 })
                 .collect(),
@@ -272,7 +277,7 @@ fn attempt_for_spell<'a>(
             return false;
         };
         if window < start
-            || s.r.replay.build != SUPPORTED_BUILD
+            || !is_verified_build(&s.r.replay.build)
             || s.r
                 .control
                 .iter()
@@ -294,33 +299,35 @@ fn attempt_for_spell<'a>(
     };
     for e in prior() {
         if e.src == k.dst {
-            if e.kind == "SPELL_CAST_START" {
+            if e.kind == EventKind::SpellCastStart {
                 // An instant proc can start and finish at the same timestamp as the prior cast.
                 if completed.is_some_and(|c| e.at > c.at) {
                     completed = None;
                 }
                 stopped = None;
                 open = Some(e);
-            } else if (e.cast() || e.kind == "SPELL_CAST_FAILED")
+            } else if (e.cast() || e.kind == EventKind::SpellCastFailed)
                 && let Some(start) = open
                 && start.id == e.id
             {
                 if e.cast() && e.at.saturating_sub(start.at) >= 100 && k.at - e.at <= 500 {
                     completed = Some(e);
                     cast_start = start.at;
-                } else if e.kind == "SPELL_CAST_FAILED" && k.at.saturating_sub(e.at) <= 500 {
+                } else if e.kind == EventKind::SpellCastFailed && k.at.saturating_sub(e.at) <= 500 {
                     stopped = Some(start);
                 }
                 open = None;
             }
         }
-        if e.dst == k.dst && e.kind == "SPELL_INTERRUPT" {
+        if e.dst == k.dst && e.kind == EventKind::SpellInterrupt {
             open = None;
             stopped = None;
         }
     }
     let penance = prior()
-        .filter(|e| e.src == k.dst && e.cast() && e.name == "Penance" && k.at - e.at <= 2000)
+        .filter(|e| {
+            e.src == k.dst && e.cast() && PENANCE_CAST_IDS.contains(&e.id) && k.at - e.at <= 2000
+        })
         .last();
 
     let near = || s.events.iter().filter(|e| e.at.abs_diff(k.at) <= 500);
@@ -336,13 +343,14 @@ fn attempt_for_spell<'a>(
     } else if immune {
         "Immune.".into()
     } else if near().any(|e| {
-        e.kind == "SPELL_INTERRUPT"
-            && e.dst == k.dst
-            && e.src != s.me
-            && e.at <= k.at
+        if e.kind != EventKind::SpellInterrupt || e.dst != k.dst || e.at > k.at {
+            return false;
+        }
+        let kicker = ledger::resolve_owner(s, e.src);
+        kicker != s.me
             && s.players
-                .get(&e.src)
-                .is_some_and(|p| p.team == s.players[&s.me].team)
+                .get(&kicker)
+                .is_some_and(|p| s.players.get(&s.me).is_some_and(|me| p.team == me.team))
     }) {
         "A teammate kicked first.".into()
     } else if let Some(start) =
@@ -354,7 +362,7 @@ fn attempt_for_spell<'a>(
             e.at >= start.at
                 && e.at.saturating_sub(start.at) <= 3500
                 && ((e.src == k.dst && e.cast() && e.id == start.id)
-                    || (e.dst == k.dst && e.kind == "SPELL_INTERRUPT"))
+                    || (e.dst == k.dst && e.kind == EventKind::SpellInterrupt))
         });
         if known_interruptible && k.at - start.at <= 500 && never_finished {
             tip = Some(format!(
@@ -401,7 +409,9 @@ fn attempt_for_spell<'a>(
         )
     } else if let Some(c) = penance {
         tip = precognition.then(|| {
-            if !actionable(c.at,k.at){return String::new();}
+            if !actionable(c.at, k.at) {
+                return String::new();
+            }
             format!(
                 "Kick Penance sooner. Yours came {:.1} s after it started and the target gained Precognition.",
                 (k.at - c.at) as f64 / 1000.
@@ -412,14 +422,14 @@ fn attempt_for_spell<'a>(
         tip = Some(format!(
             "Wait for a moving cast bar before {}. {} gained 4 s of kick and control immunity.",
             k.name,
-            actor(s, &k.dst).label()
+            actor(s, k.dst).label()
         ));
         "No interrupt logged.".into()
     } else if !s.events.iter().any(|e| {
         e.src == k.dst
             && e.at <= k.at
             && k.at - e.at < 5000
-            && (e.kind == "SPELL_CAST_START" || e.cast())
+            && (e.kind == EventKind::SpellCastStart || e.cast())
     }) {
         "No cast recorded in the prior 5 s.".into()
     } else {
@@ -432,7 +442,7 @@ fn attempt_for_spell<'a>(
         Kick {
             at_ms: k.at,
             spell: k.name.clone(),
-            target: actor(s, &k.dst),
+            target: actor(s, k.dst),
             landed: hit.is_some(),
             precognition,
             reason,
@@ -455,8 +465,10 @@ fn possible(
     let mut cast_idx = 0usize;
     let owner_team = s.players.get(&s.me).map_or(0, |p| p.team);
     for e in &s.events {
-        if let Some((who, x, y)) = &e.position {
-            positions.insert(who, (e.at, *x, *y));
+        if let Some((x, y)) = e.position
+            && e.adv_unit != parse::NO_UNIT
+        {
+            positions.insert(e.adv_unit, (e.at, x, y));
         }
         if cast_idx < spell_casts.len() && std::ptr::eq(spell_casts[cast_idx], e) {
             ready = ready.max(e.at.saturating_add(cd_ms));
@@ -464,14 +476,14 @@ fn possible(
         }
         if classes::is_immune_aura(e.id) {
             if e.apply() {
-                immune.insert((&e.dst, e.id));
+                immune.insert((e.dst, e.id));
             }
             if e.remove() {
-                immune.remove(&(&e.dst, e.id));
+                immune.remove(&(e.dst, e.id));
             }
         }
-        if e.kind == "SPELL_INTERRUPT" {
-            starts.retain(|(id, _), _| *id != &e.dst);
+        if e.kind == EventKind::SpellInterrupt {
+            starts.retain(|&(id, _), _| id != e.dst);
         }
         let is_heal = classes::is_important_heal(e.id);
         if (!classes::is_important_cast(e.id) && !is_heal)
@@ -481,12 +493,12 @@ fn possible(
         {
             continue;
         }
-        let key = (&e.src, e.id);
-        if e.kind == "SPELL_CAST_START" {
+        let key = (e.src, e.id);
+        if e.kind == EventKind::SpellCastStart {
             starts.insert(key, e.at);
             continue;
         }
-        if e.kind == "SPELL_CAST_FAILED" {
+        if e.kind == EventKind::SpellCastFailed {
             starts.remove(&key);
             continue;
         }
@@ -497,10 +509,10 @@ fn possible(
             continue;
         };
         if is_heal {
-            let enemy_low = s.players.iter().any(|(guid, p)| {
+            let enemy_low = s.players.iter().any(|(&uid, p)| {
                 p.team != owner_team
                     && ledger
-                        .health_at(guid, e.at, 2_000)
+                        .health_at(uid, e.at, 2_000)
                         .is_some_and(|(_, cur, max)| u64::from(cur) * 100 < u64::from(max) * 40)
             });
             if !enemy_low {
@@ -513,13 +525,16 @@ fn possible(
             || s.own_death.is_some_and(|t| t <= e.at)
             || e.at.saturating_sub(start.max(ready)) < 500
             || e.at - start > 6000
-            || immune.iter().any(|(id, _)| *id == &e.src)
+            || immune.iter().any(|&(id, _)| id == e.src)
             || s.r
                 .control
                 .iter()
                 .any(|c| c.at_ms <= e.at && c.at_ms + c.duration_ms >= e.at - 500)
             || s.events.iter().any(|a| {
-                a.kind == "SPELL_INTERRUPT" && a.dst == s.me && a.at <= e.at && e.at - a.at < 6000
+                a.kind == EventKind::SpellInterrupt
+                    && a.dst == s.me
+                    && a.at <= e.at
+                    && e.at - a.at < 6000
             })
         {
             continue;
@@ -539,7 +554,7 @@ fn possible(
         }
         out.push(Prompt {
             at_ms: e.at,
-            enemy: actor(s, &e.src),
+            enemy: actor(s, e.src),
             spell: e.name.clone(),
             distance_yd,
             confidence: "Low".into(),
@@ -567,11 +582,11 @@ pub(super) fn run(s: &mut Segment) {
     }
     let ledger = ledger::build(s);
     let me = &s.players[&s.me];
-    let same_build = s.r.replay.build == SUPPORTED_BUILD;
+    let same_build = is_verified_build(&s.r.replay.build);
     let casts: Vec<_> = s
         .events
         .iter()
-        .filter(|e| e.cast() && e.at <= end && is_actor_source(s, &e.src, true))
+        .filter(|e| e.cast() && e.at <= end && is_actor_source(s, e.src, true))
         .collect();
 
     let mut kick_entries: Vec<(Kick, Option<String>)> = vec![];
@@ -584,8 +599,7 @@ pub(super) fn run(s: &mut Segment) {
                 .iter()
                 .copied()
                 .filter(|e| {
-                    is_actor_source(s, &e.src, spell.include_pet_casts)
-                        && spell.matches_cast(e.id)
+                    is_actor_source(s, e.src, spell.include_pet_casts) && spell.matches_cast(e.id)
                 })
                 .collect(),
         );
@@ -650,6 +664,7 @@ pub(super) fn run(s: &mut Segment) {
             cd_ms,
             situational: spell.situational,
             charges,
+            cast_times: times,
         });
     }
     kick_entries.sort_by_key(|(k, _)| k.at_ms);
@@ -678,7 +693,7 @@ pub(super) fn run(s: &mut Segment) {
                 && at - e.at <= 5000
                 && let Some(n) = e.damage
             {
-                let source = format!("{} · {}", actor(s, &e.src).label(), e.name);
+                let source = format!("{} · {}", actor(s, e.src).label(), e.name);
                 if e.overkill > 0 {
                     *overkill.entry(source.clone()).or_default() += e.overkill;
                 }
@@ -697,11 +712,11 @@ pub(super) fn run(s: &mut Segment) {
             overkill,
             control,
             estimated_ready: defensives,
-            first: Some(s.death.as_ref().is_some_and(|(_, dst, _)| dst == &s.me)),
+            first: Some(s.death.as_ref().is_some_and(|&(_, dst, _)| dst == s.me)),
         });
     }
 
-    s.r.findings = findings(&s.r, &kick_tips);
+    let mut all_findings = findings_untruncated(&s.r, &kick_tips);
     let extra = classes::run_extra_findings(&ClassRoundContext {
         segment: s,
         player: &s.players[&s.me],
@@ -709,6 +724,13 @@ pub(super) fn run(s: &mut Segment) {
         end_ms: end,
         same_build,
     });
+    if !extra.is_empty() {
+        all_findings.extend(extra.iter().cloned());
+    }
+    s.r.all_findings = all_findings;
+
+    // Compact 3-card view stays capped at 3 while `all_findings` preserves everything.
+    s.r.findings = findings(&s.r, &kick_tips);
     if !extra.is_empty() {
         s.r.findings.extend(extra);
         s.r.findings.truncate(3);
@@ -737,7 +759,7 @@ pub(super) fn run(s: &mut Segment) {
 }
 const MIN_UNUSED_MS: u32 = 60_000;
 pub(crate) const MEDALLION_FOLLOWUP_MS: u32 = 6_000;
-fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
+fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
     let mut rows = vec![];
     let mut add = |at_ms, fact, tip, confidence: &str| {
         rows.push(Finding {
@@ -806,7 +828,7 @@ fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
     }
     if r.complete
         && r.active_ms >= MIN_UNUSED_MS
-        && r.replay.build == SUPPORTED_BUILD
+        && is_verified_build(&r.replay.build)
         && let Some((_, c)) = r
             .cooldowns
             .iter()
@@ -890,6 +912,11 @@ fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             "High",
         );
     }
+    rows
+}
+
+fn findings(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
+    let mut rows = findings_untruncated(r, tips);
     rows.truncate(3);
     rows
 }
@@ -907,26 +934,28 @@ mod tests {
     fn prompt_requires_position_readiness_and_action() {
         let d = classes::find_spell_by_cast(147362).unwrap();
         let mut s = Segment::default();
-        s.me.push('p');
-        s.players.insert("p".into(), parse::Player::default());
+        let p = s.guids.intern("p");
+        let q = s.guids.intern("q");
+        s.me = p;
+        s.players.insert(p, parse::Player::default());
         s.players.insert(
-            "q".into(),
+            q,
             parse::Player {
                 team: 1,
                 ..Default::default()
             },
         );
-        let make = |at, kind: &str| Event {
+        let make = |at, kind: EventKind| Event {
             at,
-            kind: kind.into(),
-            src: "q".into(),
+            kind,
+            src: q,
             id: 5782,
             name: "Fear".into(),
             ..Default::default()
         };
         s.events = vec![
-            make(1000, "SPELL_CAST_START"),
-            make(2000, "SPELL_CAST_SUCCESS"),
+            make(1000, EventKind::SpellCastStart),
+            make(2000, EventKind::SpellCastSuccess),
         ];
         fn dedup_for<'a>(seg: &'a Segment, d: &SpellDef) -> Vec<&'a Event> {
             dedup_spell_casts(
@@ -936,7 +965,7 @@ mod tests {
                     .iter()
                     .filter(|e| {
                         e.cast()
-                            && is_actor_source(seg, &e.src, d.include_pet_casts)
+                            && is_actor_source(seg, e.src, d.include_pet_casts)
                             && d.matches_cast(e.id)
                     })
                     .collect(),
@@ -944,8 +973,10 @@ mod tests {
         }
         let l = ledger::build(&s);
         assert!(possible(&s, &l, d, d.cd_ms, &dedup_for(&s, d)).is_empty());
-        s.events[0].position = Some(("p".into(), 1., 1.));
-        s.events[1].position = Some(("q".into(), 40., 1.));
+        s.events[0].adv_unit = p;
+        s.events[0].position = Some((1., 1.));
+        s.events[1].adv_unit = q;
+        s.events[1].position = Some((40., 1.));
         assert_eq!(possible(&s, &l, d, d.cd_ms, &dedup_for(&s, d)).len(), 1);
         s.r.control.push(Control {
             at_ms: 1600,
@@ -958,8 +989,8 @@ mod tests {
             0,
             Event {
                 at: 500,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "p".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p,
                 id: d.id,
                 ..Default::default()
             },
@@ -970,11 +1001,15 @@ mod tests {
     #[test]
     fn f3_cross_target_pet_and_alias_casts_are_not_deduped() {
         let mut s = Segment::default();
-        s.me = "Player-0".into();
+        let p0 = s.guids.intern("Player-0");
+        let p1 = s.guids.intern("Player-1");
+        let p2 = s.guids.intern("Player-2");
+        let pet = s.guids.intern("Pet-0-Felhunter");
+        s.me = p0;
         s.r.duration_ms = 20_000;
         s.r.replay.build = SUPPORTED_BUILD.into();
         s.players.insert(
-            "Player-0".into(),
+            p0,
             parse::Player {
                 team: 0,
                 spec: 265, // Affliction Warlock (Spell Lock 19647, alias 119910, include_pet_casts)
@@ -982,7 +1017,7 @@ mod tests {
             },
         );
         s.players.insert(
-            "Player-1".into(),
+            p1,
             parse::Player {
                 team: 1,
                 spec: 257,
@@ -990,39 +1025,38 @@ mod tests {
             },
         );
         s.players.insert(
-            "Player-2".into(),
+            p2,
             parse::Player {
                 team: 1,
                 spec: 64,
                 ..Default::default()
             },
         );
-        s.owners
-            .insert("Pet-0-Felhunter".into(), "Player-0".into());
+        s.owners.insert(pet, p0);
         s.events = vec![
             Event {
                 at: 3000,
-                kind: "SPELL_CAST_START".into(),
-                src: "Player-2".into(),
-                dst: "Player-0".into(),
+                kind: EventKind::SpellCastStart,
+                src: p2,
+                dst: p0,
                 id: 118,
                 name: "Polymorph".into(),
                 ..Default::default()
             },
             Event {
                 at: 4000,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Pet-0-Felhunter".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: pet,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 4001,
-                kind: "SPELL_MISSED".into(),
-                src: "Pet-0-Felhunter".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellMissed,
+                src: pet,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 extra: "IMMUNE".into(),
@@ -1030,18 +1064,18 @@ mod tests {
             },
             Event {
                 at: 4100,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-2".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p2,
                 id: 119910,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 4102,
-                kind: "SPELL_INTERRUPT".into(),
-                src: "Player-0".into(),
-                dst: "Player-2".into(),
+                kind: EventKind::SpellInterrupt,
+                src: p0,
+                dst: p2,
                 id: 119910,
                 name: "Spell Lock".into(),
                 extra: "Polymorph".into(),
@@ -1056,31 +1090,37 @@ mod tests {
         assert!(s.r.kicks[1].landed);
         assert_eq!(s.r.kicks[1].reason, "Interrupted Polymorph.");
         assert_eq!(s.r.kicks[1].target.id, 64);
-        assert!(s.r.cooldowns.iter().any(|c| c.id == 19647 && c.uses == 2));
+        assert!(
+            s.r.cooldowns
+                .iter()
+                .any(|c| c.id == 19647 && c.uses == 2 && c.cast_times == vec![4000, 4100])
+        );
     }
 
     #[test]
     fn f3_out_of_order_timestamps_are_not_deduped() {
         let spell = classes::find_spell_by_cast(19647).unwrap();
         let mut s = Segment::default();
-        s.me = "Player-0".into();
-        s.owners
-            .insert("Pet-0-Felhunter".into(), "Player-0".into());
+        let p0 = s.guids.intern("Player-0");
+        let p1 = s.guids.intern("Player-1");
+        let pet = s.guids.intern("Pet-0-Felhunter");
+        s.me = p0;
+        s.owners.insert(pet, p0);
         let events = [
             Event {
                 at: 4100,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p1,
                 id: 119910,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 4000,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Pet-0-Felhunter".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: pet,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
@@ -1097,11 +1137,13 @@ mod tests {
     fn f3_single_interrupt_or_missed_cannot_be_consumed_twice() {
         // Case 1: One SPELL_INTERRUPT with two distinct casts 300 ms apart on same target.
         let mut s = Segment::default();
-        s.me = "Player-0".into();
+        let p0 = s.guids.intern("Player-0");
+        let p1 = s.guids.intern("Player-1");
+        s.me = p0;
         s.r.duration_ms = 20_000;
         s.r.replay.build = SUPPORTED_BUILD.into();
         s.players.insert(
-            "Player-0".into(),
+            p0,
             parse::Player {
                 team: 0,
                 spec: 265,
@@ -1109,7 +1151,7 @@ mod tests {
             },
         );
         s.players.insert(
-            "Player-1".into(),
+            p1,
             parse::Player {
                 team: 1,
                 spec: 257,
@@ -1119,27 +1161,27 @@ mod tests {
         s.events = vec![
             Event {
                 at: 3000,
-                kind: "SPELL_CAST_START".into(),
-                src: "Player-1".into(),
-                dst: "Player-0".into(),
+                kind: EventKind::SpellCastStart,
+                src: p1,
+                dst: p0,
                 id: 5782,
                 name: "Fear".into(),
                 ..Default::default()
             },
             Event {
                 at: 4000,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 4002,
-                kind: "SPELL_INTERRUPT".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellInterrupt,
+                src: p0,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 extra: "Fear".into(),
@@ -1147,9 +1189,9 @@ mod tests {
             },
             Event {
                 at: 4300,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
@@ -1163,11 +1205,13 @@ mod tests {
 
         // Case 2: One SPELL_MISSED (IMMUNE) with two distinct casts 300 ms apart on same target.
         let mut s2 = Segment::default();
-        s2.me = "Player-0".into();
+        let p0 = s2.guids.intern("Player-0");
+        let p1 = s2.guids.intern("Player-1");
+        s2.me = p0;
         s2.r.duration_ms = 20_000;
         s2.r.replay.build = SUPPORTED_BUILD.into();
         s2.players.insert(
-            "Player-0".into(),
+            p0,
             parse::Player {
                 team: 0,
                 spec: 265,
@@ -1175,7 +1219,7 @@ mod tests {
             },
         );
         s2.players.insert(
-            "Player-1".into(),
+            p1,
             parse::Player {
                 team: 1,
                 spec: 257,
@@ -1185,18 +1229,18 @@ mod tests {
         s2.events = vec![
             Event {
                 at: 4000,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 4001,
-                kind: "SPELL_MISSED".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellMissed,
+                src: p0,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 extra: "IMMUNE".into(),
@@ -1204,9 +1248,9 @@ mod tests {
             },
             Event {
                 at: 4300,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
@@ -1226,11 +1270,14 @@ mod tests {
     fn f3_possible_readiness_matches_deduped_cast_timeline() {
         let spell = classes::find_spell_by_cast(19647).unwrap();
         let mut s = Segment::default();
-        s.me = "Player-0".into();
+        let p0 = s.guids.intern("Player-0");
+        let p1 = s.guids.intern("Player-1");
+        let pet = s.guids.intern("Pet-0-Felhunter");
+        s.me = p0;
         s.r.duration_ms = 30_000;
         s.r.replay.build = SUPPORTED_BUILD.into();
         s.players.insert(
-            "Player-0".into(),
+            p0,
             parse::Player {
                 team: 0,
                 spec: 265,
@@ -1238,90 +1285,180 @@ mod tests {
             },
         );
         s.players.insert(
-            "Player-1".into(),
+            p1,
             parse::Player {
                 team: 1,
                 spec: 257,
                 ..Default::default()
             },
         );
-        s.owners
-            .insert("Pet-0-Felhunter".into(), "Player-0".into());
+        s.owners.insert(pet, p0);
         // Canonical pet cast at t=1000 followed by duplicate Command Demon alias at t=1200.
         // Dedup keeps the canonical t=1000 cast, so cd_ms=24_000 is ready at t=25_000
         // (NOT t=25_200). An enemy cast finishing at t=25_550 has 550 ms >= 500 ms ready window.
         s.events = vec![
             Event {
                 at: 1000,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Pet-0-Felhunter".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: pet,
+                dst: p1,
                 id: 19647,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 1200,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-0".into(),
-                dst: "Player-1".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p0,
+                dst: p1,
                 id: 119910,
                 name: "Spell Lock".into(),
                 ..Default::default()
             },
             Event {
                 at: 24_500,
-                kind: "SPELL_CAST_START".into(),
-                src: "Player-1".into(),
-                dst: "Player-0".into(),
+                kind: EventKind::SpellCastStart,
+                src: p1,
+                dst: p0,
                 id: 5782,
                 name: "Fear".into(),
-                position: Some(("Player-0".into(), 1.0, 1.0)),
+                adv_unit: p0,
+                position: Some((1.0, 1.0)),
                 ..Default::default()
             },
             Event {
                 at: 25_550,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "Player-1".into(),
-                dst: "Player-0".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p1,
+                dst: p0,
                 id: 5782,
                 name: "Fear".into(),
-                position: Some(("Player-1".into(), 20.0, 1.0)),
+                adv_unit: p1,
+                position: Some((20.0, 1.0)),
                 ..Default::default()
             },
         ];
         run(&mut s);
-        assert!(s.r.cooldowns.iter().any(|c| c.id == spell.id && c.uses == 1));
+        assert!(
+            s.r.cooldowns
+                .iter()
+                .any(|c| c.id == spell.id && c.uses == 1 && c.cast_times == vec![1000])
+        );
         assert_eq!(s.r.possible.len(), 1);
         assert_eq!(s.r.possible[0].at_ms, 25_550);
+    }
+
+    #[test]
+    fn p1_3_teammate_pet_interrupt_is_attributed_to_teammate() {
+        let mut s = Segment::default();
+        let me = s.guids.intern("Player-0");
+        let ally = s.guids.intern("Player-1");
+        let ally_pet = s.guids.intern("Pet-1-Felhunter");
+        let enemy = s.guids.intern("Player-2");
+        s.me = me;
+        s.r.duration_ms = 20_000;
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert(me, parse::Player { team: 0, spec: 254, ..Default::default() });
+        s.players.insert(ally, parse::Player { team: 0, spec: 265, ..Default::default() });
+        s.players.insert(enemy, parse::Player { team: 1, spec: 256, ..Default::default() });
+        s.owners.insert(ally_pet, ally);
+        s.events = vec![
+            Event {
+                at: 3000,
+                kind: EventKind::SpellCastStart,
+                src: enemy,
+                dst: me,
+                id: 118,
+                name: "Polymorph".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 3500,
+                kind: EventKind::SpellInterrupt,
+                src: ally_pet,
+                dst: enemy,
+                id: 19647,
+                name: "Spell Lock".into(),
+                extra: "Polymorph".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 3600,
+                kind: EventKind::SpellCastSuccess,
+                src: me,
+                dst: enemy,
+                id: 147362,
+                name: "Counter Shot".into(),
+                ..Default::default()
+            },
+        ];
+        let (k, _) = attempt(&s, &s.events[2]);
+        assert!(!k.landed);
+        assert_eq!(k.reason, "A teammate kicked first.");
+    }
+
+    #[test]
+    fn p1_10_localized_penance_matched_by_spell_id() {
+        let mut s = Segment::default();
+        let me = s.guids.intern("Player-0");
+        let enemy = s.guids.intern("Player-1");
+        s.me = me;
+        s.r.duration_ms = 20_000;
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert(me, parse::Player { team: 0, spec: 254, ..Default::default() });
+        s.players.insert(enemy, parse::Player { team: 1, spec: 256, ..Default::default() });
+        s.events = vec![
+            Event {
+                at: 5000,
+                kind: EventKind::SpellCastSuccess,
+                src: enemy,
+                dst: me,
+                id: 47540,
+                name: "Sühne".into(), // German client localized name for Penance
+                ..Default::default()
+            },
+            Event {
+                at: 6200,
+                kind: EventKind::SpellCastSuccess,
+                src: me,
+                dst: enemy,
+                id: 147362,
+                name: "Gegenschuss".into(),
+                ..Default::default()
+            },
+        ];
+        let (k, _) = attempt(&s, &s.events[1]);
+        assert_eq!(k.reason, "No interrupt logged after Penance began.");
     }
 }
 
 #[cfg(test)]
 mod review_tests {
     use super::*;
-    fn event(at: u32, id: u32, name: &str, kind: &str) -> Event {
+    fn event(src: UnitId, at: u32, id: u32, name: &str, kind: EventKind) -> Event {
         Event {
-            src: "q".into(),
+            src,
             at,
             id,
             name: name.into(),
-            kind: kind.into(),
+            kind,
             ..Default::default()
         }
     }
     #[test]
     fn r1_new_cast_overrides_late_even_when_it_stops() {
         let mut s = Segment::default();
-        s.me.push('p');
+        let p = s.guids.intern("p");
+        let q = s.guids.intern("q");
+        s.me = p;
         s.events = vec![
-            event(100, 1, "Devour", "SPELL_CAST_START"),
-            event(1100, 1, "Devour", "SPELL_CAST_SUCCESS"),
-            event(1101, 2, "Collapsing Star", "SPELL_CAST_START"),
+            event(q, 100, 1, "Devour", EventKind::SpellCastStart),
+            event(q, 1100, 1, "Devour", EventKind::SpellCastSuccess),
+            event(q, 1101, 2, "Collapsing Star", EventKind::SpellCastStart),
             Event {
-                src: "p".into(),
-                dst: "q".into(),
-                ..event(1364, 1766, "Kick", "SPELL_CAST_SUCCESS")
+                src: p,
+                dst: q,
+                ..event(q, 1364, 1766, "Kick", EventKind::SpellCastSuccess)
             },
         ];
         let (k, t) = attempt(&s, &s.events[3]);
@@ -1329,7 +1466,7 @@ mod review_tests {
         assert!(!k.reason.contains("late"));
         assert!(t.unwrap().contains("whether Collapsing Star"));
         s.events
-            .insert(3, event(1200, 2, "Collapsing Star", "SPELL_CAST_FAILED"));
+            .insert(3, event(q, 1200, 2, "Collapsing Star", EventKind::SpellCastFailed));
         assert!(!attempt(&s, &s.events[4]).0.reason.contains("late"));
     }
     #[test]
@@ -1632,29 +1769,33 @@ mod review_tests {
     fn r13_expanded_kick_catalog_heal_under_40pct_and_stopped_cast() {
         let d = classes::find_spell_by_cast(147362).unwrap();
         let mut s = Segment::default();
-        s.me = "p".into();
+        let p = s.guids.intern("p");
+        let q = s.guids.intern("q");
+        s.me = p;
         s.r.replay.build = SUPPORTED_BUILD.into();
-        s.players.insert("p".into(), parse::Player { team: 0, spec: 254, ..Default::default() });
-        s.players.insert("q".into(), parse::Player { team: 1, spec: 257, ..Default::default() });
+        s.players.insert(p, parse::Player { team: 0, spec: 254, ..Default::default() });
+        s.players.insert(q, parse::Player { team: 1, spec: 257, ..Default::default() });
 
         // 1. Expanded catalog includes Polymorph (118) without needing low enemy HP.
         s.events = vec![
             Event {
                 at: 1000,
-                kind: "SPELL_CAST_START".into(),
-                src: "q".into(),
+                kind: EventKind::SpellCastStart,
+                src: q,
                 id: 118,
                 name: "Polymorph".into(),
-                position: Some(("p".into(), 0.0, 0.0)),
+                adv_unit: p,
+                position: Some((0.0, 0.0)),
                 ..Default::default()
             },
             Event {
                 at: 2500,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "q".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: q,
                 id: 118,
                 name: "Polymorph".into(),
-                position: Some(("q".into(), 20.0, 0.0)),
+                adv_unit: q,
+                position: Some((20.0, 0.0)),
                 ..Default::default()
             },
         ];
@@ -1666,35 +1807,47 @@ mod review_tests {
         // 2. Major heal (Flash Heal 2061) suppressed when enemy is healthy (80%), fires under 40%.
         s.events[0].id = 2061;
         s.events[0].name = "Flash Heal".into();
-        s.events[0].health = Some(("q".into(), 800, 1000));
+        s.events[0].adv_unit = q;
+        s.events[0].health = Some((800, 1000));
         s.events[1].id = 2061;
         s.events[1].name = "Flash Heal".into();
+        s.events.insert(
+            0,
+            Event {
+                at: 1000,
+                adv_unit: p,
+                position: Some((0.0, 0.0)),
+                ..Default::default()
+            },
+        );
         let l_hi = ledger::build(&s);
         assert!(possible(&s, &l_hi, d, d.cd_ms, &[]).is_empty());
 
-        s.events[0].health = Some(("q".into(), 350, 1000));
+        s.events[1].health = Some((350, 1000));
         let l_lo = ledger::build(&s);
         assert_eq!(possible(&s, &l_lo, d, d.cd_ms, &[]).len(), 1);
 
         // 3. Stopped known interruptible cast (Polymorph 118) kicked within 500 ms labels stopped cast cleanly.
         let mut s2 = Segment::default();
-        s2.me = "p".into();
-        s2.players.insert("p".into(), parse::Player { team: 0, spec: 254, ..Default::default() });
-        s2.players.insert("q".into(), parse::Player { team: 1, spec: 64, ..Default::default() });
+        let p2 = s2.guids.intern("p");
+        let q2 = s2.guids.intern("q");
+        s2.me = p2;
+        s2.players.insert(p2, parse::Player { team: 0, spec: 254, ..Default::default() });
+        s2.players.insert(q2, parse::Player { team: 1, spec: 64, ..Default::default() });
         s2.events = vec![
             Event {
                 at: 5000,
-                kind: "SPELL_CAST_START".into(),
-                src: "q".into(),
+                kind: EventKind::SpellCastStart,
+                src: q2,
                 id: 118,
                 name: "Polymorph".into(),
                 ..Default::default()
             },
             Event {
                 at: 5350,
-                kind: "SPELL_CAST_SUCCESS".into(),
-                src: "p".into(),
-                dst: "q".into(),
+                kind: EventKind::SpellCastSuccess,
+                src: p2,
+                dst: q2,
                 id: 147362,
                 name: "Counter Shot".into(),
                 ..Default::default()
@@ -1703,5 +1856,177 @@ mod review_tests {
         let (k, tip) = attempt(&s2, &s2.events[1]);
         assert!(k.reason.contains("Kicked after a stopped Polymorph cast"), "got: {}", k.reason);
         assert!(tip.unwrap().contains("movement or a fake"));
+    }
+
+    #[test]
+    fn p1_2_all_findings_preserves_mistakes_beyond_three_card_cap() {
+        // Round with 1 owner death finding + 1 death recap + 1 late missed kick +
+        // 1 unused priority cooldown + 1 Medallion-then-CC -> >3 findings total.
+        let mut s = Segment::default();
+        let me = s.guids.intern("Player-0");
+        let enemy = s.guids.intern("Player-1");
+        s.me = me;
+        s.r.complete = true;
+        s.r.duration_ms = 90_000;
+        s.r.replay.build = SUPPORTED_BUILD.into();
+        s.players.insert(
+            me,
+            parse::Player {
+                team: 0,
+                spec: 254, // MM Hunter (Counter Shot 147362, Scatter Shot 213691, Turtle 186265)
+                entries: vec![],
+                pvp: vec![213691],
+                gear: vec![270605],
+            },
+        );
+        s.players.insert(
+            enemy,
+            parse::Player {
+                team: 1,
+                spec: 267,
+                ..Default::default()
+            },
+        );
+        s.own_death = Some(85_000);
+        s.death = Some((85_000, me, 0));
+        s.events = vec![
+            // First damage at 1s so active_ms >= 60s
+            Event {
+                at: 1_000,
+                kind: EventKind::SpellDamage,
+                src: enemy,
+                dst: me,
+                id: 116858,
+                name: "Chaos Bolt".into(),
+                damage: Some(10_000),
+                school: 4,
+                ..Default::default()
+            },
+            // Late Counter Shot after Chaos Bolt
+            Event {
+                at: 10_000,
+                kind: EventKind::SpellCastStart,
+                src: enemy,
+                dst: me,
+                id: 116858,
+                name: "Chaos Bolt".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 11_500,
+                kind: EventKind::SpellCastSuccess,
+                src: enemy,
+                dst: me,
+                id: 116858,
+                name: "Chaos Bolt".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 11_600,
+                kind: EventKind::SpellCastSuccess,
+                src: me,
+                dst: enemy,
+                id: 147362,
+                name: "Counter Shot".into(),
+                ..Default::default()
+            },
+            // Medallion clearing Kidney Shot, followed 2s later by Fear
+            Event {
+                at: 20_000,
+                kind: EventKind::SpellAuraApplied,
+                src: enemy,
+                dst: me,
+                id: 408,
+                name: "Kidney Shot".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 21_000,
+                kind: EventKind::SpellAuraRemoved,
+                src: enemy,
+                dst: me,
+                id: 408,
+                name: "Kidney Shot".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 21_020,
+                kind: EventKind::SpellCastSuccess,
+                src: me,
+                dst: me,
+                id: 336126,
+                name: "Gladiator's Medallion".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 23_000,
+                kind: EventKind::SpellAuraApplied,
+                src: enemy,
+                dst: me,
+                id: 118699,
+                name: "Fear".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 26_000,
+                kind: EventKind::SpellAuraRemoved,
+                src: enemy,
+                dst: me,
+                id: 118699,
+                name: "Fear".into(),
+                ..Default::default()
+            },
+            // Lethal burst at 83s..85s with Turtle ready (D1)
+            Event {
+                at: 83_000,
+                kind: EventKind::SpellDamage,
+                src: enemy,
+                dst: me,
+                id: 116858,
+                name: "Chaos Bolt".into(),
+                damage: Some(150_000),
+                school: 4,
+                ..Default::default()
+            },
+            Event {
+                at: 84_800,
+                kind: EventKind::SpellDamage,
+                src: enemy,
+                dst: me,
+                id: 116858,
+                name: "Chaos Bolt".into(),
+                damage: Some(200_000),
+                overkill: 50_000,
+                school: 4,
+                ..Default::default()
+            },
+            Event {
+                at: 85_000,
+                kind: EventKind::UnitDied,
+                src: 0,
+                dst: me,
+                player_death: true,
+                ..Default::default()
+            },
+        ];
+        run(&mut s);
+
+        // Card summary view stays capped at 3.
+        assert_eq!(s.r.findings.len(), 3);
+        // Untruncated all_findings preserves unused cooldown AND Medallion follow-up.
+        assert!(
+            s.r.all_findings.len() > 3,
+            "all_findings must keep untruncated rows: {:?}",
+            s.r.all_findings
+        );
+        let mistakes = crate::actionable_mistakes(&s.r);
+        assert!(
+            mistakes.len() >= 4,
+            "all actionable mistakes (>3) must be counted in Trends/Review: {mistakes:?}"
+        );
+        assert!(mistakes.iter().any(|m| m.kind.contains("Died with")));
+        assert!(mistakes.iter().any(|m| m.kind == "Kick after the cast finished"));
+        assert!(mistakes.iter().any(|m| m.kind == "Medallion, then new control"));
+        assert!(mistakes.iter().any(|m| m.kind.ends_with(" unused")));
     }
 }

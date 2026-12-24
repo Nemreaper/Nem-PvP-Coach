@@ -126,6 +126,28 @@ pub fn is_shuffle(m: &Match) -> bool {
     m.bracket == "Shuffle"
 }
 
+/// Whether all 6 rounds of a Solo Shuffle were recorded, including a 6th round
+/// that ended via `ARENA_MATCH_END` without a death.
+pub fn shuffle_all_recorded(m: &Match) -> bool {
+    is_shuffle(m) && m.rounds.len() == 6 && m.rounds.last().is_some_and(|r| r.has_end)
+}
+
+/// If a round came from a combat log whose WoW build is not in `engine::VERIFIED_BUILDS`,
+/// return the build string (or `"unknown"` when a real log lacked a `BUILD_VERSION` header).
+pub fn unverified_build(r: &Round) -> Option<&str> {
+    if !r.replay.build.is_empty() {
+        if engine::is_verified_build(&r.replay.build) {
+            None
+        } else {
+            Some(r.replay.build.as_str())
+        }
+    } else if !r.replay.file.as_os_str().is_empty() {
+        Some("unknown")
+    } else {
+        None
+    }
+}
+
 pub fn round_outcome(r: &Round) -> Outcome {
     if r.complete {
         r.result
