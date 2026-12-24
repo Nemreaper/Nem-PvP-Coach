@@ -689,12 +689,21 @@ mod tests {
             .collect();
         assert!(!entries.iter().any(|n| n.contains(".tmp.")), "{entries:?}");
 
-        // 5) Read-only Config.lua -> write_config returns Err cleanly, leaves original file intact and zero .tmp
+        // 5) Read-only target (file on Windows; parent dir on Unix, where rename(2) replaces read-only files)
+        //    -> write_config returns Err cleanly, leaves original file intact and zero .tmp
         let cfg_path = addon_dir.join(CONFIG_FILE);
         let original_cfg = fs::read(&cfg_path).unwrap();
-        let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&cfg_path, perms).unwrap();
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&cfg_path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&addon_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
 
         let err = write_config(
             &addons,
@@ -703,6 +712,19 @@ mod tests {
                 ..Default::default()
             },
         );
+
+        #[cfg(windows)]
+        {
+            let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&cfg_path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&addon_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
         assert!(err.is_err(), "read-only Config.lua must return Err");
         assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
         let entries_after: Vec<String> = fs::read_dir(&addon_dir)
@@ -714,10 +736,6 @@ mod tests {
             !entries_after.iter().any(|n| n.contains(".tmp.")),
             "failed replace must not leave .tmp behind: {entries_after:?}"
         );
-
-        let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(&cfg_path, perms).unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

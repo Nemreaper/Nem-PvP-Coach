@@ -1037,21 +1037,40 @@ mod tests {
         assert!(notice.is_none());
         assert_eq!(reloaded.starred, vec!["ok"]);
 
-        // Read-only settings.json: saving must not panic or destroy the existing file
-        let settings_path = unicode_dir.join("settings.json");
-        let mut perms = fs::metadata(&settings_path).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&settings_path, perms).unwrap();
+        // Read-only target (settings.json on Windows; parent dir on Unix, where rename(2) replaces read-only files):
+        // saving must not panic or destroy the existing file
+        #[cfg(windows)]
+        {
+            let settings_path = unicode_dir.join("settings.json");
+            let mut perms = fs::metadata(&settings_path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&settings_path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unicode_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
 
         s.starred.push("should-not-overwrite".into());
         s.save(&unicode_dir);
+
+        // Clear read-only before assertions and cleanup
+        #[cfg(windows)]
+        {
+            let settings_path = unicode_dir.join("settings.json");
+            let mut perms = fs::metadata(&settings_path).unwrap().permissions();
+            perms.set_readonly(false);
+            fs::set_permissions(&settings_path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unicode_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
         let (still_good, _) = Settings::load_with_notice(&unicode_dir);
         assert_eq!(still_good.starred, vec!["ok"]);
-
-        // Clear read-only before cleanup
-        let mut perms = fs::metadata(&settings_path).unwrap().permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(&settings_path, perms).unwrap();
 
         // Stale .copying dir from interrupted copy_once is cleaned and replaced cleanly
         let old = base.join("OldData");

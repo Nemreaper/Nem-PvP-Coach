@@ -2,7 +2,7 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
-## [0.9.1] - 2026-12-23
+## [0.9.2] - 2026-12-23
 
 ### Performance
 - Replaced `chrono` timestamp parsing with a fast ASCII combat-log timestamp parser, switched log line parsing to zero-copy slices, and indexed state-ledger lookups for faster combat-log imports and round analysis.
@@ -11,9 +11,14 @@ All notable changes to Nem PvP Coach are documented in this file.
 - Enforced a 4 MiB per-line cap in the combat-log parser and live file scanner so oversized or malformed log lines are skipped cleanly without unbounded memory usage.
 - Hardened timestamp, duration, and cooldown arithmetic with checked and saturating math across the analysis engine, history grouping, and match exporter.
 - Cleaned up temporary files automatically if an atomic write fails while saving settings or updating `NemPvPLogger`.
+- Fixed read-only persistence regression tests for POSIX/macOS directory permissions so macOS Universal release builds pass cleanly.
 
 ### Visuals
 - Updated the application icons and README cover artwork.
+
+## [0.9.1] - 2026-12-23
+
+- Superseded by `v0.9.2` after fixing macOS CI test compatibility (no GitHub Release published).
 
 ## [0.9.0] - 2026-12-22
 

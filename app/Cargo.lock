@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "cli"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "engine",
  "serde_json",
@@ -866,7 +866,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "window"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "chrono",
  "crc32fast",
