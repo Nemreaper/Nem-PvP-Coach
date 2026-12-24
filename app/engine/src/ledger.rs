@@ -2,6 +2,7 @@
 //! immunity/reflection windows, and latest valid unit health samples.
 use super::*;
 use parse::Segment;
+use std::sync::LazyLock;
 
 pub(crate) const DR_RESET_MS: u32 = 20_000;
 pub(crate) const SCHOOL_PHYSICAL: u32 = 0x01;
@@ -113,15 +114,26 @@ const DISPEL_SPELLS: &[DispelSpellDef] = &[
     DispelSpellDef { id: 388615, removes_magic: true, removes_curse: false, removes_poison: true, proactive: false }, // Restoral
 ];
 
+static DISPEL_BY_ID: LazyLock<Vec<(u32, DispelSpellDef)>> = LazyLock::new(|| {
+    let mut map: BTreeMap<u32, DispelSpellDef> = BTreeMap::new();
+    for &d in DISPEL_SPELLS {
+        map.entry(d.id).or_insert(d);
+    }
+    map.into_iter().collect()
+});
+
 pub(crate) fn find_dispel_spell(id: u32) -> Option<DispelSpellDef> {
-    DISPEL_SPELLS.iter().copied().find(|d| d.id == id)
+    let table = &*DISPEL_BY_ID;
+    table
+        .binary_search_by_key(&id, |&(k, _)| k)
+        .ok()
+        .map(|idx| table[idx].1)
 }
 
 /// Debuffs that punish magic dispels (Unstable Affliction 12.1.7 `1259790` + legacy variants + Vampiric Touch).
-const DISPEL_PUNISH_AURAS: &[u32] = &[1259790, 316099, 342938, 233490, 30108, 34914];
-
+#[inline]
 fn is_dispel_punish(id: u32) -> bool {
-    DISPEL_PUNISH_AURAS.contains(&id)
+    matches!(id, 1259790 | 316099 | 342938 | 233490 | 30108 | 34914)
 }
 
 fn is_avoidance_aura(id: u32) -> Option<&'static str> {
@@ -132,20 +144,37 @@ fn is_avoidance_aura(id: u32) -> Option<&'static str> {
     }
 }
 
-fn find_save_by_aura(aura_id: u32) -> Option<&'static classes::DeathSave> {
-    let mut best: Option<&'static classes::DeathSave> = None;
-    for save in classes::all_death_saves() {
-        if save.matches_aura(aura_id) {
-            best = match best {
-                None => Some(save),
-                Some(prev) if (save.rule, std::cmp::Reverse(save.cd_ms)) < (prev.rule, std::cmp::Reverse(prev.cd_ms)) => {
-                    Some(save)
+static SAVE_BY_AURA: LazyLock<Vec<(u32, &'static classes::DeathSave)>> = LazyLock::new(|| {
+    let mut map: BTreeMap<u32, &'static classes::DeathSave> = BTreeMap::new();
+    let mut consider = |aura_id: u32, save: &'static classes::DeathSave| {
+        map.entry(aura_id)
+            .and_modify(|prev| {
+                if (save.rule, std::cmp::Reverse(save.cd_ms))
+                    < (prev.rule, std::cmp::Reverse(prev.cd_ms))
+                {
+                    *prev = save;
                 }
-                Some(prev) => Some(prev),
-            };
+            })
+            .or_insert(save);
+    };
+    for save in classes::all_death_saves() {
+        consider(save.id, save);
+        for &id in save.shared_cast_ids {
+            consider(id, save);
+        }
+        for &id in save.aura_ids {
+            consider(id, save);
         }
     }
-    best
+    map.into_iter().collect()
+});
+
+fn find_save_by_aura(aura_id: u32) -> Option<&'static classes::DeathSave> {
+    let table = &*SAVE_BY_AURA;
+    table
+        .binary_search_by_key(&aura_id, |&(id, _)| id)
+        .ok()
+        .map(|idx| table[idx].1)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -353,8 +382,30 @@ const PROTECTIONS: &[ProtectionDef] = &[
     },
 ];
 
+static PROTECTION_BY_ID: LazyLock<Vec<(u32, ProtectionDef)>> = LazyLock::new(|| {
+    let mut map: BTreeMap<u32, ProtectionDef> = BTreeMap::new();
+    for &p in PROTECTIONS {
+        map.entry(p.spell_id).or_insert(p);
+    }
+    map.into_iter().collect()
+});
+
 fn find_protection(spell_id: u32) -> Option<ProtectionDef> {
-    PROTECTIONS.iter().copied().find(|p| p.spell_id == spell_id)
+    let table = &*PROTECTION_BY_ID;
+    table
+        .binary_search_by_key(&spell_id, |&(id, _)| id)
+        .ok()
+        .map(|idx| table[idx].1)
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.len() > h.len() {
+        return false;
+    }
+    h.windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 pub(crate) fn school_matches(mask: u32, school: u32) -> bool {
@@ -593,17 +644,25 @@ pub(crate) fn build(s: &Segment) -> Ledger {
     let mut open_offense: BTreeMap<(String, u32), (u32, u32, u32)> = BTreeMap::new();
 
     for (ev_idx, e) in s.events.iter().enumerate() {
-        expire_open(&mut open_controls, &mut ledger.control_intervals, &mut dr, e.at);
+        if !open_controls.is_empty() {
+            expire_open(&mut open_controls, &mut ledger.control_intervals, &mut dr, e.at);
+        }
 
         if let Some((unit, cur, max)) = &e.health
             && s.players.contains_key(unit)
         {
-            ledger.health.insert(unit.clone(), (e.at, *cur, *max));
-            ledger
-                .health_samples
-                .entry(unit.clone())
-                .or_default()
-                .push((e.at, *cur, *max));
+            if let Some(slot) = ledger.health.get_mut(unit) {
+                *slot = (e.at, *cur, *max);
+            } else {
+                ledger.health.insert(unit.clone(), (e.at, *cur, *max));
+            }
+            if let Some(samples) = ledger.health_samples.get_mut(unit) {
+                samples.push((e.at, *cur, *max));
+            } else {
+                ledger
+                    .health_samples
+                    .insert(unit.clone(), vec![(e.at, *cur, *max)]);
+            }
         }
 
         if let Some((unit, x, y)) = &e.position
@@ -611,23 +670,33 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             && x.is_finite()
             && y.is_finite()
         {
-            ledger
-                .positions
-                .entry(unit.clone())
-                .or_default()
-                .push((e.at, *x, *y));
+            if let Some(pts) = ledger.positions.get_mut(unit) {
+                pts.push((e.at, *x, *y));
+            } else {
+                ledger
+                    .positions
+                    .insert(unit.clone(), vec![(e.at, *x, *y)]);
+            }
         }
 
+        if e.kind.is_empty() {
+            continue;
+        }
+
+        let kind = e.kind.as_str();
+
         // Owner line-of-sight failures (R8/R15 suppression).
-        if e.kind == "SPELL_CAST_FAILED"
+        if kind == "SPELL_CAST_FAILED"
             && e.src == s.me
-            && e.extra.to_ascii_lowercase().contains("line of sight")
+            && contains_ascii_icase(&e.extra, b"line of sight")
         {
             ledger.los_failures.push(e.at);
         }
 
         // Grounding Totem window (3 s duration from cast or aura 8178).
-        if (e.cast() && e.id == 204336) || (e.kind == "SPELL_AURA_APPLIED" && e.id == 8178) {
+        if (kind == "SPELL_CAST_SUCCESS" && e.id == 204336)
+            || (kind == "SPELL_AURA_APPLIED" && e.id == 8178)
+        {
             let owner = resolve_owner(s, &e.src);
             if let Some(p) = s.players.get(owner) {
                 ledger
@@ -636,8 +705,10 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
         }
 
+        let dst_is_player = s.players.contains_key(&e.dst);
+
         // Player death: record first death and clear open controls & DR state.
-        if e.player_death && s.players.contains_key(&e.dst) {
+        if e.player_death && dst_is_player {
             ledger.player_deaths.entry(e.dst.clone()).or_insert(e.at);
             let mut i = 0;
             while i < open_controls.len() {
@@ -669,10 +740,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         }
 
         // Active whitelisted dispel events on players.
-        if e.kind == "SPELL_DISPEL"
-            && s.players.contains_key(&e.dst)
-            && find_dispel_spell(e.id).is_some()
-        {
+        if kind == "SPELL_DISPEL" && dst_is_player && find_dispel_spell(e.id).is_some() {
             ledger.dispels.push(DispelRecord {
                 at_ms: e.at,
                 caster: resolve_owner(s, &e.src).to_string(),
@@ -685,23 +753,24 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         }
 
         // Major offensive windows (auras + casts >= 30 s CD).
-        if matches!(
-            e.kind.as_str(),
-            "SPELL_AURA_APPLIED" | "SPELL_AURA_REMOVED" | "SPELL_CAST_SUCCESS"
-        ) {
+        let is_aura_applied_or_removed =
+            matches!(kind, "SPELL_AURA_APPLIED" | "SPELL_AURA_REMOVED");
+        if is_aura_applied_or_removed || kind == "SPELL_CAST_SUCCESS" {
             let src_owner = resolve_owner(s, &e.src);
-            if let Some(caster_p) = s.players.get(src_owner)
+            if (kind == "SPELL_CAST_SUCCESS" || e.dst == src_owner)
+                && let Some(caster_p) = s.players.get(src_owner)
                 && let Some(spell) = classes::find_spell_by_cast(e.id)
                 && spell.category == classes::SpellCategory::Offense
                 && spell.cd_ms >= 30_000
                 && !spell.situational
             {
-                let key = (src_owner.to_string(), spell.id);
-                if e.kind == "SPELL_AURA_APPLIED" && e.dst == src_owner {
+                if kind == "SPELL_AURA_APPLIED" {
+                    let key = (src_owner.to_string(), spell.id);
                     open_offense
                         .entry(key)
                         .or_insert((e.at, caster_p.team, spell.cd_ms));
-                } else if e.kind == "SPELL_AURA_REMOVED" && e.dst == src_owner {
+                } else if kind == "SPELL_AURA_REMOVED" {
+                    let key = (src_owner.to_string(), spell.id);
                     if let Some((start_ms, team, cd_ms)) = open_offense.remove(&key) {
                         ledger.offense_windows.push(OffenseWindow {
                             team,
@@ -712,7 +781,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                             end_ms: e.at,
                         });
                     }
-                } else if e.cast() {
+                } else {
                     ledger.offense_windows.push(OffenseWindow {
                         team: caster_p.team,
                         caster: src_owner.to_string(),
@@ -725,11 +794,15 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
         }
 
+        if !dst_is_player {
+            continue;
+        }
+
         // Immunity / reflection / avoidance / dispel-punish / major save windows on players.
-        if s.players.contains_key(&e.dst) {
+        if is_aura_applied_or_removed {
             if let Some(pdef) = find_protection(e.id) {
                 let key = (e.dst.clone(), e.id);
-                if e.kind == "SPELL_AURA_APPLIED" {
+                if kind == "SPELL_AURA_APPLIED" {
                     open_protections.entry(key).or_insert_with(|| {
                         let name = if e.name.is_empty() {
                             pdef.name.to_string()
@@ -738,9 +811,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                         };
                         (e.at, pdef, name)
                     });
-                } else if e.kind == "SPELL_AURA_REMOVED"
-                    && let Some((start_ms, def, name)) = open_protections.remove(&key)
-                {
+                } else if let Some((start_ms, def, name)) = open_protections.remove(&key) {
                     ledger.protections.push(ProtectionWindow {
                         target: e.dst.clone(),
                         spell_id: def.spell_id,
@@ -754,22 +825,9 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 }
             }
 
-            if is_dispel_punish(e.id) {
-                let key = (e.dst.clone(), e.id);
-                if matches!(e.kind.as_str(), "SPELL_AURA_APPLIED" | "SPELL_AURA_REFRESH") {
-                    open_punish.entry(key).or_insert(e.at);
-                } else if e.kind == "SPELL_AURA_REMOVED"
-                    && let Some(start_ms) = open_punish.remove(&key)
-                {
-                    ledger
-                        .punish_debuffs
-                        .push((e.dst.clone(), e.id, start_ms, e.at));
-                }
-            }
-
             if let Some(av_name) = is_avoidance_aura(e.id) {
                 let key = (e.dst.clone(), e.id);
-                if e.kind == "SPELL_AURA_APPLIED" {
+                if kind == "SPELL_AURA_APPLIED" {
                     open_avoidance.entry(key).or_insert_with(|| {
                         let name = if e.name.is_empty() {
                             av_name.to_string()
@@ -778,9 +836,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                         };
                         (e.at, name)
                     });
-                } else if e.kind == "SPELL_AURA_REMOVED"
-                    && let Some((start_ms, name)) = open_avoidance.remove(&key)
-                {
+                } else if let Some((start_ms, name)) = open_avoidance.remove(&key) {
                     ledger.avoidance.push(AvoidanceWindow {
                         target: e.dst.clone(),
                         name,
@@ -790,11 +846,9 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 }
             }
 
-            if matches!(e.kind.as_str(), "SPELL_AURA_APPLIED" | "SPELL_AURA_REMOVED")
-                && let Some(save) = find_save_by_aura(e.id)
-            {
+            if let Some(save) = find_save_by_aura(e.id) {
                 let key = (e.dst.clone(), save.id);
-                if e.kind == "SPELL_AURA_APPLIED" {
+                if kind == "SPELL_AURA_APPLIED" {
                     open_saves.entry(key).or_insert_with(|| {
                         (
                             e.at,
@@ -820,14 +874,31 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
         }
 
-        if !s.players.contains_key(&e.dst) {
+        if (is_aura_applied_or_removed || kind == "SPELL_AURA_REFRESH") && is_dispel_punish(e.id) {
+            let key = (e.dst.clone(), e.id);
+            if kind != "SPELL_AURA_REMOVED" {
+                open_punish.entry(key).or_insert(e.at);
+            } else if let Some(start_ms) = open_punish.remove(&key) {
+                ledger
+                    .punish_debuffs
+                    .push((e.dst.clone(), e.id, start_ms, e.at));
+            }
+        }
+
+        if !(is_aura_applied_or_removed
+            || matches!(
+                kind,
+                "SPELL_AURA_REFRESH" | "SPELL_AURA_BROKEN_SPELL" | "SPELL_AURA_BROKEN"
+            )
+            || (kind == "SPELL_MISSED" && e.extra == "IMMUNE"))
+        {
             continue;
         }
         let Some(meta) = dr_meta(e.id) else {
             continue;
         };
 
-        match e.kind.as_str() {
+        match kind {
             "SPELL_MISSED" if e.extra == "IMMUNE" => {
                 let st = dr.entry((e.dst.clone(), meta.dr)).or_default();
                 refresh_reset(st, e.at);
@@ -1407,5 +1478,83 @@ mod tests {
         assert_eq!(ks.start_ms, 10_000);
         assert_eq!(ks.end_ms, 15_000, "missing REMOVED must cap at max_ms");
         assert!(ks.capped);
+    }
+
+    #[test]
+    fn indexed_lookups_match_linear_scans_and_priority_rules() {
+        // 1. Death-save aura index must match linear priority scan across every registered ID/alias/aura.
+        let mut save_ids = BTreeSet::new();
+        for save in classes::all_death_saves() {
+            save_ids.insert(save.id);
+            save_ids.extend(save.shared_cast_ids.iter().copied());
+            save_ids.extend(save.aura_ids.iter().copied());
+        }
+        save_ids.extend([0, 1, 999_999]);
+        for id in save_ids {
+            let mut linear: Option<&'static classes::DeathSave> = None;
+            for save in classes::all_death_saves() {
+                if save.matches_aura(id) {
+                    linear = match linear {
+                        None => Some(save),
+                        Some(prev)
+                            if (save.rule, std::cmp::Reverse(save.cd_ms))
+                                < (prev.rule, std::cmp::Reverse(prev.cd_ms)) =>
+                        {
+                            Some(save)
+                        }
+                        Some(prev) => Some(prev),
+                    };
+                }
+            }
+            let indexed = find_save_by_aura(id);
+            assert_eq!(
+                indexed.map(|s| (s.id, s.rule, s.cd_ms, s.name)),
+                linear.map(|s| (s.id, s.rule, s.cd_ms, s.name)),
+                "find_save_by_aura diverged for aura_id {id}"
+            );
+        }
+
+        // 2. Protection index must match linear first-match scan.
+        let mut prot_ids: BTreeSet<u32> = PROTECTIONS.iter().map(|p| p.spell_id).collect();
+        prot_ids.extend([0, 1, 999_999]);
+        for id in prot_ids {
+            let linear = PROTECTIONS.iter().copied().find(|p| p.spell_id == id);
+            let indexed = find_protection(id);
+            assert_eq!(
+                indexed.map(|p| (p.spell_id, p.name, p.damage_school_mask, p.blocks_control_mask, p.reflect)),
+                linear.map(|p| (p.spell_id, p.name, p.damage_school_mask, p.blocks_control_mask, p.reflect)),
+                "find_protection diverged for spell_id {id}"
+            );
+        }
+
+        // 3. Dispel spell index must match linear first-match scan.
+        let mut dispel_ids: BTreeSet<u32> = DISPEL_SPELLS.iter().map(|d| d.id).collect();
+        dispel_ids.extend([0, 1, 999_999]);
+        for id in dispel_ids {
+            let linear = DISPEL_SPELLS.iter().copied().find(|d| d.id == id);
+            let indexed = find_dispel_spell(id);
+            assert_eq!(
+                indexed.map(|d| (d.id, d.removes_magic, d.removes_curse, d.removes_poison, d.proactive)),
+                linear.map(|d| (d.id, d.removes_magic, d.removes_curse, d.removes_poison, d.proactive)),
+                "find_dispel_spell diverged for id {id}"
+            );
+        }
+
+        // 4. Spell-by-cast index must match linear ALL_SPELLS first-match scan across all IDs + aliases.
+        let mut cast_ids = BTreeSet::new();
+        for spell in classes::all_spells() {
+            cast_ids.insert(spell.id);
+            cast_ids.extend(spell.cast_aliases.iter().copied());
+        }
+        cast_ids.extend([0, 1, 999_999]);
+        for id in cast_ids {
+            let linear = classes::all_spells().iter().find(|d| d.matches_cast(id));
+            let indexed = classes::find_spell_by_cast(id);
+            assert_eq!(
+                indexed.map(|s| (s.id, s.name, s.category, s.cd_ms)),
+                linear.map(|s| (s.id, s.name, s.category, s.cd_ms)),
+                "find_spell_by_cast diverged for cast_id {id}"
+            );
+        }
     }
 }

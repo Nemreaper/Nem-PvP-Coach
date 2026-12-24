@@ -949,6 +949,124 @@ mod tests {
 
         let _ = fs::remove_dir_all(&t);
     }
+
+    #[test]
+    fn breakit_cat2_settings_and_calibration_empty_unknown_wrong_types_and_extreme_values() {
+        let t = std::env::temp_dir().join(format!("mc-breakit-cat2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        fs::create_dir_all(&t).unwrap();
+
+        // 1) 0-byte empty settings.json -> backs up to .bad and returns defaults + notice
+        fs::write(t.join("settings.json"), b"").unwrap();
+        let (s, notice) = Settings::load_with_notice(&t);
+        assert!(notice.is_some());
+        assert!(s.starred.is_empty());
+        assert_eq!(fs::read(t.join("settings.json.bad")).unwrap(), b"");
+
+        // 2) Unknown future schema fields -> gracefully ignored
+        fs::write(
+            t.join("settings.json"),
+            r#"{"schema_version": 999, "future_flag": true, "starred": ["m9"], "log_modes": {"arena_2v2": false, "extra_mode": true}}"#,
+        )
+        .unwrap();
+        let (s2, notice2) = Settings::load_with_notice(&t);
+        assert!(notice2.is_none());
+        assert_eq!(s2.starred, vec!["m9"]);
+        assert!(!s2.log_modes.arena_2v2);
+
+        // 3) Wrong types (starred as number, JSON null) -> backs up to .bad and resets
+        for bad in [
+            r#"{"starred": 12345}"#,
+            r#"{"log_modes": {"arena_2v2": "yes"}}"#,
+            "null",
+            "[]",
+        ] {
+            fs::write(t.join("settings.json"), bad).unwrap();
+            let (sb, nb) = Settings::load_with_notice(&t);
+            assert!(nb.is_some(), "expected notice for {bad}");
+            assert!(sb.starred.is_empty());
+        }
+
+        // 4) Calibration: negative at_ms -> rejected & backed up; extreme u32::MAX -> accepted
+        fs::write(
+            t.join("calibration.json"),
+            r#"{"entries":[{"round_id":"r1","at_ms":-5,"rule":"x","fact":"y","verdict":"fair"}]}"#,
+        )
+        .unwrap();
+        let (c_neg, n_neg) = CalibrationStore::load_with_notice(&t);
+        assert!(n_neg.is_some());
+        assert!(c_neg.entries.is_empty());
+
+        fs::write(
+            t.join("calibration.json"),
+            format!(
+                r#"{{"entries":[{{"round_id":"r1","at_ms":{},"rule":"x","fact":"y","verdict":"fair","extra":123}}]}}"#,
+                u32::MAX
+            ),
+        )
+        .unwrap();
+        let (c_max, n_max) = CalibrationStore::load_with_notice(&t);
+        assert!(n_max.is_none());
+        assert_eq!(c_max.entries.len(), 1);
+        assert_eq!(c_max.entries[0].at_ms, u32::MAX);
+
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn breakit_cat3_cat4_paths_readonly_unicode_and_leftover_tmp_files() {
+        let base = std::env::temp_dir().join(format!("mc-breakit-cat34-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let unicode_dir = base.join("Üñîçødé & Spâces (1)").join("a").join("b").join("c");
+        fs::create_dir_all(&unicode_dir).unwrap();
+
+        // Missing directory load returns defaults cleanly with no notice
+        let missing = base.join("never-created");
+        let (s_missing, n_missing) = Settings::load_with_notice(&missing);
+        assert!(n_missing.is_none());
+        assert!(s_missing.starred.is_empty());
+
+        // Leftover .tmp files do not interfere with loading or saving
+        fs::write(unicode_dir.join(".settings.json.tmp.99999.0"), b"half-written").unwrap();
+        let mut s = Settings {
+            starred: vec!["ok".into()],
+            ..Default::default()
+        };
+        s.save(&unicode_dir);
+        let (reloaded, notice) = Settings::load_with_notice(&unicode_dir);
+        assert!(notice.is_none());
+        assert_eq!(reloaded.starred, vec!["ok"]);
+
+        // Read-only settings.json: saving must not panic or destroy the existing file
+        let settings_path = unicode_dir.join("settings.json");
+        let mut perms = fs::metadata(&settings_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&settings_path, perms).unwrap();
+
+        s.starred.push("should-not-overwrite".into());
+        s.save(&unicode_dir);
+        let (still_good, _) = Settings::load_with_notice(&unicode_dir);
+        assert_eq!(still_good.starred, vec!["ok"]);
+
+        // Clear read-only before cleanup
+        let mut perms = fs::metadata(&settings_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&settings_path, perms).unwrap();
+
+        // Stale .copying dir from interrupted copy_once is cleaned and replaced cleanly
+        let old = base.join("OldData");
+        let new = base.join("NewData");
+        let stale = new.with_extension("copying");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("coach.sqlite"), b"good").unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("half.tmp"), b"corrupt").unwrap();
+        copy_once(&old, &new);
+        assert_eq!(fs::read(new.join("coach.sqlite")).unwrap(), b"good");
+        assert!(!new.join("half.tmp").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

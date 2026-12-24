@@ -1,5 +1,4 @@
 use super::*;
-use chrono::NaiveDateTime;
 use std::{
     fs::File,
     hash::{Hash, Hasher},
@@ -50,11 +49,147 @@ pub(super) struct Stored {
     pub roster: u64,
     pub round: Round,
 }
+#[inline]
+const fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+#[inline]
+const fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's civil-to-days formula; exact for proleptic Gregorian).
+#[inline]
+const fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+#[inline]
+fn parse_1_or_2_digits(b: &[u8], i: &mut usize) -> Option<u32> {
+    let d0 = b.get(*i)?.wrapping_sub(b'0');
+    if d0 > 9 {
+        return None;
+    }
+    *i += 1;
+    if let Some(&c1) = b.get(*i) {
+        let d1 = c1.wrapping_sub(b'0');
+        if d1 <= 9 {
+            *i += 1;
+            return Some(u32::from(d0) * 10 + u32::from(d1));
+        }
+    }
+    Some(u32::from(d0))
+}
+
+#[inline]
+fn parse_fixed_digits(b: &[u8], i: &mut usize, n: usize) -> Option<u32> {
+    let slice = b.get(*i..*i + n)?;
+    let mut val = 0u32;
+    for &c in slice {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val * 10 + u32::from(d);
+    }
+    *i += n;
+    Some(val)
+}
+
 pub(crate) fn stamp(date: &str) -> Option<i64> {
-    let end = date.find('.')? + 4;
-    let t = NaiveDateTime::parse_from_str(date.get(..end)?, "%m/%d/%Y %H:%M:%S%.3f").ok()?;
-    let offset = date.get(end..)?.parse::<i64>().unwrap_or(0);
-    Some(t.and_utc().timestamp_millis() - offset * 3600000)
+    let b = date.as_bytes();
+    let mut i = 0;
+    let month = parse_1_or_2_digits(b, &mut i)?;
+    if month == 0 || month > 12 || *b.get(i)? != b'/' {
+        return None;
+    }
+    i += 1;
+    let day = parse_1_or_2_digits(b, &mut i)?;
+    if day == 0 || *b.get(i)? != b'/' {
+        return None;
+    }
+    i += 1;
+    let year = parse_fixed_digits(b, &mut i, 4)? as i32;
+    if day > days_in_month(year, month) {
+        return None;
+    }
+    if !b.get(i)?.is_ascii_whitespace() {
+        return None;
+    }
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    let hour = parse_1_or_2_digits(b, &mut i)?;
+    if hour > 23 || *b.get(i)? != b':' {
+        return None;
+    }
+    i += 1;
+    let min = parse_1_or_2_digits(b, &mut i)?;
+    if min > 59 || *b.get(i)? != b':' {
+        return None;
+    }
+    i += 1;
+    let sec = parse_1_or_2_digits(b, &mut i)?;
+    if sec > 59 || *b.get(i)? != b'.' {
+        return None;
+    }
+    i += 1;
+    let ms = parse_fixed_digits(b, &mut i, 3)?;
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
+    let ts_ms = secs.checked_mul(1_000)?.checked_add(i64::from(ms))?;
+    let rest = date.get(i..)?;
+    let offset = if rest.is_empty() {
+        0
+    } else {
+        rest.parse::<i64>().unwrap_or(0)
+    };
+    let offset_ms = offset.checked_mul(3_600_000)?;
+    ts_ms.checked_sub(offset_ms)
+}
+
+/// Split `body` on unquoted ASCII commas into reusable `(start, end)` byte-range spans,
+/// stopping after `max_fields` fields have been recorded (`usize::MAX` for all fields).
+/// Safe on arbitrary UTF-8 because ASCII `"` (`0x22`) and `,` (`0x2C`) never appear inside multi-byte sequences.
+#[inline]
+fn split_csv_ranges(body: &str, out: &mut Vec<(usize, usize)>, max_fields: usize) {
+    out.clear();
+    let bytes = body.as_bytes();
+    let mut quoted = false;
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            quoted = !quoted;
+        } else if b == b',' && !quoted {
+            out.push((start, i));
+            start = i + 1;
+            if out.len() >= max_fields {
+                return;
+            }
+        }
+    }
+    out.push((start, bytes.len()));
 }
 fn numbers(s: &str) -> Vec<u32> {
     s.split(',')
@@ -142,26 +277,39 @@ impl Segment {
             roster,
         }
     }
+    #[cfg(test)]
     fn line(&mut self, date: &str, body: &str, end: u64) {
+        let mut ranges = Vec::with_capacity(48);
+        self.line_with(date, body, end, &mut ranges);
+    }
+    fn line_with(&mut self, date: &str, body: &str, end: u64, ranges: &mut Vec<(usize, usize)>) {
+        let raw_kind = if !body.starts_with('"') {
+            Some(body.split_once(',').map_or(body, |(k, _)| k))
+        } else {
+            None
+        };
+        if self.prep && raw_kind.is_some_and(|k| k != "ARENA_MATCH_END") {
+            return;
+        }
+        let Some(time) = stamp(date) else { return };
+        let Some(at) = time
+            .checked_sub(self.start)
+            .and_then(|d| u32::try_from(d).ok())
+        else {
+            return;
+        };
+        let is_absorbed = raw_kind == Some("SPELL_ABSORBED");
         // Only quoted spell names may contain commas in the event prefix.
-        let mut quoted = false;
-        let f: Vec<_> = body
-            .split(|c| {
-                if c == '"' {
-                    quoted = !quoted;
-                }
-                c == ',' && !quoted
-            })
-            .collect();
-        let get = |i| f.get(i).copied().unwrap_or("");
+        split_csv_ranges(body, ranges, if is_absorbed { 10 } else { usize::MAX });
+        let get = |i: usize| -> &str {
+            ranges
+                .get(i)
+                .map_or("", |&(s, e)| &body[s..e])
+        };
         let kind = get(0);
         if self.prep && kind != "ARENA_MATCH_END" {
             return;
         }
-        let Some(time) = stamp(date) else { return };
-        let Ok(at) = u32::try_from(time - self.start) else {
-            return;
-        };
         self.r.replay.end = end;
         if kind == "ARENA_MATCH_END" {
             self.r.has_end = true;
@@ -181,7 +329,7 @@ impl Segment {
             }
             return;
         }
-        self.r.duration_ms = at;
+        self.r.duration_ms = self.r.duration_ms.max(at);
         if kind == "COMBATANT_INFO" {
             let (Ok(team @ 0..=1), Ok(spec)) = (get(2).parse::<u32>(), get(25).parse()) else {
                 return;
@@ -224,40 +372,55 @@ impl Segment {
             );
             return;
         }
-        if f.len() < 10 {
+        let field_count = ranges.len();
+        if field_count < 10 {
             return;
         }
         let (src, dst) = (get(1), get(5));
         for (id, flags) in [(src, get(3)), (dst, get(7))] {
-            if id.starts_with("Player-") && owned(flags) {
-                self.me = id.into()
+            if id != self.me && id.starts_with("Player-") && owned(flags) {
+                self.me.clear();
+                self.me.push_str(id);
             }
         }
-        let id = get(9).parse().unwrap_or(0);
+        if kind == "SPELL_ABSORBED" {
+            return;
+        }
+        let swing = kind == "SWING_DAMAGE";
+        let swing_missed = kind == "SWING_MISSED";
+        let id = if swing || swing_missed {
+            0
+        } else {
+            get(9).parse().unwrap_or(0)
+        };
         if kind == "SPELL_AURA_APPLIED" && id == 32727 && self.r.bracket == "Shuffle" && at > 1000 {
             self.prep = true;
             return;
         }
-        let player_death = self.players.contains_key(dst)
-            && ((kind == "UNIT_DIED" && get(9) == "0")
-                || (kind == "SPELL_AURA_APPLIED" && id == 211319));
+        let player_death = ((kind == "UNIT_DIED" && get(9) == "0")
+            || (kind == "SPELL_AURA_APPLIED" && id == 211319))
+            && self.players.contains_key(dst);
         if player_death {
             if dst == self.me {
                 self.own_death.get_or_insert(at);
             }
             self.death.get_or_insert((at, dst.into(), id));
         }
-        let swing = kind == "SWING_DAMAGE";
-        let swing_missed = kind == "SWING_MISSED";
         let base = if swing { 9 } else { 12 };
-        if kind == "SPELL_SUMMON" && self.players.contains_key(src) {
+        if kind == "SPELL_SUMMON"
+            && self.players.contains_key(src)
+            && self.owners.get(dst).map(String::as_str) != Some(src)
+        {
             self.owners.insert(dst.into(), src.into());
         }
-        if kind != "SPELL_ABSORBED"
-            && (get(base).starts_with("Creature-") || get(base).starts_with("Pet-"))
-            && self.players.contains_key(get(base + 1))
-        {
-            self.owners.insert(get(base).into(), get(base + 1).into());
+        let adv_unit = get(base);
+        if adv_unit.starts_with("Creature-") || adv_unit.starts_with("Pet-") {
+            let adv_owner = get(base + 1);
+            if self.players.contains_key(adv_owner)
+                && self.owners.get(adv_unit).map(String::as_str) != Some(adv_owner)
+            {
+                self.owners.insert(adv_unit.into(), adv_owner.into());
+            }
         }
         let damage = if matches!(
             kind,
@@ -268,7 +431,7 @@ impl Segment {
                 | "DAMAGE_SHIELD"
                 | "DAMAGE_SPLIT"
         ) {
-            get(if f.len() >= base + 29 {
+            get(if field_count >= base + 29 {
                 base + 19
             } else {
                 base
@@ -278,13 +441,13 @@ impl Segment {
         } else {
             None
         };
-        let has_adv_unit = kind != "SPELL_ABSORBED" && get(base).starts_with("Player-");
+        let has_adv_unit = adv_unit.starts_with("Player-");
         let position = if has_adv_unit {
             get(base + 14)
                 .parse()
                 .ok()
                 .zip(get(base + 15).parse().ok())
-                .map(|(x, y)| (get(base).into(), x, y))
+                .map(|(x, y)| (adv_unit.into(), x, y))
         } else {
             None
         };
@@ -294,33 +457,38 @@ impl Segment {
                 .ok()
                 .zip(get(base + 3).parse::<u32>().ok())
                 .filter(|&(cur, max)| max > 0 && cur <= max)
-                .map(|(cur, max)| (get(base).into(), cur, max))
+                .map(|(cur, max)| (adv_unit.into(), cur, max))
         } else {
             None
         };
-        if damage.is_none()
-            && position.is_none()
-            && health.is_none()
-            && !matches!(
-                kind,
-                "SPELL_CAST_SUCCESS"
-                    | "SPELL_CAST_START"
-                    | "SPELL_CAST_FAILED"
-                    | "SPELL_INTERRUPT"
-                    | "SPELL_DISPEL"
-                    | "SPELL_STOLEN"
-                    | "SPELL_MISSED"
-                    | "SWING_MISSED"
-                    | "RANGE_MISSED"
-                    | "SPELL_PERIODIC_MISSED"
-                    | "SPELL_AURA_APPLIED"
-                    | "SPELL_AURA_REFRESH"
-                    | "SPELL_AURA_REMOVED"
-                    | "SPELL_AURA_BROKEN"
-                    | "SPELL_AURA_BROKEN_SPELL"
-                    | "UNIT_DIED"
-            )
-        {
+        let is_core_kind = matches!(
+            kind,
+            "SPELL_CAST_SUCCESS"
+                | "SPELL_CAST_START"
+                | "SPELL_CAST_FAILED"
+                | "SPELL_INTERRUPT"
+                | "SPELL_DISPEL"
+                | "SPELL_STOLEN"
+                | "SPELL_MISSED"
+                | "SWING_MISSED"
+                | "RANGE_MISSED"
+                | "SPELL_PERIODIC_MISSED"
+                | "SPELL_AURA_APPLIED"
+                | "SPELL_AURA_REFRESH"
+                | "SPELL_AURA_REMOVED"
+                | "SPELL_AURA_BROKEN"
+                | "SPELL_AURA_BROKEN_SPELL"
+                | "UNIT_DIED"
+        );
+        if damage.is_none() && !is_core_kind {
+            if position.is_some() || health.is_some() {
+                self.events.push(Event {
+                    at,
+                    position,
+                    health,
+                    ..Default::default()
+                });
+            }
             return;
         }
         let has_extra_spell = matches!(
@@ -333,18 +501,21 @@ impl Segment {
             0
         };
         let extra = if swing_missed {
-            get(9)
+            get(9).trim_matches('"').into()
         } else if has_extra_spell {
-            get(13)
+            get(13).trim_matches('"').into()
+        } else if matches!(
+            kind,
+            "SPELL_CAST_FAILED" | "SPELL_MISSED" | "RANGE_MISSED" | "SPELL_PERIODIC_MISSED"
+        ) {
+            get(12).trim_matches('"').into()
         } else {
-            get(12)
-        }
-        .trim_matches('"')
-        .into();
+            String::new()
+        };
         let school = if swing || swing_missed {
             1
         } else if damage.is_some() {
-            let s = get(if f.len() >= base + 29 {
+            let s = get(if field_count >= base + 29 {
                 base + 22
             } else {
                 base + 3
@@ -360,13 +531,26 @@ impl Segment {
                 raw.parse().unwrap_or(0)
             }
         };
+        let needs_name = damage.is_some()
+            || matches!(
+                kind,
+                "SPELL_AURA_APPLIED"
+                    | "SPELL_AURA_REFRESH"
+                    | "SPELL_CAST_SUCCESS"
+                    | "SPELL_CAST_START"
+                    | "SPELL_DISPEL"
+                    | "SPELL_MISSED"
+                    | "RANGE_MISSED"
+            );
         self.events.push(Event {
             at,
             kind: kind.into(),
             src: src.into(),
             dst: dst.into(),
-            id: if swing || swing_missed { 0 } else { id },
-            name: if swing || swing_missed {
+            id,
+            name: if !needs_name {
+                String::new()
+            } else if swing || swing_missed {
                 "Melee".into()
             } else {
                 get(10).trim_matches('"').into()
@@ -379,7 +563,7 @@ impl Segment {
             player_death,
             school,
             overkill: if damage.is_some() {
-                get(if f.len() >= base + 29 {
+                get(if field_count >= base + 29 {
                     base + 21
                 } else {
                     base + 2
@@ -402,44 +586,81 @@ pub(crate) fn parse_str(log: &str) -> Vec<Stored> {
     parse_reader(std::io::Cursor::new(log.as_bytes()), Path::new("test.txt")).unwrap()
 }
 
-fn parse_reader<R: BufRead>(mut reader: R, file: &Path) -> Result<Vec<Stored>> {
-    let mut bytes = Vec::new();
-    let mut offset = 0;
-    let mut current: Option<Segment> = None;
-    let mut out = vec![];
-    let mut build = String::new();
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read a single `\n`-terminated line into `buf`, capping allocation at `MAX_LINE_BYTES`.
+/// Returns `Ok(Some((bytes_read, truncated)))` for a complete line, or `Ok(None)` at EOF / incomplete trailing line.
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<(u64, bool)>> {
+    buf.clear();
+    let mut total: u64 = 0;
+    let mut truncated = false;
     loop {
-        bytes.clear();
-        let n = reader.read_until(b'\n', &mut bytes)?;
-        if n == 0 || !bytes.ends_with(b"\n") {
-            break;
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(None);
         }
-        let begin = offset;
-        offset += n as u64;
-        let Ok(line) = std::str::from_utf8(&bytes) else {
-            continue;
+        let (consume, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        if !truncated {
+            if buf.len().saturating_add(consume) <= MAX_LINE_BYTES {
+                buf.extend_from_slice(&avail[..consume]);
+            } else {
+                truncated = true;
+                buf.clear();
+            }
+        }
+        reader.consume(consume);
+        total += consume as u64;
+        if found_nl {
+            return Ok(Some((total, truncated)));
+        }
+    }
+}
+
+fn parse_reader<R: BufRead>(reader: R, file: &Path) -> Result<Vec<Stored>> {
+    let mut out = vec![];
+    parse_reader_each(reader, file, |s| out.push(s.finish()))?;
+    Ok(out)
+}
+
+fn parse_reader_each<R: BufRead>(
+    mut reader: R,
+    file: &Path,
+    mut on_segment: impl FnMut(Segment),
+) -> Result<()> {
+    let mut bytes = Vec::new();
+    let mut ranges = Vec::with_capacity(64);
+    let mut offset: u64 = 0;
+    let mut current: Option<Segment> = None;
+    let mut build = String::new();
+
+    let mut process_line = |line_bytes: &[u8], begin: u64, end: u64| {
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            return;
         };
         let Some((date, body)) = line.trim_end().split_once("  ") else {
-            continue;
+            return;
         };
-        let kind = body.split(',').next().unwrap_or("");
+        let kind = body.split_once(',').map_or(body, |(k, _)| k);
         if matches!(
             kind,
             "COMBAT_LOG_VERSION" | "ZONE_CHANGE" | "ARENA_MATCH_START"
         ) {
             if let Some(s) = current.take() {
-                out.push(s.finish())
+                on_segment(s);
             }
             if kind == "COMBAT_LOG_VERSION" {
                 build = body.split(',').nth(5).unwrap_or("").into()
             }
             if kind != "ARENA_MATCH_START" {
-                continue;
+                return;
             }
-            let Some(start) = stamp(date) else { continue };
+            let Some(start) = stamp(date) else { return };
             let mut f = body.split(',');
             let Ok(map_id) = f.nth(1).unwrap_or("").parse() else {
-                continue;
+                return;
             };
             let label = f.nth(1).unwrap_or("").trim_matches('"');
             let bracket = match label {
@@ -455,7 +676,7 @@ fn parse_reader<R: BufRead>(mut reader: R, file: &Path) -> Result<Vec<Stored>> {
                 | "Random Battleground"
                 | "Epic Battleground"
                 | "BG" => "Unrated BG",
-                _ => continue,
+                _ => return,
             };
             let r = Round {
                 id: format!("{start}-{map_id}-{bracket}"),
@@ -470,7 +691,7 @@ fn parse_reader<R: BufRead>(mut reader: R, file: &Path) -> Result<Vec<Stored>> {
                 replay: Replay {
                     file: file.into(),
                     start: begin,
-                    end: offset,
+                    end,
                     build: build.clone(),
                 },
                 ..Default::default()
@@ -481,16 +702,50 @@ fn parse_reader<R: BufRead>(mut reader: R, file: &Path) -> Result<Vec<Stored>> {
                 ..Default::default()
             });
         } else if let Some(s) = current.as_mut() {
-            s.line(date, body, offset);
+            s.line_with(date, body, end, &mut ranges);
             if s.r.has_end {
-                out.push(current.take().unwrap().finish())
+                on_segment(current.take().unwrap());
             }
+        }
+    };
+
+    loop {
+        // Fast zero-copy path: process all complete '\n'-terminated lines inside the current BufReader slice.
+        let consumed = {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
+                break;
+            }
+            let mut pos = 0;
+            while let Some(rel) = avail[pos..].iter().position(|&b| b == b'\n') {
+                let line_len = rel + 1;
+                let begin = offset;
+                offset += line_len as u64;
+                if line_len <= MAX_LINE_BYTES {
+                    process_line(&avail[pos..pos + line_len], begin, offset);
+                }
+                pos += line_len;
+            }
+            pos
+        };
+        if consumed > 0 {
+            reader.consume(consumed);
+            continue;
+        }
+        // Slow path: line spans a buffer boundary or exceeds BufReader capacity (enforce 4 MiB line cap).
+        let Some((n, truncated)) = read_bounded_line(&mut reader, &mut bytes)? else {
+            break;
+        };
+        let begin = offset;
+        offset += n;
+        if !truncated {
+            process_line(&bytes, begin, offset);
         }
     }
     if let Some(s) = current {
-        out.push(s.finish())
+        on_segment(s);
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -582,5 +837,249 @@ mod tests {
 
         // SPELL_ABSORBED stays excluded in Wave 1.
         assert!(seg.events.iter().all(|e| e.kind != "SPELL_ABSORBED"));
+    }
+
+    #[test]
+    fn breakit_f3_line_cap_rejects_and_bounds_lines_over_4mib() {
+        // Construct a syntactically valid ARENA_MATCH_START line padded past MAX_LINE_BYTES (4 MiB).
+        let mut oversized = b"12/1/2026 01:00:00.000-8  ARENA_MATCH_START,1505,42,2v2,1,".to_vec();
+        oversized.resize(MAX_LINE_BYTES + 128, b'X');
+        oversized.push(b'\n');
+        let second = b"12/1/2026 01:00:01.000-8  ZONE_CHANGE\n";
+
+        let mut stream = oversized.clone();
+        stream.extend_from_slice(second);
+        let mut cursor = std::io::Cursor::new(stream.as_slice());
+        let mut buf = Vec::new();
+
+        // Direct read_bounded_line check: oversized line is flagged truncated, buffer stays bounded <= 4 MiB,
+        // and consumed byte count stays exact so the next line reads cleanly.
+        let first = read_bounded_line(&mut cursor, &mut buf).unwrap();
+        assert_eq!(first, Some((oversized.len() as u64, true)));
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= MAX_LINE_BYTES);
+
+        let next = read_bounded_line(&mut cursor, &mut buf).unwrap();
+        assert_eq!(next, Some((second.len() as u64, false)));
+        assert_eq!(buf.as_slice(), second);
+
+        // End-to-end parse_reader check: reverting to unbounded read_until would parse the
+        // oversized ARENA_MATCH_START and return 1 round, causing this assertion to fail.
+        let rounds = parse_reader(
+            std::io::Cursor::new(oversized.as_slice()),
+            Path::new("oversized.txt"),
+        )
+        .unwrap();
+        assert!(
+            rounds.is_empty(),
+            "oversized >4 MiB ARENA_MATCH_START line must be skipped by the 4 MiB line cap"
+        );
+    }
+
+    #[test]
+    fn fast_stamp_matches_chrono_reference_across_edge_cases() {
+        fn chrono_stamp(date: &str) -> Option<i64> {
+            let end = date.find('.')? + 4;
+            let t = chrono::NaiveDateTime::parse_from_str(
+                date.get(..end)?,
+                "%m/%d/%Y %H:%M:%S%.3f",
+            )
+            .ok()?;
+            let offset = date.get(end..)?.parse::<i64>().unwrap_or(0);
+            let offset_ms = offset.checked_mul(3_600_000)?;
+            t.and_utc().timestamp_millis().checked_sub(offset_ms)
+        }
+
+        let cases = [
+            // Standard WoW timestamps (single & double digit month/day/time, positive/negative/zero/missing tz)
+            "12/14/2026 16:19:45.676-8",
+            "1/1/2026 00:00:00.000-8",
+            "01/05/2026 1:2:3.004+0",
+            "9/9/1999 23:59:59.999+14",
+            "12/31/1969 23:59:59.999+0",
+            "1/1/1970 00:00:00.000",
+            "1/1/1970 00:00:00.000-12",
+            "6/15/2026 12:30:45.123garbage",
+            // Leap-year and century boundaries
+            "2/29/2024 12:00:00.000-8",
+            "2/29/2000 00:00:00.000+0",
+            "2/29/2026 12:00:00.000-8",
+            "2/29/1900 12:00:00.000-8",
+            "2/28/2026 23:59:59.999-8",
+            "4/31/2026 10:00:00.000-8",
+            "12/32/2026 10:00:00.000-8",
+            // Invalid dates, times, milliseconds, and extreme timezone offsets
+            "0/10/2026 01:00:00.000-8",
+            "13/10/2026 01:00:00.000-8",
+            "12/0/2026 01:00:00.000-8",
+            "12/1/2026 24:00:00.000-8",
+            "12/1/2026 01:60:00.000-8",
+            "12/1/2026 01:00:61.000-8",
+            "12/1/2026 01:00:00.0-8",
+            "12/1/2026 01:00:00.00-8",
+            "12/1/2026 01:00:00-8",
+            "NO_TIMESTAMP_AT_ALL",
+            "",
+            "12/1/2026 01:00:00.00099999999999999999",
+            "12/1/2026 01:00:00.000-99999999999999999",
+            "12/1/2026 01:00:00.00099999999999999999999999",
+        ];
+
+        for c in cases {
+            assert_eq!(
+                stamp(c),
+                chrono_stamp(c),
+                "fast stamp() diverged from chrono on input {c:?}"
+            );
+        }
+        // Strict 4-digit year check: reject 2-digit years rather than parsing as 0026 AD.
+        assert_eq!(stamp("12/1/26 01:00:00.000-8"), None);
+    }
+
+    #[test]
+    fn split_csv_ranges_matches_char_splitter() {
+        let cases = [
+            "",
+            "SINGLE",
+            "a,b,c,",
+            "SPELL_CAST_SUCCESS,Player-0,\"Aimed, Shot\",0x511,\"Üñî,çødé\"",
+            "SPELL_CAST_SUCCESS,Player-0,\"Unclosed Quote,0x511,0",
+        ];
+        let mut ranges = Vec::new();
+        for body in cases {
+            let mut quoted = false;
+            let expected: Vec<&str> = body
+                .split(|c| {
+                    if c == '"' {
+                        quoted = !quoted;
+                    }
+                    c == ',' && !quoted
+                })
+                .collect();
+            split_csv_ranges(body, &mut ranges, usize::MAX);
+            let actual: Vec<&str> = ranges.iter().map(|&(s, e)| &body[s..e]).collect();
+            assert_eq!(actual, expected, "split_csv_ranges diverged on {body:?}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_stage2_hotspots() {
+        use std::time::Instant;
+
+        fn median_ms(mut samples: Vec<f64>) -> f64 {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        }
+
+        fn parse_only(path: &Path) -> Vec<Segment> {
+            let reader = BufReader::with_capacity(256 * 1024, File::open(path).unwrap());
+            let mut segs = Vec::new();
+            parse_reader_each(reader, path, |s| segs.push(s)).unwrap();
+            segs
+        }
+
+        let runs: usize = std::env::var("STAGE2_BENCH_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7);
+
+        for (label, var) in [
+            ("FixtureA", "STAGE2_BENCH_FIXTURE_A"),
+            ("FixtureB", "STAGE2_BENCH_FIXTURE_B"),
+        ] {
+            let Ok(p) = std::env::var(var) else { continue };
+            let path = PathBuf::from(&p);
+            let bytes = std::fs::metadata(&path).unwrap().len() as f64;
+            let mb = bytes / 1_000_000.0;
+
+            // Warmup (loads DATA / LazyLock tables & OS page cache)
+            let warm_segs = parse_only(&path);
+            let seg_count = warm_segs.len();
+            let ev_count: usize = warm_segs.iter().map(|s| s.events.len()).sum();
+            for s in &warm_segs {
+                let _ = ledger::build(s);
+            }
+            for s in warm_segs {
+                let _ = s.finish();
+            }
+            let db_dir = std::env::temp_dir().join(format!(
+                "stage2-pvp-benchdb-{}-{}",
+                label,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&db_dir);
+            std::fs::create_dir_all(&db_dir).unwrap();
+            {
+                let db = db_dir.join("warm.sqlite");
+                let _ = crate::import_to_db(&path, &db).unwrap();
+                let _ = std::fs::remove_file(&db);
+            }
+
+            let mut t_parse_only = Vec::with_capacity(runs);
+            let mut t_ledger = Vec::with_capacity(runs);
+            let mut t_analyze = Vec::with_capacity(runs);
+            let mut t_parse_full = Vec::with_capacity(runs);
+            let mut t_import_db = Vec::with_capacity(runs);
+
+            for i in 0..runs {
+                let t0 = Instant::now();
+                let segs = parse_only(&path);
+                let dt_parse = t0.elapsed().as_secs_f64() * 1000.0;
+                t_parse_only.push(dt_parse);
+
+                let t1 = Instant::now();
+                let mut total_ctrl = 0usize;
+                for s in &segs {
+                    let l = ledger::build(s);
+                    total_ctrl += l.control_intervals.len();
+                }
+                let dt_ledger = t1.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(total_ctrl);
+                t_ledger.push(dt_ledger);
+
+                let t2 = Instant::now();
+                let mut total_findings = 0usize;
+                for s in segs {
+                    let st = s.finish();
+                    total_findings += st.round.findings.len();
+                }
+                let dt_analyze = t2.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(total_findings);
+                t_analyze.push(dt_analyze);
+
+                let t3 = Instant::now();
+                let rows = parse(&path).unwrap();
+                let dt_full = t3.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(rows.len());
+                t_parse_full.push(dt_full);
+
+                let db = db_dir.join(format!("run-{i}.sqlite"));
+                let _ = std::fs::remove_file(&db);
+                let t4 = Instant::now();
+                let sum = crate::import_to_db(&path, &db).unwrap();
+                let dt_db = t4.elapsed().as_secs_f64() * 1000.0;
+                std::hint::black_box(sum.files);
+                t_import_db.push(dt_db);
+                let _ = std::fs::remove_file(&db);
+            }
+
+            let _ = std::fs::remove_dir_all(&db_dir);
+
+            let m_po = median_ms(t_parse_only);
+            let m_lb = median_ms(t_ledger);
+            let m_an = median_ms(t_analyze);
+            let m_pf = median_ms(t_parse_full);
+            let m_db = median_ms(t_import_db);
+
+            println!(
+                "{label} ({mb:.2} MB, {seg_count} segs, {ev_count} events, median of {runs} runs):"
+            );
+            println!("  parse_only    : {m_po:7.2} ms  ({:7.1} MB/s)", mb / (m_po / 1000.0));
+            println!("  ledger::build : {m_lb:7.2} ms  ({:7.1} MB/s)", mb / (m_lb / 1000.0));
+            println!("  analyze(fin)  : {m_an:7.2} ms  ({:7.1} MB/s)", mb / (m_an / 1000.0));
+            println!("  parse+analyze : {m_pf:7.2} ms  ({:7.1} MB/s)", mb / (m_pf / 1000.0));
+            println!("  import_to_db  : {m_db:7.2} ms  ({:7.1} MB/s)", mb / (m_db / 1000.0));
+        }
     }
 }

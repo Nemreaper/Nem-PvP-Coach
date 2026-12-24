@@ -2,6 +2,19 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [0.9.1] - 2026-12-23
+
+### Performance
+- Replaced `chrono` timestamp parsing with a fast ASCII combat-log timestamp parser, switched log line parsing to zero-copy slices, and indexed state-ledger lookups for faster combat-log imports and round analysis.
+
+### Stability & Hardening
+- Enforced a 4 MiB per-line cap in the combat-log parser and live file scanner so oversized or malformed log lines are skipped cleanly without unbounded memory usage.
+- Hardened timestamp, duration, and cooldown arithmetic with checked and saturating math across the analysis engine, history grouping, and match exporter.
+- Cleaned up temporary files automatically if an atomic write fails while saving settings or updating `NemPvPLogger`.
+
+### Visuals
+- Updated the application icons and README cover artwork.
+
 ## [0.9.0] - 2026-12-22
 
 ### Tier-2 Coaching Rules (`RULE_VERSION = 6`, `DATA_REVISION = 4`)

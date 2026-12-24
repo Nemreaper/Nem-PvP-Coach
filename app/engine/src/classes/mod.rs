@@ -487,6 +487,17 @@ static ALL_SPELLS: LazyLock<Vec<SpellDef>> = LazyLock::new(|| {
     out
 });
 
+static SPELL_BY_CAST: LazyLock<Vec<(u32, &'static SpellDef)>> = LazyLock::new(|| {
+    let mut map: BTreeMap<u32, &'static SpellDef> = BTreeMap::new();
+    for d in ALL_SPELLS.iter() {
+        map.entry(d.id).or_insert(d);
+        for &alias in d.cast_aliases {
+            map.entry(alias).or_insert(d);
+        }
+    }
+    map.into_iter().collect()
+});
+
 static ALL_DEATH_SAVES: LazyLock<Vec<DeathSave>> = LazyLock::new(|| {
     let mut out = Vec::new();
     for cls in CLASSES {
@@ -578,7 +589,11 @@ pub(crate) fn spells_for_spec(spec_id: u32) -> impl Iterator<Item = &'static Spe
 }
 
 pub(crate) fn find_spell_by_cast(cast_id: u32) -> Option<&'static SpellDef> {
-    ALL_SPELLS.iter().find(|d| d.matches_cast(cast_id))
+    let table = &*SPELL_BY_CAST;
+    table
+        .binary_search_by_key(&cast_id, |&(id, _)| id)
+        .ok()
+        .map(|idx| table[idx].1)
 }
 
 pub(crate) fn all_death_saves() -> &'static [DeathSave] {

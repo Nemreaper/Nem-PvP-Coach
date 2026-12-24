@@ -105,7 +105,8 @@ fn parse_log_timestamp_ms(date: &str) -> Option<i64> {
     let end = date.find('.')? + 4;
     let t = NaiveDateTime::parse_from_str(date.get(..end)?, "%m/%d/%Y %H:%M:%S%.3f").ok()?;
     let offset = date.get(end..)?.parse::<i64>().unwrap_or(0);
-    Some(t.and_utc().timestamp_millis() - offset * 3600000)
+    let offset_ms = offset.checked_mul(3_600_000)?;
+    t.and_utc().timestamp_millis().checked_sub(offset_ms)
 }
 
 fn bracket_from_start_fields(label: &str, rated: Option<&str>) -> Option<&'static str> {
@@ -273,7 +274,10 @@ impl<'a> RoundSliceValidator<'a> {
         let Some(time) = parse_log_timestamp_ms(date) else {
             return;
         };
-        let Ok(at) = u32::try_from(time - self.start_ms) else {
+        let Some(at) = time
+            .checked_sub(self.start_ms)
+            .and_then(|d| u32::try_from(d).ok())
+        else {
             return;
         };
         if kind == "ARENA_MATCH_END" {
@@ -321,7 +325,10 @@ impl<'a> RoundSliceValidator<'a> {
         let Some(end_ms) = parse_log_timestamp_ms(date) else {
             return false;
         };
-        let Ok(elapsed_ms) = u32::try_from(end_ms - self.start_ms) else {
+        let Some(elapsed_ms) = end_ms
+            .checked_sub(self.start_ms)
+            .and_then(|d| u32::try_from(d).ok())
+        else {
             return false;
         };
         let kind = body.split(',').next().unwrap_or("");
@@ -2007,5 +2014,66 @@ print('PYTHON_TESTZIP_OK', names)
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breakit_cat1_parse_log_timestamp_overflow_returns_none() {
+        assert_eq!(
+            parse_log_timestamp_ms("12/1/2026 01:00:00.00099999999999999999"),
+            None
+        );
+        assert_eq!(
+            parse_log_timestamp_ms("12/1/2026 01:00:00.000-99999999999999999"),
+            None
+        );
+    }
+
+    #[test]
+    fn breakit_cat5_write_zip_simulated_storage_full_propagates_cleanly() {
+        struct StorageFullWriter {
+            limit: usize,
+            written: usize,
+            fail_on_flush: bool,
+        }
+
+        impl Write for StorageFullWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.written >= self.limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "simulated disk full",
+                    ));
+                }
+                let allow = (self.limit - self.written).min(buf.len());
+                self.written += allow;
+                Ok(allow)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_on_flush {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "simulated disk full on flush",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let payload = b"12/18/2026 17:30:12.528-8  ARENA_MATCH_START,1505,42,3v3,1\r\n".repeat(20);
+        let meta = br#"{"date":"2026-12-18"}"#;
+        let entries = [("match.txt", payload.as_slice()), ("match_meta.json", meta.as_slice())];
+
+        // Fail at 0 bytes, mid-header, mid-payload, mid-central-directory, and on flush.
+        for (limit, fail_flush) in [(0, false), (16, false), (80, false), (200, false), (10_000, true)] {
+            let mut w = StorageFullWriter {
+                limit,
+                written: 0,
+                fail_on_flush: fail_flush,
+            };
+            let err = write_zip(&mut w, &entries, 0x4A20, 0x5B92)
+                .expect_err("expected StorageFull error");
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        }
     }
 }

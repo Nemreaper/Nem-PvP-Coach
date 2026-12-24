@@ -119,6 +119,9 @@ fn of_day(date: &str) -> Option<u32> {
     let mut p = hms.split(':').map(|v| v.parse::<u32>().ok());
     let (h, m, s) = (p.next()??, p.next()??, p.next()??);
     let ms: u32 = rest.get(..3)?.parse().ok()?;
+    if h >= 24 || m >= 60 || s >= 60 || ms >= 1000 {
+        return None;
+    }
     Some((h * 3600 + m * 60 + s) * 1000 + ms)
 }
 
@@ -459,14 +462,14 @@ impl Timelines {
         for e in uses {
             while let Some(t) = next.filter(|t| *t <= e.at) {
                 have += 1;
-                next = (have < max).then(|| t + cd_ms);
+                next = (have < max).then(|| t.saturating_add(cd_ms));
             }
             have = have.saturating_sub(1);
-            next.get_or_insert(e.at + cd_ms);
+            next.get_or_insert(e.at.saturating_add(cd_ms));
         }
         while let Some(t) = next.filter(|t| *t <= at) {
             have += 1;
-            next = (have < max).then(|| t + cd_ms);
+            next = (have < max).then(|| t.saturating_add(cd_ms));
         }
         match next {
             Some(t) if have == 0 => Readiness::Wait(t - at),
@@ -629,5 +632,20 @@ mod tests {
             Some(("Precognition".into(), None, true)),
             "Precognition must be flagged as immunity, not CC"
         );
+    }
+
+    #[test]
+    fn breakit_cat1_malformed_clock_and_extreme_cooldowns_do_not_panic() {
+        // Malformed clock hour that overflows `h * 3600` in `of_day`, plus out-of-range hour >= 24.
+        let mut log = line(0, "ARENA_MATCH_START,1505,42,3v3,1");
+        log += "12/1/2026 9999999:00:00.000-8  COMBATANT_INFO,Player-0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,254,[]\r\n";
+        log += "12/1/2026 99:99:99.999-8  SPELL_CAST_SUCCESS,Player-0,\"P0\",0x511,0,Player-0,\"P0\",0x511,0,147362,\"Counter Shot\",0x1\r\n";
+        log += &line(0, "COMBATANT_INFO,Player-0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,254,[]");
+        log += &cast(1000, "SPELL_CAST_SUCCESS", 0, 147362, 90);
+        let t = Timelines::parse(&log);
+        assert_eq!(t.players.len(), 1);
+        // Extreme cd_ms (0 and u32::MAX) must not panic or hang.
+        assert_eq!(t.readiness(2000, 147362, 0, 1), Readiness::Ready);
+        assert_eq!(t.readiness(2000, 147362, u32::MAX, 1), Readiness::Wait(u32::MAX - 2000));
     }
 }

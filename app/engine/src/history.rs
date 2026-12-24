@@ -138,14 +138,14 @@ fn read(c: &Connection) -> Result<Report> {
         let join = r.bracket == "Shuffle"
             && s.roster != 0
             && s.roster == previous.0
-            && s.start - previous.1 < 300000
+            && s.start.saturating_sub(previous.1) < 300000
             && matches.last().is_some_and(|m| {
                 m.bracket == r.bracket
                     && m.rounds.len() < 6
                     && m.rounds[0].map_id == r.map_id
                     && !m.rounds.last().unwrap().has_end
             });
-        previous = (s.roster, s.start + i64::from(r.duration_ms));
+        previous = (s.roster, s.start.saturating_add(i64::from(r.duration_ms)));
         if !join {
             matches.push(Match {
                 id: r.id.clone(),
@@ -157,7 +157,7 @@ fn read(c: &Connection) -> Result<Report> {
             });
         }
         let m = matches.last_mut().unwrap();
-        m.duration_ms += r.duration_ms;
+        m.duration_ms = m.duration_ms.saturating_add(r.duration_ms);
         m.rounds.push(r);
     }
     for m in &mut matches {

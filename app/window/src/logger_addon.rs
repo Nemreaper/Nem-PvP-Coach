@@ -130,22 +130,44 @@ fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     fs::rename(tmp, dest)
 }
 
-pub(crate) fn write_atomic_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
+    Ok(())
+}
+
+fn write_atomic_with<F>(path: &Path, write_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut fs::File) -> std::io::Result<()>,
+{
+    ensure_parent_dir(path)?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, content)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        write_fn(&mut f)?;
+        std::io::Write::flush(&mut f)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = replace_file(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
+}
+
+pub(crate) fn write_atomic_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, |f| std::io::Write::write_all(f, content))
 }
 
 pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
@@ -612,6 +634,142 @@ mod tests {
                 installed: bundled.into(),
                 bundled: bundled.into(),
             }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn breakit_cat3_cat4_cat7_invalid_addons_path_truncated_files_readonly_and_repeated_install() {
+        let base = std::env::temp_dir().join(format!("mc-breakit-addon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1) Invalid AddOns path pointing to a regular file -> graceful Err, no panic
+        let file_as_dir = base.join("not_a_dir");
+        fs::write(&file_as_dir, b"file").unwrap();
+        assert!(install_or_update(&file_as_dir, LogModes::default()).is_err());
+        assert_eq!(detect_status(Some(&file_as_dir), false), AddonStatus::NotInstalled);
+
+        // 2) Unicode + spaces + deep AddOns path
+        let addons = base
+            .join("Üñîçødé & Spâces")
+            .join("_retail_")
+            .join("Interface")
+            .join("AddOns");
+        let addon_dir = addons.join(ADDON_DIR_NAME);
+        fs::create_dir_all(&addon_dir).unwrap();
+
+        // 3) Half-written/truncated .toc (no Version header) -> NotInstalled; truncated .lua -> UpdateAvailable
+        fs::write(addon_dir.join(TOC_FILE), "## Interface: 120001\n## Title: Nem").unwrap();
+        assert_eq!(detect_status(Some(&addons), false), AddonStatus::NotInstalled);
+
+        fs::write(addon_dir.join(TOC_FILE), BUNDLED_TOC).unwrap();
+        fs::write(addon_dir.join(LUA_FILE), "local _, ns = ...").unwrap();
+        assert!(matches!(
+            detect_status(Some(&addons), false),
+            AddonStatus::UpdateAvailable { .. }
+        ));
+
+        // 4) Repeated install 3x in a row -> idempotent, Installed, zero .tmp files
+        for _ in 0..3 {
+            let ver = install_or_update(&addons, LogModes::default()).unwrap();
+            assert_eq!(ver, bundled_version());
+            assert_eq!(
+                detect_status(Some(&addons), false),
+                AddonStatus::Installed {
+                    version: bundled_version().into(),
+                }
+            );
+        }
+        let entries: Vec<String> = fs::read_dir(&addon_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|n| n.contains(".tmp.")), "{entries:?}");
+
+        // 5) Read-only Config.lua -> write_config returns Err cleanly, leaves original file intact and zero .tmp
+        let cfg_path = addon_dir.join(CONFIG_FILE);
+        let original_cfg = fs::read(&cfg_path).unwrap();
+        let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&cfg_path, perms).unwrap();
+
+        let err = write_config(
+            &addons,
+            LogModes {
+                arena_2v2: false,
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err(), "read-only Config.lua must return Err");
+        assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
+        let entries_after: Vec<String> = fs::read_dir(&addon_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries_after.iter().any(|n| n.contains(".tmp.")),
+            "failed replace must not leave .tmp behind: {entries_after:?}"
+        );
+
+        let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&cfg_path, perms).unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn breakit_cat3_ensure_parent_dir_handles_bare_relative_and_nested_paths() {
+        // Bare relative filename has an empty parent (""); must succeed without mutating process CWD.
+        assert!(ensure_parent_dir(Path::new("bare-relative.json")).is_ok());
+        assert!(ensure_parent_dir(Path::new("")).is_ok());
+
+        let base = std::env::temp_dir().join(format!("mc-breakit-relpath-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let nested_file = base.join("a").join("b").join("settings.json");
+        assert!(ensure_parent_dir(&nested_file).is_ok());
+        assert!(base.join("a").join("b").is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn breakit_cat5_write_atomic_simulated_storage_full_preserves_prior_file_and_cleans_tmp() {
+        let base = std::env::temp_dir().join(format!("mc-breakit-enospc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let dest = base.join("settings.json");
+        let original = b"{\"starred\":[\"keep-me\"]}";
+        fs::write(&dest, original).unwrap();
+
+        // Simulate partial write followed by StorageFull: must return StorageFull,
+        // preserve prior good file untouched, and leave zero .tmp staging files behind.
+        let err = write_atomic_with(&dest, |f| {
+            std::io::Write::write_all(f, b"{\"starred\":[\"half")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "simulated disk full",
+            ))
+        })
+        .expect_err("expected StorageFull error");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            original,
+            "prior good file must remain intact after StorageFull"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !leftovers.iter().any(|n| n.contains(".tmp.")),
+            "StorageFull must clean up temporary staging file: {leftovers:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

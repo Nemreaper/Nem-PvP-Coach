@@ -98,7 +98,7 @@ fn idle(times: &[u32], start: u32, end: u32, cd_ms: u32, charges: u32) -> (u32, 
         if pending.len() >= charges as usize {
             pending.pop_front();
         }
-        pending.push_back(pending.back().copied().unwrap_or(t) + cd_ms);
+        pending.push_back(pending.back().copied().unwrap_or(t).saturating_add(cd_ms));
         last = t;
     }
     (idle, pending.len() < charges as usize)

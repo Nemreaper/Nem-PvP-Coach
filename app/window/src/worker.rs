@@ -407,10 +407,12 @@ fn scan(path: &Path, from: u64, to: u64, in_arena: bool) -> Found {
     if f.seek(SeekFrom::Start(from)).is_err() {
         return found;
     }
+    const MAX_SCAN_LINE_BYTES: usize = 4 * 1024 * 1024;
     let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
     let mut left = to.saturating_sub(from);
     let mut buf = vec![0u8; 1 << 20];
     let mut carry: Vec<u8> = vec![];
+    let mut skipping_oversized: u64 = 0;
     while left > 0 {
         let want = buf.len().min(left as usize);
         let Ok(n) = f.read(&mut buf[..want]) else {
@@ -420,13 +422,28 @@ fn scan(path: &Path, from: u64, to: u64, in_arena: bool) -> Found {
             break;
         }
         left -= n as u64;
-        carry.extend_from_slice(&buf[..n]);
+        let mut slice = &buf[..n];
+        if skipping_oversized > 0 {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                found.end += skipping_oversized + (pos as u64) + 1;
+                skipping_oversized = 0;
+                slice = &slice[pos + 1..];
+            } else {
+                skipping_oversized += slice.len() as u64;
+                continue;
+            }
+        }
+        carry.extend_from_slice(slice);
         let Some(cut) = carry.iter().rposition(|b| *b == b'\n').map(|i| i + 1) else {
+            if carry.len() > MAX_SCAN_LINE_BYTES {
+                skipping_oversized = carry.len() as u64;
+                carry.clear();
+            }
             continue;
         };
         let lines = &carry[..cut];
         for line in lines.split(|&b| b == b'\n') {
-            if line.is_empty() {
+            if line.is_empty() || line.len() > MAX_SCAN_LINE_BYTES {
                 continue;
             }
             if has(line, b"ARENA_MATCH_START") {
@@ -831,5 +848,105 @@ mod tests {
         assert_eq!(changed, std::slice::from_ref(&arena.id));
         drop(log);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn breakit_cat1_cat2_cat7_scan_huge_line_corrupt_manifest_and_repeated_sync() {
+        let dir = std::env::temp_dir().join(format!("mc-breakit-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("Logs");
+        std::fs::create_dir_all(&logs).unwrap();
+
+        // 1) scan() on a 6 MB single line with no newline followed by ARENA_MATCH_END must not hang or OOM
+        let huge_path = logs.join("WoWCombatLog-huge.txt");
+        {
+            let mut f = std::fs::File::create(&huge_path).unwrap();
+            let chunk = vec![b'X'; 1024 * 1024];
+            for _ in 0..6 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"\r\n12/1/2026 01:00:00.000-8  ARENA_MATCH_END,0,40,0,0\r\n")
+                .unwrap();
+        }
+        let len = std::fs::metadata(&huge_path).unwrap().len();
+        let found = scan(&huge_path, 0, len, true);
+        assert!(found.now && !found.in_arena && found.end == len);
+        std::fs::remove_file(&huge_path).unwrap();
+
+        // 2) Corrupt / truncated imported-files.json & repeated 3x sync -> idempotent, zero duplicates
+        let log_path = logs.join("WoWCombatLog-01.txt");
+        let body = "12/1/2026 01:00:00.000-8  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7\r\n\
+                    12/1/2026 01:00:01.000-8  ARENA_MATCH_START,1505,42,3v3,1\r\n\
+                    12/1/2026 01:01:00.000-8  ARENA_MATCH_END,0,59,0,0\r\n";
+        std::fs::write(&log_path, body).unwrap();
+        std::fs::write(dir.join("imported-files.json"), b"{truncated manifest").unwrap();
+
+        let (mut st, rx) = state(&dir);
+        st.sync(false);
+        let r1 = drain(&rx);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].1.matches.len(), 1);
+
+        // Second sync with unchanged file -> Idle (no re-import)
+        st.sync(false);
+        assert!(rx.try_iter().any(|m| matches!(m, Msg::Idle { files: 1 })));
+
+        // Third sync after wiping manifest -> re-imports same file idempotently, still 1 match
+        st.manifest.files.clear();
+        st.sync(false);
+        let r3 = drain(&rx);
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].1.matches.len(), 1);
+
+        // 3) Corrupt coach.sqlite during sync -> surfaces Msg::Error cleanly without panicking
+        std::fs::write(&st.db, b"CORRUPT SQLITE BYTES").unwrap();
+        st.manifest.files.clear();
+        st.sync(false);
+        assert!(
+            rx.try_iter().any(|m| matches!(m, Msg::Error(_))),
+            "corrupt sqlite must emit Msg::Error"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breakit_f3_scan_enforces_4mib_line_cap_and_preserves_subsequent_markers() {
+        let p = std::env::temp_dir().join(format!("mc-scan-f3-cap-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+
+        // Single line > 4 MiB ending with ARENA_MATCH_END: with the 4 MiB cap enforced,
+        // scan() must skip this oversized line (leaving in_arena=true, now=false) while
+        // advancing found.end accurately to EOF. Reverting to unbounded carry matches
+        // ARENA_MATCH_END and fails this assertion.
+        {
+            let mut f = std::fs::File::create(&p).unwrap();
+            let chunk = vec![b'X'; 1024 * 1024];
+            for _ in 0..5 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"  ARENA_MATCH_END,0,40,0,0\r\n").unwrap();
+        }
+        let len1 = std::fs::metadata(&p).unwrap().len();
+        let found1 = scan(&p, 0, len1, true);
+        assert!(
+            !found1.now && found1.in_arena && found1.end == len1,
+            "oversized >4 MiB line must be skipped by scan() cap, got now={} in_arena={} end={}/{len1}",
+            found1.now,
+            found1.in_arena,
+            found1.end
+        );
+
+        // A normal-sized marker line immediately after the oversized line must still be detected.
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+            f.write_all(b"12/1/2026 01:00:00.000-8  ARENA_MATCH_END,0,40,0,0\r\n")
+                .unwrap();
+        }
+        let len2 = std::fs::metadata(&p).unwrap().len();
+        let found2 = scan(&p, 0, len2, true);
+        assert!(found2.now && !found2.in_arena && found2.end == len2);
+
+        let _ = std::fs::remove_file(&p);
     }
 }

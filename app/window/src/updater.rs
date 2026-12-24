@@ -797,4 +797,132 @@ mod tests {
             Err(FetchError::Network)
         );
     }
+
+    #[test]
+    fn breakit_cat6_network_errors_timeouts_truncated_bodies_and_updater_states() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        // 1) read_bounded_bytes: retryable timeout past deadline returns FetchError::Network without hanging
+        struct AlwaysTimeoutReader;
+        impl Read for AlwaysTimeoutReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(15));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"))
+            }
+        }
+        let short_deadline = Instant::now() + Duration::from_millis(40);
+        assert_eq!(
+            read_bounded_bytes(AlwaysTimeoutReader, MAX_METADATA_BYTES, short_deadline),
+            Err(FetchError::Network)
+        );
+
+        // 2) read_bounded_bytes: non-retryable connection reset returns FetchError::Network immediately
+        struct ResetReader;
+        impl Read for ResetReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "connection reset by peer",
+                ))
+            }
+        }
+        assert_eq!(
+            read_bounded_bytes(ResetReader, MAX_METADATA_BYTES, Instant::now() + Duration::from_secs(2)),
+            Err(FetchError::Network)
+        );
+
+        // 3) Local mock HTTP server via TcpListener testing connection refused, 404, 429, 500,
+        //    truncated body, and oversized (>64 KiB) response with build_http_agent().
+        let agent = build_http_agent();
+
+        // 3a) Connection refused (bind then drop)
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let refused_url = format!("http://127.0.0.1:{closed_port}/latest");
+        assert!(agent.get(&refused_url).call().is_err());
+
+        // 3b) HTTP 404, 429, 500 status codes
+        for code in [404u16, 429, 500] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = format!("HTTP/1.1 {code} Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}/latest");
+            let resp = agent.get(&url).call().unwrap();
+            assert_eq!(resp.status().as_u16(), code);
+            handle.join().unwrap();
+        }
+
+        // 3c) Truncated HTTP body (Content-Length: 200, closes after 15 bytes) -> JSON parse fails
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"tag_name\":\"v9";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}/latest");
+            let resp = agent.get(&url).call().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let read_res = read_bounded_bytes(resp.into_body().into_reader(), MAX_METADATA_BYTES, deadline);
+            if let Ok(bytes) = read_res {
+                assert!(parse_release_json(&bytes, "0.9.0").is_err());
+            }
+            handle.join().unwrap();
+        }
+
+        // 3d) Oversized HTTP response (> 64 KiB) -> rejected by read_bounded_bytes
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let big = vec![b'x'; (MAX_METADATA_BYTES as usize) + 1024];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        big.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&big);
+                }
+            });
+            let url = format!("http://127.0.0.1:{port}/latest");
+            let resp = agent.get(&url).call().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert_eq!(
+                read_bounded_bytes(resp.into_body().into_reader(), MAX_METADATA_BYTES, deadline),
+                Err(FetchError::Network)
+            );
+            handle.join().unwrap();
+        }
+
+        // 4) Wrong/malformed version tags & u64 overflow tag
+        for bad_tag in [
+            r#"{"tag_name":""}"#,
+            r#"{"tag_name":"not-a-version"}"#,
+            r#"{"tag_name":"v99999999999999999999999999999.0.0"}"#,
+            r#"{"tag_name":"v1.2"}"#,
+        ] {
+            assert_eq!(
+                parse_release_json(bad_tag.as_bytes(), "0.9.0").unwrap(),
+                CheckResult::UpToDate
+            );
+        }
+        assert!(parse_release_json(br#"{"no_tag":true}"#, "0.9.0").is_err());
+    }
 }
