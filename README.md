@@ -52,11 +52,11 @@ The binary is built under `app/target/release/`.
 
 Everything runs locally with SQLite storage and zero external uploads. Keep your original combat logs if you want full replay panels.
 
-1. Launch Nem PvP Coach. It auto-detects your World of Warcraft folder (or click **Browse WoW folder…** in **Settings**).
+1. Launch Nem PvP Coach. It auto-detects your World of Warcraft folder (or click **Choose folder…** in **Settings → World of Warcraft logs**).
 2. On the **Auto-log PvP matches** card (or anytime in **Settings**), click **Install NemPvPLogger** to install the bundled combat-logging addon in one click — or choose **Skip, I already log PvP** if you already use your own combat logger.
    - Pick which modes to log and import with the 6 toggles: **2v2 Arena**, **3v3 Arena**, **Solo Shuffle**, **Rated Battlegrounds**, **Battleground Blitz**, and **Unrated Battlegrounds**.
    - No slash commands are needed. Advanced Combat Logging turns on automatically, toggles filter app imports right away, and WoW applies disk-logging changes on next launch or `/reload`.
-3. After a match, open **Matches**, pick the game, and click **Review** to inspect findings, death recaps, and the round timeline.
+3. After a match, open **Matches** and click a match to open **Review** to inspect findings, death recaps, and the round timeline.
 
 ### What it covers
 
@@ -71,7 +71,7 @@ Everything runs locally with SQLite storage and zero external uploads. Keep your
 - [Nem: DPS Alerts](https://github.com/Nemreaper/NemDpsAlerts) · [Nem: Tank Alerts](https://github.com/Nemreaper/NemTankAlerts) · [Nem: Healer Alerts](https://github.com/Nemreaper/NemHealerAlerts) · [Nem: Pet Alerts](https://github.com/Nemreaper/NemPetAlerts) · [Nem: UI Swap](https://github.com/Nemreaper/NemUISwap)
 
 **WoW Tools & Guides:**
-- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
+- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem WoW Forever Keybinds](https://github.com/Nemreaper/Nem-WoW-Forever-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
 
 **Editor Themes & Orca Plugins:**
 - [Nem Obsidian for Orca](https://github.com/Nemreaper/Nem-Obsidian-Orca) · [Nem Obsidian for VS Code](https://github.com/Nemreaper/Nem-Obsidian-VSCode) · [Nem Voice for Orca](https://github.com/Nemreaper/Nem-Orca-Voice-Plugin)
