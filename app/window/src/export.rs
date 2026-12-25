@@ -4,18 +4,15 @@
 //! Solo Shuffle match stitched cleanly without intervening gaps) plus a small
 //! `match_meta.json` into `<data_dir>/exports/<slug>.zip`.
 use chrono::{Datelike, NaiveDate, Timelike};
-use engine::{Match, Outcome, Round};
+use engine::Match;
 use flate2::{Compression, write::DeflateEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
-/// Upper bound for a single exported match slice (matches `snapshot::MAX_BYTES`).
-const MAX_EXPORT_BYTES: u64 = 256 << 20;
 const MAX_COLLISION_ATTEMPTS: u32 = 9999;
 const ZIP_METHOD_DEFLATE: u16 = 8;
 const ZIP_FLAG_UTF8: u16 = 0x0800;
@@ -75,601 +72,15 @@ impl From<io::Error> for ExportError {
 }
 
 /// Fast O(1) check for whether every round's source combat log is still present and matches
-/// its recorded start and end boundary lines. Never scans the full round body on the UI thread;
-/// full body verification happens on the background export thread in `read_validated_round_slice`.
+/// its recorded start and end boundary lines. Delegates to `engine::replay::quick_check_match_slice`.
+#[cfg(test)]
 pub fn source_log_available(m: &Match) -> bool {
-    if m.rounds.is_empty() {
-        return false;
-    }
-    let mut total: u64 = 0;
-    for r in &m.rounds {
-        let (start, end) = (r.replay.start, r.replay.end);
-        if end <= start {
-            return false;
-        }
-        total = total.saturating_add(end - start);
-        if total > MAX_EXPORT_BYTES {
-            return false;
-        }
-        if !verify_round_boundaries_fast(r) {
-            return false;
-        }
-    }
-    true
+    engine::replay::quick_check_match_slice(m)
 }
 
-fn file_len(path: &Path) -> Option<u64> {
-    fs::metadata(path).ok().filter(|md| md.is_file()).map(|md| md.len())
-}
-
-fn parse_log_timestamp_ms(date: &str) -> Option<i64> {
-    engine::parse_timestamp_ms(date)
-}
-
-fn bracket_from_start_fields(label: &str, rated: Option<&str>) -> Option<&'static str> {
-    match label {
-        "Rated Solo Shuffle" | "Solo Shuffle" => Some("Shuffle"),
-        "3v3" if rated != Some("0") => Some("3v3"),
-        "2v2" if rated != Some("0") => Some("2v2"),
-        "Skirmish" | "2v2" | "3v3" | "Arena Skirmish" => Some("Skirmish"),
-        "Battleground Blitz" | "Rated Battleground Blitz" | "Blitz" => Some("Blitz"),
-        "Rated Battleground" | "Rated Battlegrounds" | "Rated BG" | "RBG" => Some("RBG"),
-        "Unrated Battleground"
-        | "Unrated Battlegrounds"
-        | "Unrated BG"
-        | "Battleground"
-        | "Random Battleground"
-        | "Epic Battleground"
-        | "BG" => Some("Unrated BG"),
-        _ => None,
-    }
-}
-
-fn validate_round_start_line(line: &str, r: &Round) -> Option<i64> {
-    let (date, body) = line.trim_end().split_once("  ")?;
-    if date != r.date {
-        return None;
-    }
-    let start_ms = parse_log_timestamp_ms(date)?;
-    let mut f = body.split(',');
-    if f.next()? != "ARENA_MATCH_START" {
-        return None;
-    }
-    let map_id: u32 = f.next()?.parse().ok()?;
-    if map_id != r.map_id {
-        return None;
-    }
-    let _instance_type = f.next()?;
-    let label = f.next()?.trim_matches('"');
-    let rated = f.next();
-    let bracket = bracket_from_start_fields(label, rated)?;
-    if bracket != r.bracket {
-        return None;
-    }
-    Some(start_ms)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArenaMatchEnd {
-    winner: u32,
-    duration_sec: u32,
-    mmr0: u32,
-    mmr1: u32,
-}
-
-fn parse_arena_match_end(body: &str) -> Option<ArenaMatchEnd> {
-    let mut f = body.split(',');
-    if f.next()? != "ARENA_MATCH_END" {
-        return None;
-    }
-    let winner: u32 = f.next()?.parse().ok()?;
-    let duration_sec: u32 = f.next()?.parse().ok()?;
-    let mmr0: u32 = f.next()?.parse().ok()?;
-    let mmr1: u32 = f.next()?.parse().ok()?;
-    if f.next().is_some() {
-        return None;
-    }
-    if !matches!(winner, 0 | 1 | 255) {
-        return None;
-    }
-    duration_sec.checked_mul(1000)?;
-    Some(ArenaMatchEnd {
-        winner,
-        duration_sec,
-        mmr0,
-        mmr1,
-    })
-}
-
-fn owned_player_flags(flags: &str) -> bool {
-    u32::from_str_radix(flags.trim_start_matches("0x"), 16).is_ok_and(|v| v & 0x401 == 0x401)
-}
-
-/// Extract the first `N` comma-separated fields of a combat-log body, respecting
-/// double-quoted spell/unit names (mirroring `engine::parse::Segment::line`).
-fn first_fields<const N: usize>(body: &str) -> Option<[&str; N]> {
-    let mut out = [""; N];
-    let mut idx = 0usize;
-    let mut start = 0usize;
-    let mut quoted = false;
-    for (pos, b) in body.bytes().enumerate() {
-        if b == b'"' {
-            quoted = !quoted;
-        } else if b == b',' && !quoted {
-            out[idx] = &body[start..pos];
-            idx += 1;
-            start = pos + 1;
-            if idx == N {
-                return Some(out);
-            }
-        }
-    }
-    if idx + 1 == N {
-        out[idx] = &body[start..];
-        return Some(out);
-    }
-    None
-}
-
-fn parse_combatant_info(body: &str) -> Option<(&str, u32, u32)> {
-    let f = first_fields::<26>(body)?;
-    if f[0] != "COMBATANT_INFO" {
-        return None;
-    }
-    let team @ 0..=1 = f[2].parse::<u32>().ok()? else {
-        return None;
-    };
-    let spec_id = f[25].parse::<u32>().ok()?;
-    Some((f[1], team, spec_id))
-}
-
-fn is_boundary_event_line(line: &str) -> bool {
-    line.trim_end()
-        .split_once("  ")
-        .and_then(|(_, body)| body.split(',').next())
-        .is_some_and(|kind| {
-            matches!(
-                kind,
-                "ARENA_MATCH_START" | "ARENA_MATCH_END" | "ZONE_CHANGE" | "COMBAT_LOG_VERSION"
-            )
-        })
-}
-
-struct RoundSliceValidator<'a> {
-    round: &'a Round,
-    start_ms: i64,
-    line_count: usize,
-    players: HashMap<String, (u32, u32)>,
-    me: String,
-    prep: bool,
-    first_death: Option<(u32, u32)>,
-    last_event_at: u32,
-}
-
-impl<'a> RoundSliceValidator<'a> {
-    fn new(round: &'a Round, start_ms: i64) -> Self {
-        Self {
-            round,
-            start_ms,
-            line_count: 1,
-            players: HashMap::new(),
-            me: String::new(),
-            prep: false,
-            first_death: None,
-            last_event_at: 0,
-        }
-    }
-
-    fn observe_event_line(&mut self, line: &str) {
-        let Some((date, body)) = line.trim_end().split_once("  ") else {
-            return;
-        };
-        let kind = body.split(',').next().unwrap_or("");
-        if self.prep && kind != "ARENA_MATCH_END" {
-            return;
-        }
-        let Some(time) = parse_log_timestamp_ms(date) else {
-            return;
-        };
-        let Some(at) = time
-            .checked_sub(self.start_ms)
-            .and_then(|d| u32::try_from(d).ok())
-        else {
-            return;
-        };
-        if kind == "ARENA_MATCH_END" {
-            return;
-        }
-        self.last_event_at = self.last_event_at.max(at);
-        if kind == "COMBATANT_INFO" {
-            if let Some((guid, team, spec_id)) = parse_combatant_info(body) {
-                self.players.insert(guid.to_string(), (team, spec_id));
-            }
-            return;
-        }
-        let Some(f) = first_fields::<10>(body) else {
-            return;
-        };
-        let (src, dst) = (f[1], f[5]);
-        for (id, flags) in [(src, f[3]), (dst, f[7])] {
-            if id.starts_with("Player-") && owned_player_flags(flags) {
-                self.me.clear();
-                self.me.push_str(id);
-            }
-        }
-        let id = f[9].parse::<u32>().unwrap_or(0);
-        if kind == "SPELL_AURA_APPLIED"
-            && id == 32727
-            && self.round.bracket == "Shuffle"
-            && at > 1000
-        {
-            self.prep = true;
-            return;
-        }
-        if let Some(&(dead_team, _)) = self.players.get(dst)
-            && ((kind == "UNIT_DIED" && f[9] == "0")
-                || (kind == "SPELL_AURA_APPLIED" && id == 211319))
-        {
-            self.first_death.get_or_insert((at, dead_team));
-        }
-    }
-
-    fn finish(mut self, last_line: &str) -> bool {
-        let single_line = self.line_count == 1;
-        let Some((date, body)) = last_line.trim_end().split_once("  ") else {
-            return false;
-        };
-        let Some(end_ms) = parse_log_timestamp_ms(date) else {
-            return false;
-        };
-        let Some(elapsed_ms) = end_ms
-            .checked_sub(self.start_ms)
-            .and_then(|d| u32::try_from(d).ok())
-        else {
-            return false;
-        };
-        let kind = body.split(',').next().unwrap_or("");
-        let r = self.round;
-        let shuffle = r.bracket == "Shuffle";
-
-        if !r.has_end {
-            if single_line {
-                if kind != "ARENA_MATCH_START" || r.duration_ms != 0 {
-                    return false;
-                }
-            } else {
-                if matches!(
-                    kind,
-                    "ARENA_MATCH_START" | "ARENA_MATCH_END" | "ZONE_CHANGE" | "COMBAT_LOG_VERSION"
-                ) {
-                    return false;
-                }
-                self.observe_event_line(last_line);
-            }
-        }
-
-        let local_player = self.players.get(&self.me).copied();
-
-        if r.has_end {
-            let Some(end) = parse_arena_match_end(body) else {
-                return false;
-            };
-            if shuffle {
-                if elapsed_ms < r.duration_ms || end.duration_sec < r.duration_ms / 1000 {
-                    return false;
-                }
-                let derived_duration = self.first_death.map_or(self.last_event_at, |(at, _)| at);
-                if derived_duration != r.duration_ms {
-                    return false;
-                }
-                if let Some((team, spec_id)) = local_player {
-                    let derived_complete = self.first_death.is_some() || self.prep || r.has_end;
-                    let derived_outcome = match self.first_death {
-                        Some((_, dead_team)) if (1 - dead_team) == team => Outcome::Win,
-                        Some((_, 0 | 1)) => Outcome::Loss,
-                        _ => Outcome::Unknown,
-                    };
-                    if spec_id != r.own.id
-                        || derived_complete != r.complete
-                        || derived_outcome != r.result
-                    {
-                        return false;
-                    }
-                } else if r.own.id != 0 || r.complete || r.result != Outcome::Unknown {
-                    return false;
-                }
-                return true;
-            }
-
-            let Some(expected_dur) = end.duration_sec.checked_mul(1000) else {
-                return false;
-            };
-            if expected_dur != r.duration_ms {
-                return false;
-            }
-            if let Some((team, spec_id)) = local_player {
-                let derived_outcome = if end.winner == team {
-                    Outcome::Win
-                } else if matches!(end.winner, 0 | 1) {
-                    Outcome::Loss
-                } else {
-                    Outcome::Unknown
-                };
-                if spec_id != r.own.id || !r.complete || derived_outcome != r.result {
-                    return false;
-                }
-                let derived_mmr = if matches!(r.bracket.as_str(), "3v3" | "2v2")
-                    && end.mmr0 > 0
-                    && end.mmr1 > 0
-                {
-                    Some(if team == 1 {
-                        [end.mmr1, end.mmr0]
-                    } else {
-                        [end.mmr0, end.mmr1]
-                    })
-                } else {
-                    None
-                };
-                if derived_mmr != r.team_mmr {
-                    return false;
-                }
-            } else if r.own.id != 0
-                || r.complete
-                || r.result != Outcome::Unknown
-                || r.team_mmr.is_some()
-            {
-                return false;
-            }
-            return true;
-        }
-
-        if shuffle {
-            if elapsed_ms < r.duration_ms || (!r.complete && elapsed_ms != r.duration_ms) {
-                return false;
-            }
-            let derived_duration = self.first_death.map_or(self.last_event_at, |(at, _)| at);
-            if derived_duration != r.duration_ms {
-                return false;
-            }
-            if let Some((team, spec_id)) = local_player {
-                let derived_complete = self.first_death.is_some() || self.prep;
-                let derived_outcome = match self.first_death {
-                    Some((_, dead_team)) if (1 - dead_team) == team => Outcome::Win,
-                    Some((_, 0 | 1)) => Outcome::Loss,
-                    _ => Outcome::Unknown,
-                };
-                spec_id == r.own.id
-                    && derived_complete == r.complete
-                    && derived_outcome == r.result
-            } else {
-                r.own.id == 0 && !r.complete && r.result == Outcome::Unknown
-            }
-        } else {
-            if elapsed_ms != r.duration_ms {
-                return false;
-            }
-            if let Some((_, spec_id)) = local_player {
-                spec_id == r.own.id
-                    && !r.complete
-                    && r.result == Outcome::Unknown
-                    && r.team_mmr.is_none()
-            } else {
-                r.own.id == 0
-                    && !r.complete
-                    && r.result == Outcome::Unknown
-                    && r.team_mmr.is_none()
-            }
-        }
-    }
-}
-
-fn is_start_on_line_boundary(file: &mut File, start: u64) -> bool {
-    if start == 0 {
-        return true;
-    }
-    if file.seek(SeekFrom::Start(start - 1)).is_err() {
-        return false;
-    }
-    let mut prev = [0u8; 1];
-    file.read_exact(&mut prev).is_ok() && prev[0] == b'\n'
-}
-
-/// Read the last `\n`-terminated line ending at `end` (bounded to `start..end`, max 64 KiB).
-fn read_last_line_bounded(file: &mut File, start: u64, end: u64) -> Option<String> {
-    const MAX_TAIL: u64 = 64 * 1024;
-    if end <= start {
-        return None;
-    }
-    let window_start = start.max(end.saturating_sub(MAX_TAIL));
-    let len = (end - window_start) as usize;
-    file.seek(SeekFrom::Start(window_start)).ok()?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf).ok()?;
-    if !buf.ends_with(b"\n") {
-        return None;
-    }
-    let body = &buf[..buf.len() - 1];
-    let line_start = match body.iter().rposition(|&b| b == b'\n') {
-        Some(pos) => pos + 1,
-        None if window_start == start => 0,
-        None => return None,
-    };
-    String::from_utf8(buf[line_start..].to_vec()).ok()
-}
-
-/// Fast O(1) boundary check for UI button state: inspects file length, line boundary,
-/// start line, and last line only (never scans up to 256 MiB of round body on the UI thread).
-fn verify_round_boundaries_fast(r: &Round) -> bool {
-    const MAX_HEAD: u64 = 64 * 1024;
-    let path = &r.replay.file;
-    let (start, end) = (r.replay.start, r.replay.end);
-    if path.as_os_str().is_empty() || end <= start || end - start > MAX_EXPORT_BYTES {
-        return false;
-    }
-    let Some(len) = file_len(path) else {
-        return false;
-    };
-    if end > len {
-        return false;
-    }
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    if !is_start_on_line_boundary(&mut file, start) {
-        return false;
-    }
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
-    }
-    let head_cap = (end - start).min(MAX_HEAD);
-    let mut reader = BufReader::new((&mut file).take(head_cap));
-    let mut first_buf = Vec::new();
-    let Ok(first_n) = reader.read_until(b'\n', &mut first_buf) else {
-        return false;
-    };
-    if first_n == 0 || !first_buf.ends_with(b"\n") {
-        return false;
-    }
-    let Ok(first_line) = std::str::from_utf8(&first_buf) else {
-        return false;
-    };
-    let Some(start_ms) = validate_round_start_line(first_line, r) else {
-        return false;
-    };
-
-    let single_line = start + first_n as u64 == end;
-    let last_line = if single_line {
-        first_line.to_string()
-    } else {
-        let Some(line) = read_last_line_bounded(&mut file, start, end) else {
-            return false;
-        };
-        line
-    };
-    let Some((date, body)) = last_line.trim_end().split_once("  ") else {
-        return false;
-    };
-    let Some(end_ms) = parse_log_timestamp_ms(date) else {
-        return false;
-    };
-    let Some(elapsed_ms) = end_ms
-        .checked_sub(start_ms)
-        .and_then(|d| u32::try_from(d).ok())
-    else {
-        return false;
-    };
-
-    let shuffle = r.bracket == "Shuffle";
-    if r.has_end {
-        let Some(end_info) = parse_arena_match_end(body) else {
-            return false;
-        };
-        if shuffle {
-            return elapsed_ms >= r.duration_ms && end_info.duration_sec >= r.duration_ms / 1000;
-        }
-        if end_info.duration_sec.checked_mul(1000) != Some(r.duration_ms) {
-            return false;
-        }
-        if let Some([a, b]) = r.team_mmr {
-            let mmr_matches = (end_info.mmr0 == a && end_info.mmr1 == b)
-                || (end_info.mmr0 == b && end_info.mmr1 == a);
-            if !mmr_matches {
-                return false;
-            }
-        }
-        true
-    } else if single_line {
-        r.duration_ms == 0
-    } else if is_boundary_event_line(&last_line) {
-        false
-    } else if shuffle {
-        elapsed_ms >= r.duration_ms && (r.complete || elapsed_ms == r.duration_ms)
-    } else {
-        elapsed_ms == r.duration_ms
-    }
-}
-
-/// Read ONLY the selected match's validated per-round combat-log slices from the original
-/// `WoWCombatLog-*.txt` files. Each round is strictly sliced at `[start..end]` and verified
-/// on both boundaries so intervening matches or corrupted offsets are never exported.
+/// Read ONLY the selected match's validated per-round combat-log slices from disk via `engine::replay`.
 pub fn extract_match_slice(m: &Match) -> Result<Vec<u8>, ExportError> {
-    if m.rounds.is_empty() {
-        return Err(ExportError::MissingLog);
-    }
-    let mut total: u64 = 0;
-    for r in &m.rounds {
-        let (start, end) = (r.replay.start, r.replay.end);
-        if end <= start {
-            return Err(ExportError::MissingLog);
-        }
-        total = total.saturating_add(end - start);
-        if total > MAX_EXPORT_BYTES {
-            return Err(ExportError::MissingLog);
-        }
-    }
-    let mut out = Vec::with_capacity(total as usize);
-    for r in &m.rounds {
-        let chunk = read_validated_round_slice(r)?;
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.push(b'\n');
-        }
-        out.extend_from_slice(&chunk);
-    }
-    if out.is_empty() {
-        return Err(ExportError::MissingLog);
-    }
-    Ok(out)
-}
-
-fn read_validated_round_slice(r: &Round) -> Result<Vec<u8>, ExportError> {
-    let path = &r.replay.file;
-    let (start, end) = (r.replay.start, r.replay.end);
-    if path.as_os_str().is_empty() || end <= start || end - start > MAX_EXPORT_BYTES {
-        return Err(ExportError::MissingLog);
-    }
-    let len = file_len(path).ok_or(ExportError::MissingLog)?;
-    if end > len {
-        return Err(ExportError::MissingLog);
-    }
-    let mut file = File::open(path).map_err(|_| ExportError::MissingLog)?;
-    if !is_start_on_line_boundary(&mut file, start) {
-        return Err(ExportError::MissingLog);
-    }
-    file.seek(SeekFrom::Start(start))
-        .map_err(|_| ExportError::MissingLog)?;
-    let want = (end - start) as usize;
-    let mut bytes = Vec::with_capacity(want);
-    file.take(end - start)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ExportError::MissingLog)?;
-    if bytes.len() != want || !bytes.ends_with(b"\n") {
-        return Err(ExportError::MissingLog);
-    }
-    let mut line_slices = bytes.split_inclusive(|&b| b == b'\n');
-    let first_raw = line_slices.next().ok_or(ExportError::MissingLog)?;
-    let first_line = std::str::from_utf8(first_raw).map_err(|_| ExportError::MissingLog)?;
-    let start_ms = validate_round_start_line(first_line, r).ok_or(ExportError::MissingLog)?;
-
-    let mut validator = RoundSliceValidator::new(r, start_ms);
-    let mut prev_raw = first_raw;
-    for raw in line_slices {
-        if validator.line_count > 1
-            && let Ok(mid_line) = std::str::from_utf8(prev_raw)
-        {
-            if is_boundary_event_line(mid_line) {
-                return Err(ExportError::MissingLog);
-            }
-            validator.observe_event_line(mid_line);
-        }
-        prev_raw = raw;
-        validator.line_count += 1;
-    }
-
-    let last_line = std::str::from_utf8(prev_raw).map_err(|_| ExportError::MissingLog)?;
-    if !validator.finish(last_line) {
-        return Err(ExportError::MissingLog);
-    }
-    Ok(bytes)
+    engine::replay::extract_match_slice(m).map_err(|_| ExportError::MissingLog)
 }
 
 /// Convert a WoW log date (`12/18/2026 17:30:12.528-8`) into `YYYY-MM-DD`.
@@ -702,16 +113,6 @@ fn format_meta_date(raw: &str) -> String {
     }
 }
 
-fn meta_bracket(bracket: &str) -> String {
-    match bracket {
-        "RBG" | "Rated BG" | "Rated Battlegrounds" => "Rated Battleground".into(),
-        "Blitz" | "Rated Battleground Blitz" => "Battleground Blitz".into(),
-        "Unrated BG" | "Unrated Battlegrounds" => "Unrated Battleground".into(),
-        other if !other.trim().is_empty() => other.trim().into(),
-        _ => "Unknown".into(),
-    }
-}
-
 pub fn build_match_meta(m: &Match) -> MatchMeta {
     let class = if m.own.class.trim().is_empty() {
         "Unknown".to_string()
@@ -725,7 +126,7 @@ pub fn build_match_meta(m: &Match) -> MatchMeta {
     };
     MatchMeta {
         date: format_meta_date(&m.date),
-        bracket: meta_bracket(&m.bracket),
+        bracket: m.bracket.export_meta_name(),
         class,
         spec,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -759,7 +160,7 @@ pub fn slug_component(raw: &str) -> String {
 /// Build the base filename stem `<YYYY-MM-DD>_<bracket>_<class>_<spec>`.
 pub fn base_export_stem(m: &Match) -> String {
     let date = format_date_ymd(&m.date);
-    let bracket = slug_component(&m.bracket);
+    let bracket = slug_component(m.bracket.as_str());
     let class = slug_component(&m.own.class);
     let spec = slug_component(&m.own.name);
     format!("{date}_{bracket}_{class}_{spec}")
@@ -1151,6 +552,7 @@ mod tests {
     use super::*;
     use crate::worker::testlog::{death, line, round_start};
     use flate2::read::DeflateDecoder;
+    use std::io::Read;
     use std::sync::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},
@@ -1445,10 +847,15 @@ mod tests {
 
         fs::remove_file(&log_path).unwrap();
         assert!(!source_log_available(m));
+        let dest = dir.join("out-missing");
         assert!(matches!(
-            export_match_to_dir(m, &dir),
+            export_match_to_dir(m, &dest),
             Err(ExportError::MissingLog)
         ));
+        assert!(
+            !dest.join("exports").exists(),
+            "exports directory must not be created when slice validation fails"
+        );
         assert!(matches!(
             export_match_zip(m, &dir),
             ExportOutcome::MissingLog { .. }
@@ -1606,7 +1013,7 @@ mod tests {
         // Verify background export completion triggers the extended success toast with "Show in folder".
         let shuffle_match = app.report.matches[shuffle_idx].clone();
         let outcome = export_match_zip(&shuffle_match, &dir);
-        app.export_tx.send(outcome).unwrap();
+        app.exports.tx.send(outcome).unwrap();
         render_texts(&mut app, &ctx, egui::vec2(1440.0, 900.0));
         let items = render_texts(&mut app, &ctx, egui::vec2(1440.0, 900.0));
         let toast = app.toast.as_ref().expect("expected export success toast");
@@ -1624,7 +1031,7 @@ mod tests {
         // Verify missing-log fallback triggers the exact GOLD warning toast.
         fs::remove_file(&log_path).unwrap();
         let missing_outcome = export_match_zip(&shuffle_match, &dir);
-        app.export_tx.send(missing_outcome).unwrap();
+        app.exports.tx.send(missing_outcome).unwrap();
         render_texts(&mut app, &ctx, egui::vec2(1440.0, 900.0));
         let warn_items = render_texts(&mut app, &ctx, egui::vec2(1440.0, 900.0));
         let warn_toast = app.toast.as_ref().expect("expected missing-log toast");
@@ -1714,109 +1121,6 @@ print('PYTHON_TESTZIP_OK', names)
     }
 
     #[test]
-    fn shuffle_export_excludes_intervening_unrelated_match() {
-        let dir = temp_dir("intervening-gap");
-        let logs = dir.join("Logs");
-        fs::create_dir_all(&logs).unwrap();
-
-        let header = line(
-            0,
-            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
-        );
-        let round1 = round_start(100, 0) + &death(160, 0, true);
-        // Unrecognized bracket between Shuffle round 1 and round 2: parser ignores it,
-        // so history grouper joins round 1 and round 2 into one Shuffle match.
-        let intervening = line(170, "ARENA_MATCH_START,1505,42,UnknownBracket,1")
-            + &line(
-                175,
-                "SPELL_CAST_SUCCESS,Player-99-99,\"InterveningMarker\",0x511,0x0,0000000000000000,nil,0x80000000,0x80000000,19434,\"SecretSpell\",0x1",
-            )
-            + &line(180, "ARENA_MATCH_END,0,10,0,0");
-        let round2 = round_start(200, 1)
-            + &death(260, 1, false)
-            + &line(270, "ARENA_MATCH_END,0,170,0,0");
-
-        let full_log = format!("{header}{round1}{intervening}{round2}");
-        fs::write(logs.join("WoWCombatLog-gap.txt"), &full_log).unwrap();
-
-        let report = engine::import(&logs, dir.join("coach.sqlite")).unwrap();
-        assert_eq!(report.matches.len(), 1);
-        let m = &report.matches[0];
-        assert_eq!(m.bracket, "Shuffle");
-        assert_eq!(m.rounds.len(), 2);
-        assert!(source_log_available(m));
-
-        let (zip_path, _, _) = export_match_to_dir(m, &dir).expect("export shuffle without gap");
-        let entries = read_and_verify_zip(&fs::read(&zip_path).unwrap());
-        let extracted = String::from_utf8(entries[0].1.clone()).unwrap();
-        assert_eq!(extracted, format!("{round1}{round2}"));
-        assert!(!extracted.contains("InterveningMarker"));
-        assert!(!extracted.contains("UnknownBracket"));
-        assert!(!extracted.contains("SecretSpell"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn mutated_or_truncated_end_boundary_fails_cleanly() {
-        let dir = temp_dir("mutated-end");
-        let logs = dir.join("Logs");
-        fs::create_dir_all(&logs).unwrap();
-        let log_path = logs.join("WoWCombatLog-end.txt");
-
-        let header = line(
-            0,
-            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
-        );
-        let start_and_body = line(10, "ARENA_MATCH_START,1505,42,2v2,1")
-            + &line(
-                12,
-                "SPELL_CAST_SUCCESS,Player-1-1,\"Self\",0x511,0x0,Player-2-2,\"Foe\",0x548,0x0,19434,\"Aimed Shot\",0x1",
-            );
-        let end_line = line(50, "ARENA_MATCH_END,0,40,1800,1810");
-        let original = format!("{header}{start_and_body}{end_line}");
-        fs::write(&log_path, &original).unwrap();
-
-        let report = engine::import(&logs, dir.join("coach.sqlite")).unwrap();
-        let m = &report.matches[0];
-        assert!(source_log_available(m));
-        assert!(extract_match_slice(m).is_ok());
-
-        // Case 1: Same byte length, same start offset, but ARENA_MATCH_END replaced by another line.
-        let replacement_end = line(50, "SWING_DAMAGE,0,0,0,0,0,0,0,000");
-        assert_eq!(replacement_end.len(), end_line.len());
-        fs::write(&log_path, format!("{header}{start_and_body}{replacement_end}")).unwrap();
-        assert!(!source_log_available(m));
-        assert!(matches!(
-            export_match_to_dir(m, &dir),
-            Err(ExportError::MissingLog)
-        ));
-
-        // Case 2: End line mutated to a different match duration/MMR in ARENA_MATCH_END.
-        let wrong_end = line(50, "ARENA_MATCH_END,0,99,2100,2100");
-        assert_eq!(wrong_end.len(), end_line.len());
-        fs::write(&log_path, format!("{header}{start_and_body}{wrong_end}")).unwrap();
-        assert!(!source_log_available(m));
-        assert!(matches!(
-            export_match_to_dir(m, &dir),
-            Err(ExportError::MissingLog)
-        ));
-
-        // Case 3: Truncated mid-line (missing trailing newline at recorded end).
-        let mut truncated = original.clone();
-        truncated.pop();
-        truncated.push('X');
-        fs::write(&log_path, &truncated).unwrap();
-        assert!(!source_log_available(m));
-        assert!(matches!(
-            export_match_to_dir(m, &dir),
-            Err(ExportError::MissingLog)
-        ));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn concurrent_same_stem_exports_publish_distinct_valid_zips() {
         let dir = temp_dir("concurrent");
         let logs = dir.join("Logs");
@@ -1895,188 +1199,6 @@ print('PYTHON_TESTZIP_OK', names)
         }
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn equal_length_erased_or_malformed_shuffle_end_payload_fails_before_creating_exports_dir() {
-        let dir = temp_dir("shuffle-end-malformed");
-        let logs = dir.join("Logs");
-        fs::create_dir_all(&logs).unwrap();
-        let log_path = logs.join("WoWCombatLog-shuffle.txt");
-
-        let header = line(
-            0,
-            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
-        );
-        let round1 = round_start(40, 0) + &death(100, 0, true);
-        let round2_body = round_start(200, 1) + &death(260, 1, false);
-        let orig_end = line(270, "ARENA_MATCH_END,0,170,0,0");
-        let original = format!("{header}{round1}{round2_body}{orig_end}");
-        fs::write(&log_path, &original).unwrap();
-
-        let report = engine::import(&logs, dir.join("coach.sqlite")).unwrap();
-        let shuffle = &report.matches[0];
-        assert_eq!(shuffle.bracket, "Shuffle");
-        assert!(source_log_available(shuffle));
-
-        let bad_payloads = [
-            "ARENA_MATCH_END,,,,,,,,,,", // erased fields, equal length to ARENA_MATCH_END,0,170,0,0
-            "ARENA_MATCH_END, ,170,0,0", // blank winner
-            "ARENA_MATCH_END,9,170,0,0", // invalid team ID
-            "ARENA_MATCH_END,0,005,0,0", // duration below recorded round duration (60s)
-            "ARENA_MATCH_END,0,170,0,x", // non-numeric MMR field
-            "ARENA_MATCH_END,0,17,0,0,", // trailing extra comma
-        ];
-        for (idx, bad) in bad_payloads.iter().enumerate() {
-            let mutated_end = line(270, bad);
-            assert_eq!(
-                mutated_end.len(),
-                orig_end.len(),
-                "test payload #{idx} ({bad}) must be equal byte length"
-            );
-            fs::write(&log_path, format!("{header}{round1}{round2_body}{mutated_end}")).unwrap();
-
-            let dest = dir.join(format!("out-{idx}"));
-            assert!(
-                !source_log_available(shuffle),
-                "source_log_available should reject malformed Shuffle end #{idx}: {bad}"
-            );
-            assert!(
-                matches!(export_match_to_dir(shuffle, &dest), Err(ExportError::MissingLog)),
-                "export should fail with MissingLog for malformed Shuffle end #{idx}: {bad}"
-            );
-            assert!(
-                !dest.join("exports").exists(),
-                "exports directory must not be created on rejected Shuffle end #{idx}"
-            );
-        }
-
-        // Restoring original valid Shuffle log succeeds cleanly.
-        fs::write(&log_path, &original).unwrap();
-        let valid_dest = dir.join("out-valid");
-        assert!(source_log_available(shuffle));
-        let (zip_path, _, _) = export_match_to_dir(shuffle, &valid_dest).unwrap();
-        assert!(zip_path.is_file());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn equal_length_flipped_2v2_winner_fails_before_creating_exports_dir() {
-        let dir = temp_dir("2v2-winner-flip");
-        let logs = dir.join("Logs");
-        fs::create_dir_all(&logs).unwrap();
-        let log_path = logs.join("WoWCombatLog-2v2.txt");
-
-        let header = line(
-            0,
-            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
-        );
-        let mk_2v2 = |t: u32, own_team: u8, winner: u8, mmr0: u32, mmr1: u32| -> String {
-            let mut s = line(t, "ARENA_MATCH_START,1505,42,2v2,1");
-            for i in 0..4u8 {
-                let team = if i < 2 { own_team } else { 1 - own_team };
-                let spec = if i == 0 { 254 } else { 260 };
-                s += &line(
-                    t,
-                    &format!(
-                        "COMBATANT_INFO,Player-{i},{team},{}{spec},[],(),[]",
-                        "0,".repeat(22)
-                    ),
-                );
-            }
-            s += &line(
-                t + 1,
-                "SPELL_CAST_SUCCESS,Player-0,\"Self\",0x511,0,Player-2,\"Foe\",0x548,0,19434,\"Aimed Shot\",1",
-            );
-            s += &line(t + 10, &format!("ARENA_MATCH_END,{winner},10,{mmr0},{mmr1}"));
-            s
-        };
-
-        // Original 2v2 Win on team 0.
-        let win_log = format!("{header}{}", mk_2v2(10, 0, 0, 1800, 1810));
-        fs::write(&log_path, &win_log).unwrap();
-        let report = engine::import(&logs, dir.join("coach.sqlite")).unwrap();
-        let m = &report.matches[0];
-        assert_eq!(m.bracket, "2v2");
-        assert_eq!(m.result, Outcome::Win);
-        assert!(source_log_available(m));
-
-        // Equal-length winner flip (0 -> 1) with identical timestamp, duration, and MMR.
-        // Full background export validation rejects it cleanly before creating exports/.
-        let flipped_win = win_log.replace(
-            "ARENA_MATCH_END,0,10,1800,1810",
-            "ARENA_MATCH_END,1,10,1800,1810",
-        );
-        assert_eq!(flipped_win.len(), win_log.len());
-        fs::write(&log_path, &flipped_win).unwrap();
-
-        let dest_flip = dir.join("dest-flip");
-        assert!(matches!(
-            export_match_to_dir(m, &dest_flip),
-            Err(ExportError::MissingLog)
-        ));
-        assert!(!dest_flip.join("exports").exists());
-
-        // Equal-length MMR swap (1800,1810 -> 1810,1800) with identical winner and duration.
-        let swapped_mmr = win_log.replace(
-            "ARENA_MATCH_END,0,10,1800,1810",
-            "ARENA_MATCH_END,0,10,1810,1800",
-        );
-        assert_eq!(swapped_mmr.len(), win_log.len());
-        fs::write(&log_path, &swapped_mmr).unwrap();
-
-        let dest_mmr = dir.join("dest-mmr");
-        assert!(matches!(
-            export_match_to_dir(m, &dest_mmr),
-            Err(ExportError::MissingLog)
-        ));
-        assert!(!dest_mmr.join("exports").exists());
-
-        // Genuine 2v2 and 3v3 wins and losses (both team 0 and team 1) export cleanly.
-        let multi_log = format!(
-            "{header}{}{}{}{}",
-            mk_2v2(10, 0, 0, 1800, 1810), // 2v2 Win on team 0
-            mk_2v2(100, 0, 1, 1805, 1815), // 2v2 Loss on team 0
-            mk_2v2(200, 1, 1, 1820, 1830), // 2v2 Win on team 1
-            mk_2v2(300, 1, 0, 1825, 1835).replace(",2v2,1", ",3v3,1"), // 3v3 Loss on team 1
-        );
-        fs::write(&log_path, &multi_log).unwrap();
-        let multi_report = engine::import(&logs, dir.join("coach-multi.sqlite")).unwrap();
-        assert_eq!(multi_report.matches.len(), 4);
-        assert_eq!(
-            multi_report
-                .matches
-                .iter()
-                .map(|x| (x.bracket.as_str(), x.result))
-                .collect::<Vec<_>>(),
-            vec![
-                ("2v2", Outcome::Win),
-                ("2v2", Outcome::Loss),
-                ("2v2", Outcome::Win),
-                ("3v3", Outcome::Loss),
-            ]
-        );
-        let dest_valid = dir.join("dest-valid");
-        for m in &multi_report.matches {
-            assert!(source_log_available(m));
-            let (zip_path, _, _) = export_match_to_dir(m, &dest_valid).unwrap();
-            assert!(zip_path.is_file());
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn breakit_cat1_parse_log_timestamp_overflow_returns_none() {
-        assert_eq!(
-            parse_log_timestamp_ms("12/1/2026 01:00:00.00099999999999999999"),
-            None
-        );
-        assert_eq!(
-            parse_log_timestamp_ms("12/1/2026 01:00:00.000-99999999999999999"),
-            None
-        );
     }
 
     #[test]

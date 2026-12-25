@@ -1,35 +1,42 @@
-//! App state: the four tabs, what is selected on each, and start-up.
+//! App state: the four tabs, focused coordinators, and lifecycle.
 use crate::{
     Args,
-    export::{self, ExportOutcome},
-    logger_addon::{self, AddonStatus},
+    coordinators::{
+        ExportCoordinator, LoggerState, RoundSliceKey, SourceAvailability, TimelineLoader,
+        TimelineState, ViewCaches,
+    },
     matches_view::{ROW_H, SHUFFLE_ROW_H},
     model,
     paths::{self, CalibrationStore, LogModes, Settings},
-    snapshot::Timelines,
     theme::install,
     updater::Updater,
-    util::{bracket_name, date_parts, day_heading, is_shuffle, round_counts, short_label, unused_share},
-    worker::{self, Worker},
+    util::{
+        bracket_name, date_parts, day_heading, is_shuffle, round_counts, round_outcome,
+        short_label, unused_share,
+    },
+    worker::{self, Cmd, Msg, Worker},
 };
 use eframe::egui;
-use engine::{Match, Outcome, Report};
+use engine::{Match, Outcome, Report, Round};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
-const TIMELINE_CACHE_CAP: usize = 8;
+/// No click or key for this long means a new result may open by itself.
+const BUSY_S: f64 = 20.0;
 
 /// UI wrapper over `engine::Report` holding `Arc<Match>` so Review and exports never deep-clone.
 #[derive(Default)]
 pub struct UiReport {
     pub matches: Vec<Arc<Match>>,
     pub records: engine::Records,
-    pub warnings: Vec<String>,
+    pub typed_warnings: Vec<engine::ReportWarning>,
+    pub older_shown_rounds: usize,
+    pub older_hidden_rounds: usize,
 }
 
 impl From<Report> for UiReport {
@@ -37,36 +44,11 @@ impl From<Report> for UiReport {
         Self {
             matches: r.matches.into_iter().map(Arc::new).collect(),
             records: r.records,
-            warnings: r.warnings,
+            typed_warnings: r.typed_warnings,
+            older_shown_rounds: r.older_shown_rounds,
+            older_hidden_rounds: r.older_hidden_rounds,
         }
     }
-}
-
-/// Cache key for round log slices: invalidated automatically if a round's file or byte bounds move.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct RoundSliceKey {
-    pub round_id: String,
-    pub file: PathBuf,
-    pub start: u64,
-    pub end: u64,
-}
-
-impl RoundSliceKey {
-    pub(crate) fn from_round(r: &engine::Round) -> Self {
-        Self {
-            round_id: r.id.clone(),
-            file: r.replay.file.clone(),
-            start: r.replay.start,
-            end: r.replay.end,
-        }
-    }
-}
-
-/// Asynchronous loading state for a round's `Timelines` snapshot.
-#[derive(Clone)]
-pub(crate) enum TimelineState {
-    Loading,
-    Ready(Result<Arc<Timelines>, String>),
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -274,7 +256,6 @@ pub(crate) struct TrendsCache {
 pub struct App {
     pub data: PathBuf,
     pub report: UiReport,
-    pub(crate) report_gen: u64,
     pub sel: Option<usize>,
     pub round: usize,
     pub page: Page,
@@ -299,12 +280,7 @@ pub struct App {
     pub matchup_by_spec: bool,
     pub show_low: bool,
     pub logs: Option<PathBuf>,
-    pub addons_dir: Option<PathBuf>,
-    pub logger_skipped: bool,
-    pub log_modes: LogModes,
-    pub logger_status: AddonStatus,
-    pub logger_error: Option<String>,
-    pub logger_just_installed: bool,
+    pub(crate) logger: LoggerState,
     pub folder: Folder,
     pub log_files: usize,
     pub importing: Option<(usize, usize)>,
@@ -317,17 +293,9 @@ pub struct App {
     pub confirm_reset: bool,
     /// Match whose "not every round logged" strip was closed.
     pub(crate) strip_closed: Option<String>,
-    /// Bounded cache of round log snapshots keyed by `(round_id, file, start, end)`.
-    pub(crate) timeline_cache: HashMap<RoundSliceKey, Arc<Timelines>>,
-    pub(crate) timeline_order: VecDeque<RoundSliceKey>,
-    pub(crate) timeline_failed: HashMap<RoundSliceKey, String>,
-    pub(crate) timeline_inflight: Option<RoundSliceKey>,
-    pub(crate) timeline_req_tx: mpsc::Sender<(RoundSliceKey, String)>,
-    pub(crate) timeline_res_rx: mpsc::Receiver<(RoundSliceKey, Result<Arc<Timelines>, String>)>,
-    /// Cached mistake list for the round currently on screen.
-    pub(crate) mistakes_cache: Option<((u64, RoundSliceKey, bool), Rc<Vec<model::Mistake>>)>,
-    pub(crate) matches_cache: Option<Rc<MatchesCache>>,
-    pub(crate) trends_cache: Option<Rc<TrendsCache>>,
+    pub(crate) timelines: TimelineLoader,
+    pub(crate) exports: ExportCoordinator,
+    pub(crate) caches: ViewCaches,
     pub(crate) zoom: Option<f32>,
     pub(crate) worker: Worker,
     pub updater: Updater,
@@ -340,10 +308,6 @@ pub struct App {
     pub(crate) shot: Option<Shot>,
     pub(crate) frames: u32,
     pub(crate) toast: Option<Toast>,
-    pub(crate) export_tx: mpsc::Sender<ExportOutcome>,
-    pub(crate) export_rx: mpsc::Receiver<ExportOutcome>,
-    pub(crate) exporting: BTreeSet<String>,
-    pub(crate) export_source_cache: Option<((String, Vec<RoundSliceKey>), bool)>,
     pub(crate) pending_args: Option<Args>,
     pub(crate) manual_refresh: bool,
     /// When the owner last clicked or pressed a key.
@@ -417,7 +381,7 @@ impl App {
         }
         let logger_skipped = settings.logger_skipped;
         let log_modes = settings.log_modes;
-        let logger_status = logger_addon::detect_status(addons_dir.as_deref(), logger_skipped);
+        let logger = LoggerState::new(addons_dir, logger_skipped, log_modes);
         // P2-2: Move startup SQLite load off the UI thread; the worker sends Msg::InitialReport first.
         let worker = worker::spawn(
             cc.egui_ctx.clone(),
@@ -425,33 +389,12 @@ impl App {
             logs.clone(),
             args.shot.is_none(),
         );
-        let (timeline_req_tx, timeline_req_rx) = mpsc::channel::<(RoundSliceKey, String)>();
-        let (timeline_res_tx, timeline_res_rx) =
-            mpsc::channel::<(RoundSliceKey, Result<Arc<Timelines>, String>)>();
-        {
-            let ctx = cc.egui_ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name("timeline".into())
-                .spawn(move || {
-                    while let Ok(mut req) = timeline_req_rx.recv() {
-                        while let Ok(newer) = timeline_req_rx.try_recv() {
-                            req = newer;
-                        }
-                        let (key, date) = req;
-                        let res = Timelines::read_slice(&key.file, key.start, key.end, &date)
-                            .map(Arc::new);
-                        if timeline_res_tx.send((key, res)).is_err() {
-                            break;
-                        }
-                        ctx.request_repaint();
-                    }
-                });
-        }
+        let timelines = TimelineLoader::spawn(cc.egui_ctx.clone());
+        let exports = ExportCoordinator::new();
         let updater = Updater::spawn(
             cc.egui_ctx.clone(),
             !cfg!(test) && args.shot.is_none(),
         );
-        let (export_tx, export_rx) = mpsc::channel();
         let (calibration, calibration_notice) = match CalibrationStore::load_with_notice(&data) {
             Ok((c, notice)) => (c, notice),
             Err(e) => (
@@ -468,7 +411,6 @@ impl App {
         };
         let mut app = Self {
             data,
-            report_gen: 0,
             sel: None,
             round: 0,
             page: Page::Matches,
@@ -501,12 +443,7 @@ impl App {
                 Folder::Missing
             },
             logs,
-            addons_dir,
-            logger_skipped,
-            log_modes,
-            logger_status,
-            logger_error: None,
-            logger_just_installed: false,
+            logger,
             log_files: 0,
             importing: None,
             status: String::new(),
@@ -517,15 +454,9 @@ impl App {
             reset_failed: false,
             confirm_reset: false,
             strip_closed: None,
-            timeline_cache: HashMap::new(),
-            timeline_order: VecDeque::new(),
-            timeline_failed: HashMap::new(),
-            timeline_inflight: None,
-            timeline_req_tx,
-            timeline_res_rx,
-            mistakes_cache: None,
-            matches_cache: None,
-            trends_cache: None,
+            timelines,
+            exports,
+            caches: ViewCaches::default(),
             zoom: args.zoom,
             worker,
             updater,
@@ -542,10 +473,6 @@ impl App {
             }),
             frames: 0,
             toast: None,
-            export_tx,
-            export_rx,
-            exporting: BTreeSet::new(),
-            export_source_cache: None,
             pending_args: None,
             manual_refresh: false,
             last_input: f64::NEG_INFINITY,
@@ -641,16 +568,7 @@ impl App {
         if !self.worker_seen || self.importing.is_some() {
             return 0;
         }
-        self.report
-            .warnings
-            .iter()
-            .find_map(|w| {
-                w.strip_suffix(
-                    " older rounds are shown with older rules and need source logs to recompute.",
-                )
-            })
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0)
+        self.report.older_shown_rounds
     }
 
     /// Saved rounds from an older rule version whose logs have not been read again.
@@ -659,14 +577,7 @@ impl App {
         if !self.worker_seen || self.importing.is_some() {
             return 0;
         }
-        let hidden: usize = self
-            .report
-            .warnings
-            .iter()
-            .find_map(|w| w.strip_suffix(" older rounds need source logs to recompute."))
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
-        self.older_shown_rounds() + hidden
+        self.report.older_shown_rounds + self.report.older_hidden_rounds
     }
 
     /// What to do about them.
@@ -706,13 +617,13 @@ impl App {
 
     /// Whether a match passes the global 6-mode filter, rail, and filter row.
     pub fn passes(&self, m: &Match) -> bool {
-        if !self.log_modes.allows_bracket(&m.bracket) {
+        if !self.logger.log_modes.allows_bracket(&m.bracket) {
             return false;
         }
         let f = &self.filters;
         let shelf = match &f.shelf {
             Shelf::All => true,
-            Shelf::Bracket(b) => &m.bracket == b,
+            Shelf::Bracket(b) => m.bracket == *b,
             Shelf::Starred => self.starred.contains(&m.id),
         };
         let result = f.result.is_none_or(|want| outcome(m) == want);
@@ -735,15 +646,15 @@ impl App {
     }
 
     fn matches_cache_valid(&self) -> bool {
-        let Some(cache) = &self.matches_cache else {
+        let Some(cache) = &self.caches.matches else {
             return false;
         };
         let k = &cache.key;
-        k.report_gen == self.report_gen
+        k.report_gen == self.caches.report_gen()
             && k.matches_len == self.report.matches.len()
             && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
             && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
-            && k.log_modes == self.log_modes
+            && k.log_modes == self.logger.log_modes
             && k.shelf == self.filters.shelf
             && k.spec == self.filters.spec
             && k.map == self.filters.map
@@ -755,15 +666,15 @@ impl App {
 
     pub(crate) fn ensure_matches_cache(&mut self) -> Rc<MatchesCache> {
         if self.matches_cache_valid() {
-            return Rc::clone(self.matches_cache.as_ref().unwrap());
+            return Rc::clone(self.caches.matches.as_ref().unwrap());
         }
-        let recomputes = self.matches_cache.as_ref().map_or(0, |c| c.recomputes) + 1;
+        let recomputes = self.caches.matches.as_ref().map_or(0, |c| c.recomputes) + 1;
         let key = MatchesCacheKey {
-            report_gen: self.report_gen,
+            report_gen: self.caches.report_gen(),
             matches_len: self.report.matches.len(),
             first_id: self.report.matches.first().map(|m| m.id.clone()),
             last_id: self.report.matches.last().map(|m| m.id.clone()),
-            log_modes: self.log_modes,
+            log_modes: self.logger.log_modes,
             shelf: self.filters.shelf.clone(),
             spec: self.filters.spec.clone(),
             map: self.filters.map.clone(),
@@ -782,7 +693,7 @@ impl App {
         let mut starred_count = 0usize;
 
         for m in &self.report.matches {
-            if !self.log_modes.allows_bracket(&m.bracket) {
+            if !self.logger.log_modes.allows_bracket(&m.bracket) {
                 continue;
             }
             maps_set.insert(m.map.as_str());
@@ -833,12 +744,12 @@ impl App {
         let f = &self.filters;
         let mut shown_with_counts: Vec<(usize, usize)> = Vec::new();
         for (i, m) in self.report.matches.iter().enumerate() {
-            if !self.log_modes.allows_bracket(&m.bracket) {
+            if !self.logger.log_modes.allows_bracket(&m.bracket) {
                 continue;
             }
             let shelf_ok = match &f.shelf {
                 Shelf::All => true,
-                Shelf::Bracket(b) => &m.bracket == b,
+                Shelf::Bracket(b) => m.bracket == *b,
                 Shelf::Starred => self.starred.contains(&m.id),
             };
             if !shelf_ok
@@ -926,20 +837,20 @@ impl App {
             total_height: y,
             recomputes,
         });
-        self.matches_cache = Some(Rc::clone(&cache));
+        self.caches.matches = Some(Rc::clone(&cache));
         cache
     }
 
     fn trends_cache_valid(&self, now_bucket: i64) -> bool {
-        let Some(cache) = &self.trends_cache else {
+        let Some(cache) = &self.caches.trends else {
             return false;
         };
         let k = &cache.key;
-        k.report_gen == self.report_gen
+        k.report_gen == self.caches.report_gen()
             && k.matches_len == self.report.matches.len()
             && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
             && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
-            && k.log_modes == self.log_modes
+            && k.log_modes == self.logger.log_modes
             && k.spec == self.rec_spec
             && k.bracket == self.rec_bracket
             && k.window == self.rec_window
@@ -952,15 +863,15 @@ impl App {
             engine::TimeWindow::Last7Days => now_ms / 60_000,
         };
         if self.trends_cache_valid(now_bucket) {
-            return Rc::clone(self.trends_cache.as_ref().unwrap());
+            return Rc::clone(self.caches.trends.as_ref().unwrap());
         }
-        let recomputes = self.trends_cache.as_ref().map_or(0, |c| c.recomputes) + 1;
+        let recomputes = self.caches.trends.as_ref().map_or(0, |c| c.recomputes) + 1;
         let key = TrendsCacheKey {
-            report_gen: self.report_gen,
+            report_gen: self.caches.report_gen(),
             matches_len: self.report.matches.len(),
             first_id: self.report.matches.first().map(|m| m.id.clone()),
             last_id: self.report.matches.last().map(|m| m.id.clone()),
-            log_modes: self.log_modes,
+            log_modes: self.logger.log_modes,
             spec: self.rec_spec.clone(),
             bracket: self.rec_bracket.clone(),
             window: self.rec_window,
@@ -974,7 +885,7 @@ impl App {
             .report
             .matches
             .iter()
-            .filter(|m| self.log_modes.allows_bracket(&m.bracket))
+            .filter(|m| self.logger.log_modes.allows_bracket(&m.bracket))
             .map(|m| m.as_ref())
             .collect();
         let filtered: Vec<(usize, &Match)> = engine::filter_matches(
@@ -985,7 +896,7 @@ impl App {
             now_ms,
         )
         .into_iter()
-        .filter(|(_, m)| self.log_modes.allows_bracket(&m.bracket))
+        .filter(|(_, m)| self.logger.log_modes.allows_bracket(&m.bracket))
         .collect();
         let filtered_indices: Vec<usize> = filtered.iter().map(|(i, _)| *i).collect();
         let filtered_refs: Vec<&Match> = filtered.iter().map(|(_, m)| *m).collect();
@@ -1051,61 +962,291 @@ impl App {
             cc_points,
             recomputes,
         });
-        self.trends_cache = Some(Rc::clone(&cache));
+        self.caches.trends = Some(Rc::clone(&cache));
         cache
     }
 
     /// Clear cached failed/missing-log timeline snapshots so restored logs load on refresh.
     pub(crate) fn clear_failed_snapshot(&mut self) {
-        self.timeline_failed.clear();
+        self.timelines.clear_failed();
     }
 
     /// Clear all cached round snapshots and mistakes (used on Reset).
     pub(crate) fn clear_all_snapshots(&mut self) {
-        self.timeline_cache.clear();
-        self.timeline_order.clear();
-        self.timeline_failed.clear();
-        self.timeline_inflight = None;
-        self.mistakes_cache = None;
+        self.timelines.clear_all();
+        self.caches.clear_mistakes();
     }
 
-    /// Drain completed background timeline loads into the bounded slice cache.
+    /// Drain completed background timeline loads and off-thread source-availability probes.
     pub(crate) fn poll_timelines(&mut self) {
-        while let Ok((key, res)) = self.timeline_res_rx.try_recv() {
-            if self.timeline_inflight.as_ref() == Some(&key) {
-                self.timeline_inflight = None;
-            }
-            match res {
-                Ok(t) => {
-                    self.timeline_failed.remove(&key);
-                    if !self.timeline_cache.contains_key(&key) {
-                        self.timeline_order.push_back(key.clone());
-                        while self.timeline_order.len() > TIMELINE_CACHE_CAP {
-                            if let Some(evict) = self.timeline_order.pop_front() {
-                                self.timeline_cache.remove(&evict);
-                            }
-                        }
-                    }
-                    self.timeline_cache.insert(key, t);
-                }
-                Err(e) => {
-                    self.timeline_failed.insert(key, e);
-                }
-            }
-        }
+        self.timelines.poll(&mut self.exports);
     }
 
     /// Cached mistakes list for the active round and lobby toggle.
     pub(crate) fn cached_mistakes(&mut self, r: &engine::Round) -> Rc<Vec<model::Mistake>> {
-        let key = (self.report_gen, RoundSliceKey::from_round(r), self.lobby);
-        if let Some((k, v)) = &self.mistakes_cache
-            && *k == key
-        {
-            return Rc::clone(v);
+        self.caches.cached_mistakes(r, self.lobby)
+    }
+
+    /// Engine warnings in plain words, driven by typed `engine::ReportWarning`.
+    pub fn notes(&self) -> Vec<String> {
+        let mut out = vec![];
+        for w in &self.report.typed_warnings {
+            let s = match w {
+                engine::ReportWarning::MissingCombatantInfo { date, map } => {
+                    let (day, _, time) = date_parts(date);
+                    format!(
+                        "{day} {time} · {map}: your spec is missing from this log. Turn on Advanced Combat Logging in the game options under Network."
+                    )
+                }
+                engine::ReportWarning::UnsupportedBuild { date, map, .. } => {
+                    let (day, _, time) = date_parts(date);
+                    format!(
+                        "{day} {time} · {map}: recorded on a game version this coach does not know yet. Cooldown estimates and possible kicks are off for it."
+                    )
+                }
+                engine::ReportWarning::OlderRulesShown { count } => format!(
+                    "{count} older results are shown with older rules until their log files are read again."
+                ),
+                engine::ReportWarning::OlderRulesHidden { count } => format!(
+                    "{count} older results need their log files to be read again with the current rules."
+                ),
+                engine::ReportWarning::SkippedRows { count } => {
+                    let word = if *count == 1 { "row" } else { "rows" };
+                    format!("Skipped {count} unreadable database {word}.")
+                }
+                engine::ReportWarning::SourceError { message } => message.clone(),
+            };
+            if !out.contains(&s) {
+                out.push(s);
+            }
         }
-        let v = Rc::new(model::mistakes(r, self.lobby));
-        self.mistakes_cache = Some((key, Rc::clone(&v)));
-        v
+        out
+    }
+
+    pub fn choose_folder(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose your World of Warcraft folder")
+            .pick_folder()
+        {
+            let logs = crate::paths::normalize_choice(&p);
+            let _ = self.update_settings(|s| {
+                s.logs_dir = Some(logs.clone());
+            });
+            self.logs = Some(logs.clone());
+            self.folder = Folder::Unknown;
+            self.error = None;
+            self.pending_reset = false;
+            self.reset_failed = false;
+            self.worker_seen = false;
+            self.exports.invalidate_source_cache();
+            self.timelines.clear_failed();
+            let _ = self.worker.tx.send(Cmd::SetLogs(logs));
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.status = "Checking for new matches…".into();
+        self.manual_refresh = true;
+        self.pending_reset = false;
+        self.reset_failed = false;
+        self.exports.invalidate_source_cache();
+        self.clear_failed_snapshot();
+        let _ = self.worker.tx.send(Cmd::Refresh);
+    }
+
+    /// Forget the saved results and build them again from the logs that still exist.
+    /// Keeps existing saved results visible until the worker confirms deletion succeeded.
+    pub fn reset_database(&mut self) {
+        self.status = "Resetting saved results…".into();
+        self.error = None;
+        self.pending_reset = true;
+        self.reset_failed = false;
+        let _ = self.worker.tx.send(Cmd::Reset);
+    }
+
+    /// Tell the owner about a match or round that was finished or changed, whether or not
+    /// it was already listed. Returns false when there is nothing of that kind.
+    fn announce(&mut self, changed: &[String], viewed: Option<&str>, now: f64) -> bool {
+        let finished = |r: &Round| r.complete || r.has_end;
+        let matches = &self.report.matches;
+        let Some((i, round)) = matches.iter().enumerate().rev().find_map(|(i, m)| {
+            m.rounds
+                .iter()
+                .rposition(|r| finished(r) && changed.contains(&r.id))
+                .map(|round| (i, round))
+        }) else {
+            return false;
+        };
+        // An older match must never be shown as if it were the latest result.
+        let latest = matches.iter().rposition(|m| m.rounds.iter().any(finished));
+        let m = &matches[i];
+        if latest != Some(i) {
+            let (day, _, time) = date_parts(&m.date);
+            self.toast = Some(Toast::info(
+                format!("Older match updated: {} · {day} {time}", m.map),
+                now,
+            ));
+            return true;
+        }
+        let news = News {
+            match_id: m.id.clone(),
+            round,
+            text: news_text(m, round),
+            opened: now - self.last_input >= BUSY_S,
+            since: now,
+        };
+        if news.opened {
+            self.open(i);
+            self.round = round;
+        } else if viewed == Some(news.match_id.as_str()) {
+            self.focus = None;
+        }
+        self.toast = None;
+        self.news = Some(news);
+        true
+    }
+
+    pub(crate) fn poll(&mut self, now: f64) {
+        self.updater.poll();
+        if let Some(toast) = self.exports.poll(&self.report.matches, now) {
+            self.toast = Some(toast);
+        }
+        self.poll_timelines();
+        loop {
+            match self.worker.rx.try_recv() {
+                Ok(msg) => match msg {
+                    Msg::InitialReport { report, load_ms } => {
+                        self.db_loaded = true;
+                        self.load_ms = load_ms;
+                        if report.matches.is_empty() && !self.report.matches.is_empty() {
+                            continue;
+                        }
+                        let prev = self.current().map(|m| m.id.clone());
+                        let had_default = self.filters.spec == self.default_spec()
+                            && self.rec_spec == self.default_spec();
+                        self.report = (*report).into();
+                        self.caches.bump_report();
+                        self.sel = prev
+                            .as_ref()
+                            .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
+                            .or_else(|| self.visible().first().copied());
+                        if had_default {
+                            self.reset_specs();
+                        }
+                        self.exports.invalidate_source_cache();
+                        self.apply_args();
+                    }
+                    Msg::Progress { done, total } => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.importing = Some((done, total));
+                        self.folder = Folder::Ok;
+                    }
+                    Msg::Report {
+                        report,
+                        changed,
+                        auto,
+                        files,
+                    } => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        let first =
+                            self.report.matches.is_empty() && !auto && !self.manual_refresh;
+                        let prev = self.current().map(|m| m.id.clone());
+                        let had_default = self.filters.spec == self.default_spec()
+                            && self.rec_spec == self.default_spec();
+                        self.report = (*report).into();
+                        self.caches.bump_report();
+                        self.log_files = files;
+                        self.folder = Folder::Ok;
+                        self.importing = None;
+                        self.error = None;
+                        self.pending_reset = false;
+                        self.reset_failed = false;
+                        let n = self.report.matches.len();
+                        self.sel = prev
+                            .as_ref()
+                            .and_then(|id| self.report.matches.iter().position(|m| &m.id == id))
+                            .or(n.checked_sub(1));
+                        if had_default {
+                            self.reset_specs();
+                        }
+                        self.clear_failed_snapshot();
+                        self.exports.invalidate_source_cache();
+                        self.status = watching(files);
+                        let told = !first && self.announce(&changed, prev.as_deref(), now);
+                        if !told && self.manual_refresh {
+                            self.toast = Some(Toast::info("No new matches", now));
+                        }
+                        self.manual_refresh = false;
+                        self.apply_args();
+                    }
+                    Msg::Idle { files } => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.folder = Folder::Ok;
+                        self.log_files = files;
+                        self.importing = None;
+                        self.exports.invalidate_source_cache();
+                        self.clear_failed_snapshot();
+                        self.status = watching(files);
+                        if self.manual_refresh {
+                            self.toast = Some(Toast::info("No new matches", now));
+                        }
+                        self.manual_refresh = false;
+                    }
+                    Msg::ResetCleared => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.report = Default::default();
+                        self.caches.bump_report();
+                        self.sel = None;
+                        self.clear_all_snapshots();
+                        self.exports.invalidate_source_cache();
+                        self.news = None;
+                        self.pending_reset = false;
+                        self.reset_failed = false;
+                        self.error = None;
+                    }
+                    Msg::NoFolder => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.folder = Folder::Missing;
+                        self.importing = None;
+                        self.pending_reset = false;
+                        self.status = "No WoW folder chosen".into();
+                        self.manual_refresh = false;
+                    }
+                    Msg::Error(e) => {
+                        self.db_loaded = true;
+                        self.worker_seen = true;
+                        self.error = Some(e);
+                        self.importing = None;
+                        if self.pending_reset {
+                            self.pending_reset = false;
+                            self.reset_failed = true;
+                        }
+                        self.status = "Import failed".into();
+                        self.manual_refresh = false;
+                    }
+                },
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.db_loaded = true;
+                    self.worker_seen = true;
+                    self.importing = None;
+                    self.manual_refresh = false;
+                    if self.error.is_none() {
+                        self.error = Some(
+                            "The background log importer stopped unexpectedly. Restart the app to resume watching logs."
+                                .into(),
+                        );
+                    }
+                    self.status = "Import thread stopped".into();
+                    break;
+                }
+            }
+        }
     }
 
     /// Safely read, update, and atomically persist `settings.json`.
@@ -1139,9 +1280,9 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn refresh_logger_status(&mut self) {
-        self.logger_status =
-            logger_addon::detect_status(self.addons_dir.as_deref(), self.logger_skipped);
+        self.logger.refresh_status();
     }
 
     pub fn choose_addons_folder(&mut self) -> bool {
@@ -1153,138 +1294,113 @@ impl App {
             let _ = self.update_settings(|s| {
                 s.addons_dir = Some(addons.clone());
             });
-            self.addons_dir = Some(addons);
-            self.logger_error = None;
-            self.refresh_logger_status();
+            self.logger.addons_dir = Some(addons);
+            self.logger.error = None;
+            self.logger.refresh_status();
             return true;
         }
         false
     }
 
     pub fn install_or_update_logger(&mut self, now: f64) {
-        if self.addons_dir.is_none() && !self.choose_addons_folder() {
+        if self.logger.addons_dir.is_none() && !self.choose_addons_folder() {
             return;
         }
-        let Some(dir) = self.addons_dir.clone() else {
+        let Some(dir) = self.logger.addons_dir.clone() else {
             return;
         };
-        match logger_addon::install_or_update(&dir, self.log_modes) {
-            Ok(_) => {
-                self.logger_error = None;
-                self.logger_skipped = false;
-                self.logger_just_installed = true;
-                let modes = self.log_modes;
-                let _ = self.update_settings(|s| {
-                    s.addons_dir = Some(dir);
-                    s.logger_skipped = false;
-                    s.log_modes = modes;
-                });
-                self.refresh_logger_status();
-                self.toast = Some(Toast::info(
-                    "Installed. Type /reload if WoW is already open.",
-                    now,
-                ));
-            }
-            Err(e) => {
-                self.logger_error = Some(e);
-            }
+        if self.logger.install_or_update(&dir).is_ok() {
+            let modes = self.logger.log_modes;
+            let _ = self.update_settings(|s| {
+                s.addons_dir = Some(dir);
+                s.logger_skipped = false;
+                s.log_modes = modes;
+            });
+            self.toast = Some(Toast::info(
+                "Installed. Type /reload if WoW is already open.",
+                now,
+            ));
         }
     }
 
     pub fn skip_logger(&mut self) {
-        self.logger_skipped = true;
-        self.logger_error = None;
+        self.logger.mark_skipped();
         let _ = self.update_settings(|s| {
             s.logger_skipped = true;
         });
-        self.refresh_logger_status();
     }
 
     pub fn remove_logger(&mut self) {
-        let Some(dir) = self.addons_dir.clone() else {
-            return;
-        };
-        match logger_addon::remove_addon(&dir) {
-            Ok(()) => {
-                self.logger_error = None;
-                self.logger_just_installed = false;
-                self.refresh_logger_status();
-            }
-            Err(e) => {
-                self.logger_error = Some(e);
-            }
-        }
+        let _ = self.logger.remove();
     }
 
     pub fn set_log_modes(&mut self, modes: LogModes) {
-        if self.log_modes == modes {
+        if !self.logger.set_modes(modes) {
             return;
         }
-        self.log_modes = modes;
         let _ = self.update_settings(|s| {
             s.log_modes = modes;
         });
         if let Some(i) = self.sel
             && let Some(m) = self.report.matches.get(i)
-            && !self.log_modes.allows_bracket(&m.bracket)
+            && !self.logger.log_modes.allows_bracket(&m.bracket)
         {
             self.sel = self.visible().first().copied();
             self.round = 0;
             self.focus = None;
         }
-        if matches!(
-            self.logger_status,
-            AddonStatus::Installed { .. } | AddonStatus::UpdateAvailable { .. }
-        ) && let Some(dir) = self.addons_dir.as_deref()
-            && let Err(e) = logger_addon::write_config(dir, modes)
-        {
-            self.logger_error = Some(e);
-        }
     }
 
     /// Request or read the round's log snapshot without blocking the UI thread.
     pub(crate) fn timelines(&mut self, r: &engine::Round) -> TimelineState {
-        let key = RoundSliceKey::from_round(r);
-        if let Some(t) = self.timeline_cache.get(&key) {
-            return TimelineState::Ready(Ok(Arc::clone(t)));
-        }
-        if let Some(e) = self.timeline_failed.get(&key) {
-            return TimelineState::Ready(Err(e.clone()));
-        }
-        if self.timeline_inflight.as_ref() != Some(&key) {
-            let _ = self.timeline_req_tx.send((key.clone(), r.date.clone()));
-            self.timeline_inflight = Some(key);
-        }
-        TimelineState::Loading
+        self.timelines.get_or_request(r)
     }
 
-    /// Cached check for whether `m`'s source combat log is still present on disk.
-    pub(crate) fn source_log_available(&mut self, m: &Match) -> bool {
+    /// Non-blocking check for whether `m`'s source combat log is still present on disk.
+    /// Returns cached availability immediately or schedules an off-thread probe via
+    /// `TimelineLoader` (never performs filesystem I/O on the UI thread).
+    pub(crate) fn source_log_availability(&mut self, m: &Arc<Match>) -> SourceAvailability {
         let keys: Vec<RoundSliceKey> = m.rounds.iter().map(RoundSliceKey::from_round).collect();
-        if let Some(((id, cached_keys), ok)) = &self.export_source_cache
-            && id == &m.id
-            && cached_keys == &keys
-        {
-            return *ok;
+        if let Some(ok) = self.exports.cached_source_available(&m.id, &keys) {
+            return if ok {
+                SourceAvailability::Available
+            } else {
+                SourceAvailability::Missing
+            };
         }
-        let ok = export::source_log_available(m);
-        self.export_source_cache = Some(((m.id.clone(), keys), ok));
-        ok
+        self.timelines.request_source_probe(m, keys);
+        SourceAvailability::Checking
     }
 
     /// Launch a non-blocking single-match `.zip` export on a background thread.
     pub fn export_match(&mut self, m: Arc<Match>, ctx: egui::Context) {
-        if !self.exporting.insert(m.id.clone()) {
-            return;
-        }
-        let data = self.data.clone();
-        let tx = self.export_tx.clone();
-        std::thread::spawn(move || {
-            let outcome = export::export_match_zip(&m, &data);
-            let _ = tx.send(outcome);
-            ctx.request_repaint();
-        });
+        self.exports.start_export(m, self.data.clone(), ctx);
     }
+}
+
+fn watching(files: usize) -> String {
+    let s = if files == 1 { "" } else { "s" };
+    format!("Watching · {files} log{s} read")
+}
+
+fn news_text(m: &Match, round: usize) -> String {
+    let word = |o| match o {
+        Outcome::Win => "WIN",
+        Outcome::Loss => "LOSS",
+        Outcome::Draw => "DRAW",
+        Outcome::Unknown => "no result",
+    };
+    let (w, l) = round_counts(m);
+    let (_, _, time) = date_parts(&m.rounds[round].date);
+    let what = if !is_shuffle(m) {
+        format!("{} {}", m.bracket, word(m.result))
+    } else if m.complete {
+        format!("Shuffle {} {w}–{l}", word(m.result))
+    } else {
+        let o = word(round_outcome(&m.rounds[round]));
+        format!("Shuffle round {} {o}, {w}–{l} so far", round + 1)
+    };
+    format!("New result: {what} · {} · {time}", m.map)
 }
 
 /// A match's result: the lobby for a finished Shuffle, the first round's for a partial one.

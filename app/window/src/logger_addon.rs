@@ -1,10 +1,6 @@
 //! Companion WoW addon (`NemPvPLogger`) installer, version checker, and atomic `Config.lua` writer.
-use crate::paths::LogModes;
-use std::{
-    fs,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use crate::{paths::LogModes, storage::write_atomic};
+use std::{fs, path::Path};
 
 pub const ADDON_DIR_NAME: &str = "NemPvPLogger";
 const TOC_FILE: &str = "NemPvPLogger.toc";
@@ -88,91 +84,6 @@ pub fn detect_status(addons_dir: Option<&Path>, skipped: bool) -> AddonStatus {
     } else {
         AddonStatus::NotInstalled
     }
-}
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(windows)]
-fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(
-            lpExistingFileName: *const u16,
-            lpNewFileName: *const u16,
-            dwFlags: u32,
-        ) -> i32;
-    }
-
-    let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `src` and `dst` are valid, null-terminated UTF-16 paths that outlive the call.
-    let ok = unsafe {
-        MoveFileExW(
-            src.as_ptr(),
-            dst.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    fs::rename(tmp, dest)
-}
-
-fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-fn write_atomic_with<F>(path: &Path, write_fn: F) -> std::io::Result<()>
-where
-    F: FnOnce(&mut fs::File) -> std::io::Result<()>,
-{
-    ensure_parent_dir(path)?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        write_fn(&mut f)?;
-        std::io::Write::flush(&mut f)?;
-        f.sync_all()
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = replace_file(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-pub(crate) fn write_atomic_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    write_atomic_with(path, |f| std::io::Write::write_all(f, content))
-}
-
-pub(crate) fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    write_atomic_bytes(path, content.as_bytes())
 }
 
 /// Install or update `NemPvPLogger` inside `addons_dir` atomically, writing `Config.lua`
@@ -723,6 +634,7 @@ mod tests {
         );
 
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut perms = fs::metadata(&cfg_path).unwrap().permissions();
             perms.set_readonly(false);
@@ -744,59 +656,6 @@ mod tests {
         assert!(
             !entries_after.iter().any(|n| n.contains(".tmp.")),
             "failed replace must not leave .tmp behind: {entries_after:?}"
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn breakit_cat3_ensure_parent_dir_handles_bare_relative_and_nested_paths() {
-        // Bare relative filename has an empty parent (""); must succeed without mutating process CWD.
-        assert!(ensure_parent_dir(Path::new("bare-relative.json")).is_ok());
-        assert!(ensure_parent_dir(Path::new("")).is_ok());
-
-        let base = std::env::temp_dir().join(format!("mc-breakit-relpath-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let nested_file = base.join("a").join("b").join("settings.json");
-        assert!(ensure_parent_dir(&nested_file).is_ok());
-        assert!(base.join("a").join("b").is_dir());
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn breakit_cat5_write_atomic_simulated_storage_full_preserves_prior_file_and_cleans_tmp() {
-        let base = std::env::temp_dir().join(format!("mc-breakit-enospc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
-        let dest = base.join("settings.json");
-        let original = b"{\"starred\":[\"keep-me\"]}";
-        fs::write(&dest, original).unwrap();
-
-        // Simulate partial write followed by StorageFull: must return StorageFull,
-        // preserve prior good file untouched, and leave zero .tmp staging files behind.
-        let err = write_atomic_with(&dest, |f| {
-            std::io::Write::write_all(f, b"{\"starred\":[\"half")?;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                "simulated disk full",
-            ))
-        })
-        .expect_err("expected StorageFull error");
-        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
-        assert_eq!(
-            fs::read(&dest).unwrap(),
-            original,
-            "prior good file must remain intact after StorageFull"
-        );
-        let leftovers: Vec<String> = fs::read_dir(&base)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !leftovers.iter().any(|n| n.contains(".tmp.")),
-            "StorageFull must clean up temporary staging file: {leftovers:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

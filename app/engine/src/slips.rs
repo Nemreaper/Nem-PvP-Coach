@@ -241,25 +241,7 @@ fn in_tail(at_ms: u32, duration_ms: u32) -> bool {
 
 /// Serial-recharge intervals during which a cooldown has zero available charges.
 fn cooldown_busy_windows(times: &[u32], cd_ms: u32, charges: u32) -> Vec<(u32, u32)> {
-    if cd_ms == 0 || charges == 0 {
-        return Vec::new();
-    }
-    let mut pending = std::collections::VecDeque::<u32>::new();
-    let mut busy = Vec::new();
-    for &t in times {
-        while pending.front().is_some_and(|&v| v <= t) {
-            pending.pop_front();
-        }
-        if pending.len() >= charges as usize {
-            pending.pop_front();
-        }
-        let next_done = pending.back().copied().unwrap_or(t).saturating_add(cd_ms);
-        pending.push_back(next_done);
-        if pending.len() >= charges as usize {
-            busy.push((t, pending[0]));
-        }
-    }
-    busy
+    crate::cooldown::CooldownTimeline::from_uses(cd_ms, charges, times).busy_windows()
 }
 
 /// Compute the longest single contiguous ready-unused gap inside `[start_ms, end_ms]`,
@@ -273,42 +255,11 @@ fn longest_ready_gap(
     ledger: &Ledger,
     me: UnitId,
 ) -> Option<(u32, u32)> {
-    if end_ms <= start_ms || cd_ms == 0 || charges == 0 {
-        return None;
-    }
-    let mut pending = std::collections::VecDeque::<u32>::new();
-    let mut last = 0u32;
-    let mut best: Option<(u32, u32)> = None;
-    for &t in times
-        .iter()
-        .filter(|&&t| t <= end_ms)
-        .chain(std::iter::once(&end_ms))
-    {
-        let ready_at = if pending.len() >= charges as usize {
-            pending[0]
-        } else {
-            last
-        };
-        let win_start = start_ms.max(last).max(ready_at);
-        if t > win_start {
-            let (net_ms, _) = ledger.actionable_ms_in(me, win_start, t, &[]);
-            if best.is_none_or(|(b, _)| net_ms > b) {
-                best = Some((net_ms, t));
-            }
-        }
-        while pending.front().is_some_and(|&v| v <= t) {
-            pending.pop_front();
-        }
-        if t == end_ms {
-            break;
-        }
-        if pending.len() >= charges as usize {
-            pending.pop_front();
-        }
-        pending.push_back(pending.back().copied().unwrap_or(t).saturating_add(cd_ms));
-        last = t;
-    }
-    best
+    crate::cooldown::CooldownTimeline::from_uses(cd_ms, charges, times).longest_ready_gap(
+        start_ms,
+        end_ms,
+        |win_start, win_end| ledger.actionable_ms_in(me, win_start, win_end, &[]).0,
+    )
 }
 
 fn disjoint_schools(a: DamageKind, b: DamageKind) -> bool {
@@ -637,7 +588,7 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
         }
         let target = death::who(s, ov.target);
         let target_label = target.spec.label();
-        let impact = if s.r.bracket == "Shuffle" {
+        let impact = if s.r.bracket.is_shuffle() {
             MistakeImpact::Opportunity
         } else {
             MistakeImpact::High
@@ -994,7 +945,7 @@ fn detect_avoided_melee(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
         entry.2 += 1;
     }
 
-    let impact = if s.r.bracket == "2v2" {
+    let impact = if s.r.bracket == Bracket::Arena2v2 {
         MistakeImpact::High
     } else {
         MistakeImpact::Opportunity
@@ -1035,47 +986,25 @@ fn save_cd_busy_windows(
     } else {
         save.cd_ms
     };
-    if cd == 0 {
-        return Vec::new();
-    }
-    let charges: usize = if save.second != 0 && p.entries.contains(&save.second) {
+    let charges = if save.second != 0 && p.entries.contains(&save.second) {
         2
     } else {
         1
     };
-    let mut recharges = std::collections::VecDeque::<u32>::new();
-    let mut busy: Vec<(u32, u32)> = Vec::new();
+    let mut timeline_events = Vec::new();
     for e in events
         .iter()
         .filter(|e| e.at <= until_ms && e.src == actor && e.cast())
     {
         if save.reset != 0 && e.id == save.reset {
-            if let Some(last) = busy.last_mut()
-                && last.1 > e.at
-            {
-                last.1 = e.at;
-            }
-            recharges.clear();
+            timeline_events.push(crate::cooldown::CooldownEvent::Reset(e.at));
             continue;
         }
-        if !save.matches_cast(e.id) {
-            continue;
-        }
-        recharges.retain(|&t| t > e.at);
-        if recharges.len() == charges {
-            recharges.pop_front();
-        }
-        let next_done = recharges
-            .back()
-            .copied()
-            .unwrap_or(e.at)
-            .saturating_add(cd);
-        recharges.push_back(next_done);
-        if recharges.len() >= charges {
-            busy.push((e.at, recharges[0]));
+        if save.matches_cast(e.id) {
+            timeline_events.push(crate::cooldown::CooldownEvent::Use(e.at));
         }
     }
-    busy
+    crate::cooldown::CooldownTimeline::from_events(cd, charges, timeline_events).busy_windows()
 }
 
 /// Build aura intervals `(spell_id, start_ms, end_ms)` on `unit` up to `until_ms`.
@@ -1520,7 +1449,7 @@ fn detect_sanctuary(
 /// In Shuffle, only flags when the same player (owner) cast both saves.
 fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
     let enemy_team = 1 - owner_team;
-    let shuffle = s.r.bracket == "Shuffle";
+    let shuffle = s.r.bracket.is_shuffle();
     let major: Vec<&ledger::SaveAuraWindow> = ledger
         .save_auras
         .iter()
@@ -1599,7 +1528,7 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
             } else {
                 target.spec.label()
             };
-            let impact = if s.r.bracket == "3v3" {
+            let impact = if s.r.bracket == Bracket::Arena3v3 {
                 MistakeImpact::High
             } else {
                 MistakeImpact::Opportunity
@@ -1711,7 +1640,7 @@ fn detect_shelved_cd(
 /// offensive into a free, in-range enemy healer with no teammate burst, no forced trinket/save,
 /// and no enemy dropping below 50% health (with fresh health samples).
 fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    if s.r.bracket != "3v3" {
+    if s.r.bracket != Bracket::Arena3v3 {
         return;
     }
     let enemy_team = 1 - owner_team;

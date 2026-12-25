@@ -4,6 +4,7 @@
 )]
 //! Desktop window for the Nem PvP Coach engine.
 mod app;
+mod coordinators;
 mod draw;
 mod export;
 mod logger_addon;
@@ -13,10 +14,12 @@ mod paths;
 mod review_view;
 mod settings_view;
 mod shell;
-mod snapshot;
+mod storage;
 mod theme;
 mod timeline;
 mod trends_view;
+#[cfg(test)]
+mod ui_tests;
 mod updater;
 mod util;
 mod worker;

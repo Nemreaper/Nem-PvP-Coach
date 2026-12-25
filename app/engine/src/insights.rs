@@ -233,7 +233,7 @@ pub fn own_died_first(r: &Round) -> bool {
     let Some(death) = &r.death else {
         return false;
     };
-    if r.bracket == "Shuffle" {
+    if r.bracket.is_shuffle() {
         return true;
     }
     if let Some(first) = death.first {
@@ -273,87 +273,146 @@ pub fn filter_matches<'a, M: Borrow<Match>>(
         .collect()
 }
 
-fn kick_summary(fact: &str) -> bool {
-    fact.contains(" kicks interrupted a cast")
-}
-
-fn unused_spell(fact: &str) -> Option<(&str, &str)> {
-    let (spell, rest) = fact
-        .strip_prefix("No ")?
-        .split_once(" cast was logged in ")?;
-    Some((spell, rest.split(' ').next().unwrap_or("")))
-}
-
-/// Extract the enemy cast name from a late kick reason (`... late by N ms after Spell completed.`).
-pub fn late_kick_spell(reason: &str) -> Option<String> {
-    if !reason.contains("late by ") {
-        return None;
+fn missed_kick_round_mistake(k: &Kick, tip: String) -> RoundMistake {
+    let outcome = k.resolved_outcome();
+    let (mut tag, short) = outcome.short_parts();
+    if k.precognition {
+        tag.push_str(" · PRECOG");
     }
-    let after = reason.split_once("after ")?.1;
-    let spell = after.split(" completed").next()?.trim();
-    (!spell.is_empty()).then(|| spell.to_string())
-}
-
-fn missed_kick_mistake(k: &Kick) -> ActionableMistake {
-    let is_late = k.reason.contains("late by ");
-    let kind = if is_late {
-        "Kick after the cast finished".to_string()
-    } else if k.precognition {
-        "Kick that gave Precognition".to_string()
-    } else {
-        "Kick that stopped nothing".to_string()
+    let kind_title = match &outcome {
+        KickOutcome::Late { .. } => "Kick after the cast finished".to_string(),
+        _ if k.precognition => "Kick that gave Precognition".to_string(),
+        _ => "Kick that stopped nothing".to_string(),
     };
     let impact = if k.precognition {
         MistakeImpact::High
     } else {
         MistakeImpact::Opportunity
     };
-    let example = if let Some(i) = k.reason.find("late by ") {
-        let ms: String = k.reason[i + 8..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        let what = late_kick_spell(&k.reason).unwrap_or_else(|| "the cast".into());
-        let precog = if k.precognition {
-            ", giving Precognition"
-        } else {
-            ""
-        };
-        format!("{} hit {ms} ms after {what} finished{precog}.", k.spell)
-    } else if k.precognition {
-        format!("{} missed and gave Precognition.", k.spell)
-    } else {
-        format!("{}: {}", k.spell, k.reason)
+    let (text, example) = match &outcome {
+        KickOutcome::Late { spell, late_ms } => {
+            let what = if spell.is_empty() {
+                "the cast"
+            } else {
+                spell.as_str()
+            };
+            let precog = if k.precognition {
+                ", giving Precognition"
+            } else {
+                ""
+            };
+            let s = format!("{} hit {late_ms} ms after {what} finished{precog}.", k.spell);
+            (s.clone(), s)
+        }
+        _ if k.precognition => (
+            format!("{}: {short}, giving Precognition.", k.spell),
+            format!("{} missed and gave Precognition.", k.spell),
+        ),
+        _ => (
+            format!("{}: {short}.", k.spell),
+            format!("{}: {}", k.spell, k.reason),
+        ),
     };
-    ActionableMistake {
+    RoundMistake {
         at_ms: k.at_ms,
-        kind,
+        category: MistakeCategory::Interrupt,
         impact,
+        rule_slug: "kick.miss".into(),
+        spell: Some(k.spell.clone()),
+        actor: None,
+        kind_title,
+        text,
+        tip,
+        short_tag: tag,
         example,
     }
 }
 
-/// Extract owner actionable mistakes for one round, excluding non-mistake summaries
-/// (high-accuracy kick totals, bare Medallion logs without follow-up CC, and plain death damage recaps).
-pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
-    let mut out = Vec::new();
-    for d in r
+fn death_round_mistake(d: &DeathFinding, include_actor: bool) -> RoundMistake {
+    let kind_title = if d.victim.side == Side::Owner {
+        format!("Died with {} ready", d.spell)
+    } else {
+        format!("Ally died with {} ready", d.spell)
+    };
+    let rule_slug = match d.rule {
+        DeathRule::D1 => "death.d1",
+        DeathRule::D2 => "death.d2",
+        DeathRule::D3 => "death.d3",
+    };
+    RoundMistake {
+        at_ms: d.finding.at_ms,
+        category: MistakeCategory::Survival,
+        impact: MistakeImpact::Critical,
+        rule_slug: rule_slug.into(),
+        spell: Some(d.spell.clone()),
+        actor: include_actor.then(|| d.actor.clone()),
+        kind_title,
+        text: d.finding.fact.clone(),
+        tip: d.finding.tip.clone(),
+        short_tag: format!("{} READY", d.spell.to_uppercase()),
+        example: d.finding.fact.clone(),
+    }
+}
+
+fn slip_round_mistake(sl: &Slip) -> RoundMistake {
+    let category = if sl.rule.starts_with("ctl.")
+        || sl.rule.starts_with("clr.")
+        || sl.rule.starts_with("cd.")
+    {
+        MistakeCategory::Control
+    } else if sl.rule.starts_with("trk.") {
+        MistakeCategory::Trinket
+    } else if sl.rule.starts_with("sav.") {
+        MistakeCategory::Survival
+    } else {
+        MistakeCategory::Pressure
+    };
+    let short_tag = match sl.rule.as_str() {
+        "ctl.walled" => "WALLED",
+        "ctl.wakeup" => "WOKE CC",
+        "ctl.stacked" => "STACKED",
+        "ctl.empty" => "EMPTY CC",
+        "trk.calm" => "CALM TRINKET",
+        "clr.linger" => "NO CLEANSE",
+        "clr.slow" => "SLOW CLEANSE",
+        "clr.haven" => "SANCTUARY",
+        "sav.redline" => "LOW HP SAVE",
+        "sav.double" => "DOUBLE SAVE",
+        "cd.shelf" => "SHELVED CD",
+        "brst.sealed" => "SEALED",
+        "brst.bounce" => "REFLECTED",
+        "brst.evade" => "AVOIDED",
+        "brst.solo" => "SOLO BURST",
+        _ => "SLIP",
+    };
+    let kind_title = slip_title(&sl.rule)
+        .map(str::to_string)
+        .unwrap_or_else(|| sl.rule.clone());
+    RoundMistake {
+        at_ms: sl.at_ms,
+        category,
+        impact: sl.impact,
+        rule_slug: sl.rule.clone(),
+        spell: None,
+        actor: None,
+        kind_title,
+        text: sl.fact.clone(),
+        tip: sl.tip.clone(),
+        short_tag: short_tag.into(),
+        example: sl.fact.clone(),
+    }
+}
+
+/// Canonical mistake projection for one round, used identically by both Trends and Review.
+/// Owner death findings come first, followed by other owner findings, missed kicks, and
+/// execution slips. When `include_lobby` is true, teammate and enemy death findings are appended.
+pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
+    let mut out: Vec<RoundMistake> = r
         .death_findings
         .iter()
         .filter(|d| d.actor.side == Side::Owner)
-    {
-        let kind = if d.victim.side == Side::Owner {
-            format!("Died with {} ready", d.spell)
-        } else {
-            format!("Ally died with {} ready", d.spell)
-        };
-        out.push(ActionableMistake {
-            at_ms: d.finding.at_ms,
-            kind,
-            impact: MistakeImpact::Critical,
-            example: d.finding.fact.clone(),
-        });
-    }
+        .map(|d| death_round_mistake(d, false))
+        .collect();
     let mut emitted_kicks = vec![false; r.kicks.len()];
     let findings_src = if !r.all_findings.is_empty() {
         &r.all_findings
@@ -361,47 +420,74 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
         &r.findings
     };
     for f in findings_src {
-        let listed = r.death_findings.iter().any(|d| d.finding.fact == f.fact)
-            || r.slips.iter().any(|sl| sl.fact == f.fact);
-        if listed || kick_summary(&f.fact) {
-            continue;
-        }
-        // Plain death damage recaps are summaries, not preventable mistakes.
-        if f.fact.contains(" effective damage in the last five seconds.") {
-            continue;
-        }
-        // Medallion findings without a tip only state that it was pressed.
-        if f.fact.contains("Medallion") {
-            if !f.tip.is_empty() {
+        match f.resolved_kind(r) {
+            FindingKind::DeathSave { .. }
+            | FindingKind::Slip { .. }
+            | FindingKind::KickSummary { .. }
+            | FindingKind::DeathRecap { .. } => continue,
+            FindingKind::TrinketUse { followup_cc } => {
+                if !followup_cc {
+                    continue;
+                }
                 let example = f
                     .tip
                     .strip_prefix("Before pressing Medallion, check for their next control. ")
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| f.fact.clone());
-                out.push(ActionableMistake {
+                out.push(RoundMistake {
                     at_ms: f.at_ms,
-                    kind: "Medallion, then new control".into(),
+                    category: MistakeCategory::Trinket,
                     impact: MistakeImpact::Opportunity,
+                    rule_slug: "trk.followup".into(),
+                    spell: None,
+                    actor: None,
+                    kind_title: "Medallion, then new control".into(),
+                    text: f.fact.clone(),
+                    tip: f.tip.clone(),
+                    short_tag: "TRINKET".into(),
                     example,
                 });
             }
-            continue;
-        }
-        if let Some((spell, secs)) = unused_spell(&f.fact) {
-            out.push(ActionableMistake {
-                at_ms: f.at_ms,
-                kind: format!("{spell} unused"),
-                impact: MistakeImpact::Opportunity,
-                example: format!("{spell} was never cast in {secs} s of combat."),
-            });
-            continue;
-        }
-        if let Some((ki, k)) = r.kicks.iter().enumerate().find(|(ki, k)| {
-            !emitted_kicks[*ki] && !k.landed && k.at_ms == f.at_ms && f.fact.contains(&k.spell)
-        }) {
-            emitted_kicks[ki] = true;
-            out.push(missed_kick_mistake(k));
+            FindingKind::UnusedCooldown { spell, seconds, .. } => {
+                let text = format!("{spell} was never cast in {seconds} s of combat.");
+                out.push(RoundMistake {
+                    at_ms: f.at_ms,
+                    category: MistakeCategory::Control,
+                    impact: MistakeImpact::Opportunity,
+                    rule_slug: "cd.unused".into(),
+                    spell: Some(spell.clone()),
+                    actor: None,
+                    kind_title: format!("{spell} unused"),
+                    text: text.clone(),
+                    tip: f.tip.clone(),
+                    short_tag: format!("{} UNUSED", spell.to_uppercase()),
+                    example: text,
+                });
+            }
+            FindingKind::KickMiss { spell } => {
+                if let Some((ki, k)) = r.kicks.iter().enumerate().find(|(ki, k)| {
+                    !emitted_kicks[*ki] && !k.landed && k.at_ms == f.at_ms && k.spell == spell
+                }) {
+                    emitted_kicks[ki] = true;
+                    out.push(missed_kick_round_mistake(k, f.tip.clone()));
+                }
+            }
+            FindingKind::Other => {
+                out.push(RoundMistake {
+                    at_ms: f.at_ms,
+                    category: MistakeCategory::Pressure,
+                    impact: MistakeImpact::Opportunity,
+                    rule_slug: "other".into(),
+                    spell: None,
+                    actor: None,
+                    kind_title: "Other".into(),
+                    text: f.fact.clone(),
+                    tip: f.tip.clone(),
+                    short_tag: String::new(),
+                    example: f.fact.clone(),
+                });
+            }
         }
     }
     let total_kicks = r.kicks.len();
@@ -411,22 +497,37 @@ pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
         if k.landed || emitted_kicks[ki] {
             continue;
         }
-        if low_kick_accuracy || k.precognition || k.reason.contains("late by ") {
-            out.push(missed_kick_mistake(k));
+        let is_late = matches!(k.resolved_outcome(), KickOutcome::Late { .. });
+        if low_kick_accuracy || k.precognition || is_late {
+            out.push(missed_kick_round_mistake(k, String::new()));
         }
     }
     for sl in &r.slips {
-        let kind = slip_title(&sl.rule)
-            .map(str::to_string)
-            .unwrap_or_else(|| sl.rule.clone());
-        out.push(ActionableMistake {
-            at_ms: sl.at_ms,
-            kind,
-            impact: sl.impact,
-            example: sl.fact.clone(),
-        });
+        out.push(slip_round_mistake(sl));
+    }
+    if include_lobby {
+        for d in r
+            .death_findings
+            .iter()
+            .filter(|d| d.actor.side != Side::Owner)
+        {
+            out.push(death_round_mistake(d, true));
+        }
     }
     out
+}
+
+/// Extract owner actionable mistakes for one round, backed directly by `round_mistakes(r, false)`.
+pub fn actionable_mistakes(r: &Round) -> Vec<ActionableMistake> {
+    round_mistakes(r, false)
+        .into_iter()
+        .map(|m| ActionableMistake {
+            at_ms: m.at_ms,
+            kind: m.kind_title,
+            impact: m.impact,
+            example: m.example,
+        })
+        .collect()
 }
 
 /// Whether a round was analyzed with the current `(RULE_VERSION, DATA_REVISION)`
@@ -629,7 +730,7 @@ pub fn insights<M: Borrow<Match>>(
                     score: Score::default(),
                     first_deaths: 0,
                 });
-                add_score(&mut entry.score, o);
+                entry.score.add(o);
                 if died_first {
                     entry.first_deaths += 1;
                 }
@@ -693,7 +794,7 @@ pub fn insights<M: Borrow<Match>>(
                         at_ms: Some(at_ms),
                     };
                 }
-                if m.bracket == "Shuffle" {
+                if m.bracket.is_shuffle() {
                     let shf_pos = shf_eligible_rounds.len();
                     shf_eligible_rounds.push(ri);
                     for sl in &r.slips {
@@ -734,7 +835,9 @@ pub fn insights<M: Borrow<Match>>(
                             round: ri,
                             at_ms: Some(k.at_ms),
                         });
-                        if let Some(spell) = late_kick_spell(&k.reason) {
+                        if let KickOutcome::Late { spell, .. } = k.resolved_outcome()
+                            && !spell.is_empty()
+                        {
                             let e = late_casts.entry(spell).or_insert((0, 0, 0));
                             e.0 += 1;
                             if k.precognition {
@@ -792,7 +895,7 @@ pub fn insights<M: Borrow<Match>>(
             }
         }
         // Finalize R24 for this Shuffle match when >= 4 complete current-rule rounds exist.
-        if m.bracket == "Shuffle" && shf_eligible_rounds.len() >= 4 {
+        if m.bracket.is_shuffle() && shf_eligible_rounds.len() >= 4 {
             let total = shf_eligible_rounds.len();
             for (rule, (positions, latest_ri, latest_at)) in shf_rule_rounds {
                 let rounds_hit = positions.len();
@@ -1038,18 +1141,6 @@ pub fn insights<M: Borrow<Match>>(
     out
 }
 
-fn add_score(s: &mut Score, o: Outcome) {
-    match o {
-        Outcome::Win => s.wins += 1,
-        Outcome::Loss => s.losses += 1,
-        Outcome::Draw => s.draws += 1,
-        Outcome::Unknown => s.unknown += 1,
-    }
-    s.n = s.wins + s.losses + s.draws;
-    s.small_sample = s.n < 5;
-    s.win_pct = (s.n >= 10).then(|| 100.0 * s.wins as f64 / s.n as f64);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1236,7 @@ mod tests {
                 fact: "Aspect of the Turtle was estimated ready for you when you died after Envenom.".into(),
                 confidence: "Medium".into(),
                 tip: "Check Turtle.".into(),
+                ..Default::default()
             },
         });
         let m1 = mk_match("m1", "12/14/2026 12:00:00.000-8", "Shuffle", vec![r.clone()]);
@@ -1214,6 +1306,7 @@ mod tests {
             fact: "No Scatter Shot cast was logged in 90 s of combat.".into(),
             confidence: "High".into(),
             tip: "Review Scatter.".into(),
+            ..Default::default()
         };
         // Two rounds in ONE match do not qualify as a repeat habit.
         let mut r1 = mk_round("12/14/2026 12:00:00.000-8", "Shuffle", Outcome::Win, vec![]);
@@ -1259,6 +1352,7 @@ mod tests {
                 fact: "Aspect of the Turtle was estimated ready.".into(),
                 confidence: "Medium".into(),
                 tip: "Use Turtle.".into(),
+                ..Default::default()
             },
         });
         let mut m1_with_d = m1;
@@ -1284,6 +1378,7 @@ mod tests {
             fact: "No Scatter Shot cast was logged in 90 s of combat.".into(),
             confidence: "High".into(),
             tip: "Review.".into(),
+            ..Default::default()
         };
         let make_n = |mistakes_per_round: &[usize]| -> Vec<Match> {
             mistakes_per_round
@@ -1531,6 +1626,7 @@ mod tests {
             fact: "No Scatter Shot cast was logged in 90 s of combat.".into(),
             confidence: "High".into(),
             tip: "Review Scatter.".into(),
+            ..Default::default()
         };
         let mut all = Vec::new();
         // 10 supported 12.1.7 rounds with 2 mistakes each.
@@ -1543,6 +1639,7 @@ mod tests {
                 fact: "No Binding Shot cast was logged in 90 s of combat.".into(),
                 confidence: "High".into(),
                 tip: "Review Binding.".into(),
+                ..Default::default()
             });
             all.push(mk_match(
                 &format!("old-{i}"),

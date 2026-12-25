@@ -1,5 +1,5 @@
 //! Formatting and small derived numbers shared by the screens.
-use engine::{Match, Outcome, Round, Spec};
+use engine::{Kick, KickOutcome, Match, Outcome, Round, Spec};
 
 pub fn clock(ms: u32) -> String {
     let s = ms / 1000;
@@ -123,7 +123,7 @@ pub fn round_counts(m: &Match) -> (usize, usize) {
 }
 
 pub fn is_shuffle(m: &Match) -> bool {
-    m.bracket == "Shuffle"
+    m.bracket.is_shuffle()
 }
 
 /// Whether all 6 rounds of a Solo Shuffle were recorded, including a 6th round
@@ -166,64 +166,18 @@ pub fn fmt_k(v: u64) -> String {
     }
 }
 
-fn kick_kind(reason: &str) -> (String, String) {
-    if let Some(i) = reason.find("late by ") {
-        let ms: String = reason[i + 8..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        let what = reason
-            .find("after ")
-            .map(|j| {
-                reason[j + 6..]
-                    .split(" completed")
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        (format!("LATE {ms}ms"), format!("Late {ms}ms after {what}"))
-    } else if reason.starts_with("Immune") {
-        ("IMMUNE".into(), "Target was immune".into())
-    } else if reason.starts_with("A teammate") {
-        ("TEAMMATE FIRST".into(), "A teammate kicked first".into())
-    } else if let Some(j) = reason.find(" started ") {
-        (
-            "NO INTERRUPT".into(),
-            format!("No interrupt on {}", &reason[..j]),
-        )
-    } else if let Some(j) = reason.find("after ") {
-        let what = reason[j + 6..].split(" began").next().unwrap_or("");
-        ("NO INTERRUPT".into(), format!("No interrupt on {what}"))
-    } else if reason.starts_with("No cast recorded") {
-        ("NO CAST".into(), "No enemy cast in the prior 5 s".into())
-    } else {
-        ("NO INTERRUPT".into(), "No interrupt logged".into())
+/// What a landed kick stopped, read from typed `KickOutcome`.
+pub fn kicked_spell(k: &Kick) -> String {
+    match k.resolved_outcome() {
+        KickOutcome::Interrupted { spell } => spell,
+        _ => k.reason.clone(),
     }
 }
 
-/// Short tag for a kick that did not land, from the engine's reason.
-pub fn kick_tag(reason: &str, precog: bool) -> String {
-    let mut t = kick_kind(reason).0;
-    if precog {
-        t.push_str(" · PRECOG");
-    }
-    t
-}
-
-/// What a landed kick stopped, from `Interrupted Chaos Bolt.`.
-pub fn kicked_spell(reason: &str) -> String {
-    reason
-        .strip_prefix("Interrupted ")
-        .unwrap_or(reason)
-        .trim_end_matches('.')
-        .to_string()
-}
-
-/// Short text for a kick that did not land.
-pub fn kick_short(reason: &str, precog: bool) -> String {
-    let mut s = kick_kind(reason).1;
-    if precog {
+/// Short text for a kick that did not land, read from typed `KickOutcome`.
+pub fn kick_short(k: &Kick) -> String {
+    let mut s = k.resolved_outcome().short_parts().1;
+    if k.precognition {
         s.push_str(" → Precognition");
     }
     s
@@ -260,12 +214,8 @@ pub fn day_heading(date: &str) -> String {
     format!("{week} · {day}").to_uppercase()
 }
 
-pub fn bracket_name(b: &str) -> String {
-    match b {
-        "Shuffle" => "Solo Shuffle".into(),
-        "3v3" | "2v2" => format!("{b} Arena"),
-        other => other.into(),
-    }
+pub fn bracket_name(b: impl AsRef<str>) -> String {
+    engine::Bracket::parse(b.as_ref()).display_name()
 }
 
 #[cfg(test)]
@@ -278,21 +228,55 @@ mod tests {
             date_parts("12/3/2026 17:30:12.528-8"),
             ("Dec 3".into(), "2026".into(), "17:30".into())
         );
+        let late_kick = Kick {
+            landed: false,
+            precognition: true,
+            outcome: Some(KickOutcome::Late {
+                spell: "Chaos Bolt".into(),
+                late_ms: 63,
+            }),
+            ..Default::default()
+        };
         assert_eq!(
-            kick_tag(
-                "The kick was late by 63 ms after Chaos Bolt completed. The target gained Precognition.",
-                true
-            ),
-            "LATE 63ms · PRECOG"
-        );
-        assert_eq!(
-            kick_short(
-                "The kick was late by 63 ms after Chaos Bolt completed.",
-                true
-            ),
+            kick_short(&late_kick),
             "Late 63ms after Chaos Bolt → Precognition"
         );
-        assert_eq!(kicked_spell("Interrupted Healing Wave."), "Healing Wave");
+        let stopped_timed = Kick {
+            landed: false,
+            precognition: false,
+            reason: "Kicked after a stopped Fear cast (400 ms after start).".into(),
+            outcome: Some(KickOutcome::StoppedCast {
+                spell: "Fear".into(),
+                after_ms: Some(400),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            kick_short(&stopped_timed),
+            "No interrupt on a stopped Fear cast (400 ms after start)."
+        );
+        let stopped_plain = Kick {
+            landed: false,
+            precognition: true,
+            reason: "Kicked after a stopped Fear cast.".into(),
+            outcome: Some(KickOutcome::StoppedCast {
+                spell: "Fear".into(),
+                after_ms: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            kick_short(&stopped_plain),
+            "No interrupt on a stopped Fear cast. → Precognition"
+        );
+        let landed_kick = Kick {
+            landed: true,
+            outcome: Some(KickOutcome::Interrupted {
+                spell: "Healing Wave".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(kicked_spell(&landed_kick), "Healing Wave");
         assert_eq!(class_of_source("Windwalker Monk · Touch of Death"), "Monk");
         assert_eq!(
             class_of_source("Unholy Death Knight · Melee"),

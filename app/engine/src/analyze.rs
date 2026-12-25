@@ -12,13 +12,37 @@ pub(crate) fn mark_situational(r: &mut crate::Round) {
             .iter()
             .any(|d| d.id == c.id && d.situational);
     }
-    let keep = |f: &Finding| {
-        !r.cooldowns
-            .iter()
-            .any(|c| c.situational && f.fact.starts_with(&format!("No {} cast", c.spell)))
+    let situational_ids: BTreeSet<u32> = r
+        .cooldowns
+        .iter()
+        .filter(|c| c.situational)
+        .map(|c| c.id)
+        .collect();
+    let situational_names: BTreeSet<String> = r
+        .cooldowns
+        .iter()
+        .filter(|c| c.situational)
+        .map(|c| c.spell.clone())
+        .collect();
+    let is_situational_unused = |f: &Finding| match f.resolved_kind(r) {
+        FindingKind::UnusedCooldown {
+            spell_id, spell, ..
+        } => {
+            (spell_id != 0 && situational_ids.contains(&spell_id))
+                || situational_names.contains(&spell)
+        }
+        _ => false,
     };
-    r.findings.retain(keep);
-    r.all_findings.retain(keep);
+    let keep_flags: Vec<bool> = r.findings.iter().map(|f| !is_situational_unused(f)).collect();
+    let keep_all_flags: Vec<bool> = r
+        .all_findings
+        .iter()
+        .map(|f| !is_situational_unused(f))
+        .collect();
+    let mut keep_it = keep_flags.into_iter();
+    r.findings.retain(|_| keep_it.next().unwrap_or(true));
+    let mut keep_all_it = keep_all_flags.into_iter();
+    r.all_findings.retain(|_| keep_all_it.next().unwrap_or(true));
 }
 impl Event {
     pub(super) fn cast(&self) -> bool {
@@ -80,36 +104,9 @@ fn control(s: &Segment) -> Vec<Control> {
     rows.sort_by_key(|c| c.at_ms);
     rows
 }
-// Model serial recharge. A use earlier than predicted is evidence of a reset
-// or modifier, so consume it immediately instead of accumulating impossible debt.
+// Model serial recharge via canonical `cooldown::CooldownTimeline`.
 fn idle(times: &[u32], start: u32, end: u32, cd_ms: u32, charges: u32) -> (u32, bool) {
-    let mut pending = std::collections::VecDeque::<u32>::new();
-    let mut idle = 0;
-    let mut last = 0;
-    for &t in times
-        .iter()
-        .filter(|&&t| t <= end)
-        .chain(std::iter::once(&end))
-    {
-        let ready = if pending.len() >= charges as usize {
-            pending[0]
-        } else {
-            last
-        };
-        idle += t.saturating_sub(start.max(last).max(ready));
-        while pending.front().is_some_and(|&v| v <= t) {
-            pending.pop_front();
-        }
-        if t == end {
-            break;
-        }
-        if pending.len() >= charges as usize {
-            pending.pop_front();
-        }
-        pending.push_back(pending.back().copied().unwrap_or(t).saturating_add(cd_ms));
-        last = t;
-    }
-    (idle, pending.len() < charges as usize)
+    cooldown::CooldownTimeline::from_uses(cd_ms, charges, times).idle_ms(start, end)
 }
 const CAST_DEDUP_WINDOW_MS: u32 = 250;
 
@@ -338,10 +335,15 @@ fn attempt_for_spell<'a>(
     let immune = matches!(result, Some(KickResult::Immune));
     let precognition =
         near().any(|e| e.dst == k.dst && e.id == 377362 && e.apply() && e.at.abs_diff(k.at) <= 100);
-    let mut reason = if let Some(i) = hit {
-        format!("Interrupted {}.", i.extra)
+    let (mut reason, outcome) = if let Some(i) = hit {
+        (
+            format!("Interrupted {}.", i.extra),
+            KickOutcome::Interrupted {
+                spell: i.extra.clone(),
+            },
+        )
     } else if immune {
-        "Immune.".into()
+        ("Immune.".into(), KickOutcome::Immune)
     } else if near().any(|e| {
         if e.kind != EventKind::SpellInterrupt || e.dst != k.dst || e.at > k.at {
             return false;
@@ -352,7 +354,10 @@ fn attempt_for_spell<'a>(
                 .get(&kicker)
                 .is_some_and(|p| s.players.get(&s.me).is_some_and(|me| p.team == me.team))
     }) {
-        "A teammate kicked first.".into()
+        (
+            "A teammate kicked first.".into(),
+            KickOutcome::TeammateFirst,
+        )
     } else if let Some(start) =
         open.filter(|e| k.at - e.at <= 3000 && penance.is_none_or(|p| p.at < e.at))
     {
@@ -369,20 +374,32 @@ fn attempt_for_spell<'a>(
                 "Wait for a committed cast bar before pressing {}; a stopped cast may be movement or a fake.",
                 k.name
             ));
-            format!(
-                "Kicked after a stopped {} cast ({} ms after start).",
-                start.name,
-                k.at - start.at
+            let after_ms = k.at - start.at;
+            (
+                format!(
+                    "Kicked after a stopped {} cast ({after_ms} ms after start).",
+                    start.name
+                ),
+                KickOutcome::StoppedCast {
+                    spell: start.name.clone(),
+                    after_ms: Some(after_ms),
+                },
             )
         } else {
             tip = Some(format!(
                 "Check in game whether {} can be interrupted before spending {} on it again.",
                 start.name, k.name
             ));
-            format!(
-                "{} started {} ms before the kick. No interrupt was logged.",
-                start.name,
-                k.at - start.at
+            let after_ms = k.at - start.at;
+            (
+                format!(
+                    "{} started {after_ms} ms before the kick. No interrupt was logged.",
+                    start.name
+                ),
+                KickOutcome::CastActiveNoInterrupt {
+                    spell: start.name.clone(),
+                    after_ms,
+                },
             )
         }
     } else if let Some(start) = stopped {
@@ -390,22 +407,29 @@ fn attempt_for_spell<'a>(
             "Wait for a committed cast bar before pressing {}; a stopped cast may be movement or a fake.",
             k.name
         ));
-        format!("Kicked after a stopped {} cast.", start.name)
+        (
+            format!("Kicked after a stopped {} cast.", start.name),
+            KickOutcome::StoppedCast {
+                spell: start.name.clone(),
+                after_ms: None,
+            },
+        )
     } else if let Some(c) = completed {
+        let late_ms = k.at - c.at;
         tip = Some(if actionable(cast_start, c.at) {
             format!(
-                "Press {} earlier on {}. This one came {} ms after the cast finished.",
-                k.name,
-                c.name,
-                k.at - c.at
+                "Press {} earlier on {}. This one came {late_ms} ms after the cast finished.",
+                k.name, c.name
             )
         } else {
             String::new()
         });
-        format!(
-            "The kick was late by {} ms after {} completed.",
-            k.at - c.at,
-            c.name
+        (
+            format!("The kick was late by {late_ms} ms after {} completed.", c.name),
+            KickOutcome::Late {
+                spell: c.name.clone(),
+                late_ms,
+            },
         )
     } else if let Some(c) = penance {
         tip = precognition.then(|| {
@@ -417,23 +441,32 @@ fn attempt_for_spell<'a>(
                 (k.at - c.at) as f64 / 1000.
             )
         });
-        "No interrupt logged after Penance began.".into()
+        (
+            "No interrupt logged after Penance began.".into(),
+            KickOutcome::Penance,
+        )
     } else if precognition {
         tip = Some(format!(
             "Wait for a moving cast bar before {}. {} gained 4 s of kick and control immunity.",
             k.name,
             actor(s, k.dst).label()
         ));
-        "No interrupt logged.".into()
+        ("No interrupt logged.".into(), KickOutcome::NoInterrupt)
     } else if !s.events.iter().any(|e| {
         e.src == k.dst
             && e.at <= k.at
             && k.at - e.at < 5000
             && (e.kind == EventKind::SpellCastStart || e.cast())
     }) {
-        "No cast recorded in the prior 5 s.".into()
+        (
+            "No cast recorded in the prior 5 s.".into(),
+            KickOutcome::NoRecentCast,
+        )
     } else {
-        "No interrupt logged. Cause unknown.".into()
+        (
+            "No interrupt logged. Cause unknown.".into(),
+            KickOutcome::Unknown,
+        )
     };
     if precognition {
         reason.push_str(" The target gained Precognition.")
@@ -446,6 +479,7 @@ fn attempt_for_spell<'a>(
             landed: hit.is_some(),
             precognition,
             reason,
+            outcome: Some(outcome),
         },
         tip,
     )
@@ -671,7 +705,7 @@ pub(super) fn run(s: &mut Segment) {
     let (kicks, kick_tips): (Vec<_>, Vec<_>) = kick_entries.into_iter().unzip();
     s.r.kicks = kicks;
     s.r.possible.sort_by_key(|p| p.at_ms);
-    s.r.death_findings = death::review(s);
+    s.r.death_findings = death::review(s, &ledger);
     s.r.slips = slips::detect(s, &ledger, start, end, &s.r.death_findings);
     if let Some(at) = &s.own_death {
         // A cooldown expiring does not establish that it could help or be pressed.
@@ -743,6 +777,9 @@ pub(super) fn run(s: &mut Segment) {
                 fact: sl.fact.clone(),
                 confidence: sl.confidence.clone(),
                 tip: sl.tip.clone(),
+                kind: Some(FindingKind::Slip {
+                    rule: sl.rule.clone(),
+                }),
             });
         }
         s.r.findings.truncate(3);
@@ -761,13 +798,14 @@ const MIN_UNUSED_MS: u32 = 60_000;
 pub(crate) const MEDALLION_FOLLOWUP_MS: u32 = 6_000;
 fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
     let mut rows = vec![];
-    let mut add = |at_ms, fact, tip, confidence: &str| {
+    let mut add = |at_ms, fact, tip, confidence: &str, kind: FindingKind| {
         rows.push(Finding {
             at_ms,
             fact,
             tip,
             confidence: confidence.into(),
             round: 1,
+            kind: Some(kind),
         })
     };
     if let Some((k, tip)) = r
@@ -776,10 +814,11 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
         .zip(tips)
         .filter_map(|(k, t)| Some((k, t.as_ref()?)))
         .min_by_key(|(k, _)| {
+            let outcome = k.resolved_outcome();
             (
                 !k.precognition,
-                !k.reason.contains("late by"),
-                !k.reason.contains("started"),
+                !matches!(outcome, KickOutcome::Late { .. }),
+                !matches!(outcome, KickOutcome::CastActiveNoInterrupt { .. }),
             )
         })
     {
@@ -788,6 +827,9 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             format!("You used {} on {}. {}", k.spell, k.target.label(), k.reason),
             tip.clone(),
             "Medium",
+            FindingKind::KickMiss {
+                spell: k.spell.clone(),
+            },
         );
     }
     if let Some(d) = &r.death
@@ -824,6 +866,10 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             ),
             tip,
             "Medium",
+            FindingKind::DeathRecap {
+                source: source.clone(),
+                damage: n,
+            },
         );
     }
     if r.complete
@@ -850,6 +896,11 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
                 c.spell
             ),
             "High",
+            FindingKind::UnusedCooldown {
+                spell_id: c.id,
+                spell: c.spell.clone(),
+                seconds,
+            },
         );
     }
     let landed = r.kicks.iter().filter(|k| k.landed).count();
@@ -874,7 +925,10 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             let spells = r
                 .kicks
                 .iter()
-                .filter_map(|k| k.reason.strip_prefix("Interrupted ")?.split('.').next())
+                .filter_map(|k| match k.resolved_outcome() {
+                    KickOutcome::Interrupted { spell } if !spell.is_empty() => Some(spell),
+                    _ => None,
+                })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>()
@@ -890,6 +944,10 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
             format!("{landed} of {} kicks interrupted a cast.", r.kicks.len()),
             tip,
             "High",
+            FindingKind::KickSummary {
+                landed,
+                total: r.kicks.len(),
+            },
         );
     }
     if let Some(t) = r.trinkets.iter().find(|t| !t.removed.is_empty()) {
@@ -905,11 +963,13 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
                     (c.at_ms - t.at_ms) as f64 / 1000.
                 )
             });
+        let followup_cc = !tip.is_empty();
         add(
             t.at_ms,
             format!("{removed} ended at Medallion use."),
             tip,
             "High",
+            FindingKind::TrinketUse { followup_cc },
         );
     }
     rows

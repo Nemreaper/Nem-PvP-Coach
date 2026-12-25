@@ -214,7 +214,7 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         .last()
         .and_then(|m| m.rounds.last())
         .map(|r| (r.own.id != 0, r.date.clone()));
-    let status = app.logger_status.clone();
+    let status = app.logger.status.clone();
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -229,6 +229,7 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         ui.add_space(6.0);
 
         let path_text = app
+            .logger
             .addons_dir
             .as_ref()
             .map_or_else(|| "WoW AddOns folder not found".into(), |p| p.display().to_string());
@@ -272,8 +273,8 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
             }
         });
 
-        if app.logger_just_installed
-            && matches!(app.logger_status, AddonStatus::Installed { .. })
+        if app.logger.just_installed
+            && matches!(app.logger.status, AddonStatus::Installed { .. })
         {
             ui.label(
                 RichText::new("Installed. Type /reload if WoW is already open.")
@@ -281,16 +282,13 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
                     .color(WIN),
             );
         }
-        if let Some(err) = &app.logger_error {
+        if let Some(err) = &app.logger.error {
             wrapped(ui, err, body(12.5), LOSS_TXT);
         }
 
         divider(ui);
 
-        let is_installed = matches!(
-            app.logger_status,
-            AddonStatus::Installed { .. } | AddonStatus::UpdateAvailable { .. }
-        );
+        let is_installed = app.logger.is_installed();
         let section_label = if is_installed {
             "Modes to log & import"
         } else {
@@ -299,7 +297,7 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         ui.label(RichText::new(section_label).font(semi(12.5)).color(INK2));
         ui.add_space(2.0);
 
-        let mut modes = app.log_modes;
+        let mut modes = app.logger.log_modes;
         let mut changed = false;
         let col_w = ((ui.available_width() - 10.0) / 2.0).max(160.0);
         egui::Grid::new("pvp_mode_toggles")
@@ -486,53 +484,4 @@ fn data(app: &mut App, ui: &mut Ui) {
                 }
             });
     });
-}
-
-impl App {
-    /// Engine warnings in plain words.
-    pub fn notes(&self) -> Vec<String> {
-        let mut out = vec![];
-        for w in &self.report.warnings {
-            let s = if w.contains("COMBATANT_INFO") {
-                let what = w.split(" lacks").next().unwrap_or("");
-                format!(
-                    "{}: your spec is missing from this log. Turn on Advanced Combat Logging in the game options under Network.",
-                    pretty_when(what)
-                )
-            } else if w.contains("unsupported build") {
-                let what = w.split(" uses").next().unwrap_or("");
-                format!(
-                    "{}: recorded on a game version this coach does not know yet. Cooldown estimates and possible kicks are off for it.",
-                    pretty_when(what)
-                )
-            } else if w.contains("shown with older rules") {
-                w.replace(
-                    "older rounds are shown with older rules and need source logs to recompute.",
-                    "older results are shown with older rules until their log files are read again.",
-                )
-            } else if w.contains("older rounds need source logs") {
-                w.replace(
-                    "older rounds need source logs to recompute.",
-                    "older results need their log files to be read again with the current rules.",
-                )
-            } else {
-                w.clone()
-            };
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-        out
-    }
-}
-
-fn pretty_when(s: &str) -> String {
-    let mut parts = s.splitn(3, ' ');
-    let (d, t, rest) = (
-        parts.next().unwrap_or(""),
-        parts.next().unwrap_or(""),
-        parts.next().unwrap_or(""),
-    );
-    let (day, _, time) = date_parts(&format!("{d} {t}"));
-    format!("{day} {time} · {rest}")
 }

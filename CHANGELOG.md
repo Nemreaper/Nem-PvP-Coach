@@ -2,6 +2,16 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [0.9.4] - 2026-12-24
+
+### Architecture & Engine Refactor
+- Unified round replay snapshots and match-slice verification inside `engine::replay`, removing the duplicate desktop parser and validator.
+- Replaced fragile prose string parsing with typed `KickOutcome`, `FindingKind`, `RoundMistake`, and `ReportWarning` structures while preserving legacy v5/v6 SQLite fallback, calibration verdict matching, and CLI JSON wire compatibility.
+- Consolidated serial-recharge cooldown simulation into `engine::cooldown::CooldownTimeline`, standardized `Bracket` enum serialization with tolerant fallback, deduplicated record aggregation, and routed death-review distance queries through the indexed round ledger.
+- Extracted local atomic persistence and `.bad` corrupt-file recovery into `window::storage` and unified combat-log discovery under `engine::list_combat_logs`.
+- Decomposed desktop application state into focused coordinators (`TimelineLoader`, `ExportCoordinator`, `LoggerState`, `ViewCaches`), moved export source-log availability probes off the UI render thread, slimmed `shell.rs` to window chrome, and organized cross-view UI tests by domain.
+- Added end-to-end CLI JSON wire-contract verification tests.
+
 ## [0.9.3] - 2026-12-24
 
 ### Coaching Accuracy & Review (`RULE_VERSION = 6`, `DATA_REVISION = 5`)

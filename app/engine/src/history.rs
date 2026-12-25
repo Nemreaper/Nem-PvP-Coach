@@ -158,7 +158,12 @@ impl HistoryCache {
         }
         let mut report = assemble_report(rows, self.skipped, older_shown, self.hidden_ids.len() as i64);
         report.files = files;
-        report.warnings.extend(extra_warnings.iter().cloned());
+        for w in extra_warnings {
+            report.warnings.push(w.clone());
+            report
+                .typed_warnings
+                .push(ReportWarning::SourceError { message: w.clone() });
+        }
         report
     }
 
@@ -166,23 +171,64 @@ impl HistoryCache {
         self.rows.is_empty()
     }
 }
-fn list(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            list(&entry.path(), files)?;
-        } else if ty.is_file() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if (name.starts_with("wowcombatlog") || name.starts_with("archive-wowcombatlog"))
-                && name.ends_with(".txt")
+/// Canonical maximum subdirectory recursion depth when discovering WoW combat logs.
+/// Matches `window` safety cap while still reaching deeply nested `Logs` directories (up to 4 levels).
+pub const MAX_COMBAT_LOG_DEPTH: usize = 4;
+
+/// Metadata for a discovered WoW combat log file (`WoWCombatLog*.txt` / `Archive-WoWCombatLog*.txt`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombatLogFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified_secs: u64,
+}
+
+/// True when `name` matches a World of Warcraft combat log filename.
+pub fn is_combat_log_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("wowcombatlog") || lower.starts_with("archive-wowcombatlog"))
+        && lower.ends_with(".txt")
+}
+
+/// Canonical combat-log directory lister shared by `engine` and `window`.
+/// Walks up to `MAX_COMBAT_LOG_DEPTH` subdirectory levels, queries live file metadata
+/// (`fs::metadata` rather than `DirEntry::metadata` so Windows reports live sizes while WoW
+/// still has the file open), and returns entries sorted by path.
+pub fn list_combat_logs(dir: &Path) -> Result<Vec<CombatLogFile>> {
+    fn walk(dir: &Path, out: &mut Vec<CombatLogFile>, depth: usize) -> Result<()> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if depth == 0 => return Err(e.into()),
+            Err(_) => return Ok(()),
+        };
+        for entry in rd.flatten() {
+            let Ok(ty) = entry.file_type() else { continue };
+            if ty.is_dir() && depth < MAX_COMBAT_LOG_DEPTH {
+                walk(&entry.path(), out, depth + 1)?;
+            } else if ty.is_file()
+                && is_combat_log_name(&entry.file_name().to_string_lossy())
+                && let Ok(md) = std::fs::metadata(entry.path())
             {
-                files.push(entry.path())
+                let modified_secs = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                out.push(CombatLogFile {
+                    path: entry.path(),
+                    size: md.len(),
+                    modified_secs,
+                });
             }
         }
+        Ok(())
     }
-    Ok(())
+    let mut files = Vec::new();
+    walk(dir, &mut files, 0)?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
 }
+
 fn connect(db: &Path) -> Result<Connection> {
     let c = Connection::open(db)?;
     c.execute_batch("CREATE TABLE IF NOT EXISTS rounds(id TEXT,version INTEGER,quality INTEGER,data TEXT,PRIMARY KEY(id,version))")?;
@@ -193,8 +239,11 @@ fn import_into(c: &mut Connection, root: &Path) -> Result<ImportSummary> {
     let mut warnings = vec![];
     if root.is_file() {
         files.push(root.to_path_buf())
-    } else if let Err(e) = list(root, &mut files) {
-        warnings.push(e.to_string())
+    } else {
+        match list_combat_logs(root) {
+            Ok(listed) => files.extend(listed.into_iter().map(|f| f.path)),
+            Err(e) => warnings.push(e.to_string()),
+        }
     }
     files.sort();
     let tx = c.transaction()?;
@@ -238,7 +287,12 @@ pub fn import(logs: impl AsRef<Path>, db: impl AsRef<Path>) -> Result<Report> {
     let summary = import_into(&mut c, logs.as_ref())?;
     let mut report = read(&c)?;
     report.files = summary.files;
-    report.warnings.extend(summary.warnings);
+    for w in summary.warnings {
+        report
+            .typed_warnings
+            .push(ReportWarning::SourceError { message: w.clone() });
+        report.warnings.push(w);
+    }
     Ok(report)
 }
 /// Load previously imported matches without accessing the log files.
@@ -259,7 +313,7 @@ fn assemble_report(mut rows: Vec<Stored>, skipped: usize, older_shown: usize, hi
     for s in rows {
         let mut r = s.round;
         crate::analyze::mark_situational(&mut r);
-        let join = r.bracket == "Shuffle"
+        let join = r.bracket.is_shuffle()
             && s.roster != 0
             && s.roster == previous.0
             && s.start.saturating_sub(previous.1) < 300000
@@ -286,7 +340,7 @@ fn assemble_report(mut rows: Vec<Stored>, skipped: usize, older_shown: usize, hi
     }
     for m in &mut matches {
         let first = &m.rounds[0];
-        if m.bracket == "Shuffle" {
+        if m.bracket.is_shuffle() {
             let all_recorded = m.rounds.len() == 6 && m.rounds.last().is_some_and(|r| r.has_end);
             let all_decided = m
                 .rounds
@@ -327,29 +381,40 @@ fn assemble_report(mut rows: Vec<Stored>, skipped: usize, older_shown: usize, hi
             }
         }
         m.findings.sort_by_key(|f| {
-            (
-                m.rounds[f.round - 1]
-                    .death_findings
+            let round = &m.rounds[f.round - 1];
+            let death_rank = round
+                .death_findings
+                .iter()
+                .find(|d| d.actor.side == Side::Owner && d.finding.fact == f.fact)
+                .map_or(3, |d| d.rule as u8);
+            let kind = f.resolved_kind(round);
+            let is_precog = matches!(kind, FindingKind::KickMiss { .. })
+                && round
+                    .kicks
                     .iter()
-                    .find(|d| d.actor.side == Side::Owner && d.finding.fact == f.fact)
-                    .map_or(3, |d| d.rule as u8),
-                !f.fact.contains("Precognition"),
-                !f.fact.contains("damage"),
-                !f.fact.starts_with("No "),
-            )
+                    .any(|k| !k.landed && k.at_ms == f.at_ms && k.precognition);
+            let is_damage = matches!(kind, FindingKind::DeathRecap { .. });
+            let is_unused = matches!(kind, FindingKind::UnusedCooldown { .. });
+            (death_rank, !is_precog, !is_damage, !is_unused)
         });
         m.findings.truncate(3);
     }
     let records = records(&matches);
     let mut warnings = vec![];
+    let mut typed_warnings = vec![];
     if skipped > 0 {
         let word = if skipped == 1 { "row" } else { "rows" };
         warnings.push(format!("Skipped {skipped} unreadable database {word}."));
+        typed_warnings.push(ReportWarning::SkippedRows { count: skipped });
     }
     let verified_list = VERIFIED_BUILDS.join(", ");
     for r in matches.iter().flat_map(|m| &m.rounds) {
         if r.own.id == 0 {
             warnings.push(format!("{} {} lacks local COMBATANT_INFO or player identity. Check advanced combat logging.",r.date,r.map));
+            typed_warnings.push(ReportWarning::MissingCombatantInfo {
+                date: r.date.clone(),
+                map: r.map.clone(),
+            });
         }
         let mut disabled = vec![];
         if !is_verified_build(&r.replay.build) {
@@ -372,27 +437,40 @@ fn assemble_report(mut rows: Vec<Stored>, skipped: usize, older_shown: usize, hi
                 r.map,
                 disabled.join(". ")
             ));
+            typed_warnings.push(ReportWarning::UnsupportedBuild {
+                date: r.date.clone(),
+                map: r.map.clone(),
+                build: build.to_string(),
+            });
         }
     }
+    let older_hidden_rounds = usize::try_from(hidden).unwrap_or(0);
     if older_shown > 0 {
         warnings.push(format!(
             "{older_shown} older rounds are shown with older rules and need source logs to recompute."
         ));
+        typed_warnings.push(ReportWarning::OlderRulesShown { count: older_shown });
     }
-    if hidden > 0 {
+    if older_hidden_rounds > 0 {
         warnings.push(format!(
-            "{hidden} older rounds need source logs to recompute."
+            "{older_hidden_rounds} older rounds need source logs to recompute."
         ));
+        typed_warnings.push(ReportWarning::OlderRulesHidden {
+            count: older_hidden_rounds,
+        });
     }
     Report {
         matches,
         records,
         warnings,
+        typed_warnings,
+        older_shown_rounds: older_shown,
+        older_hidden_rounds,
         ..Default::default()
     }
 }
 impl Score {
-    fn add(&mut self, o: Outcome) {
+    pub(crate) fn add(&mut self, o: Outcome) {
         match o {
             Outcome::Win => self.wins += 1,
             Outcome::Loss => self.losses += 1,
@@ -445,7 +523,7 @@ pub fn records<M: Borrow<Match>>(matches: &[M]) -> Records {
                 Outcome::Unknown
             };
             a.overall.add(o);
-            add_map_score(&mut a.bracket, &r.bracket, o);
+            add_map_score(&mut a.bracket, r.bracket.as_str(), o);
             add_map_score(&mut a.map, &r.map, o);
             let own_label = r.own.label();
             add_map_score(&mut a.own_spec, &own_label, o);

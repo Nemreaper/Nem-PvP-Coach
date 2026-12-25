@@ -131,15 +131,11 @@ fn rows(r: &Round, mistakes: &[Mistake]) -> [Vec<Marker>; 3] {
             format!(
                 "{} interrupted {} ({})",
                 clock(k.at_ms),
-                kicked_spell(&k.reason),
+                kicked_spell(k),
                 short_label(&k.target)
             )
         } else {
-            format!(
-                "{} {}",
-                clock(k.at_ms),
-                kick_short(&k.reason, k.precognition)
-            )
+            format!("{} {}", clock(k.at_ms), kick_short(k))
         };
         kicks.push(Marker {
             at_ms: k.at_ms,
@@ -534,6 +530,13 @@ mod tests {
             landed,
             reason: "Interrupted Fear.".into(),
             precognition: false,
+            outcome: if landed {
+                Some(engine::KickOutcome::Interrupted {
+                    spell: "Fear".into(),
+                })
+            } else {
+                Some(engine::KickOutcome::NoInterrupt)
+            },
         };
         let r = Round {
             duration_ms: 90_000,
@@ -544,6 +547,7 @@ mod tests {
                 fact: "1 of 2 kicks interrupted a cast.".into(),
                 confidence: "High".into(),
                 tip: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -577,6 +581,7 @@ mod tests {
                 fact: "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.".into(),
                 confidence: "Medium".into(),
                 tip: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -641,6 +646,7 @@ mod tests {
                     fact: "Pain Suppression was estimated ready for you when you died after Aimed Shot.".into(),
                     tip: "Check whether Pain Suppression could have covered the final Aimed Shot hit.".into(),
                     confidence: "High".into(),
+                    ..Default::default()
                 },
             }],
             findings: vec![engine::Finding {
@@ -649,6 +655,7 @@ mod tests {
                 fact: "Marksmanship Hunter · Aimed Shot dealt 250000 effective damage in the last five seconds. Absorbed damage and overkill are excluded.".into(),
                 confidence: "Medium".into(),
                 tip: String::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };

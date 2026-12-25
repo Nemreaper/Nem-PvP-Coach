@@ -1,17 +1,20 @@
 //! The Review tab: a slim match strip, the mistake feed on the left, and on the right
 //! the timeline, the selected moment's verdict and what the log says about that second.
 use crate::{
-    app::{App, Page, ReviewTab, TimelineState},
+    app::{App, Page, ReviewTab},
+    coordinators::{SourceAvailability, TimelineState},
     draw::*,
     model::{self, Mistake},
-    snapshot::{Readiness, Row, Verb},
     theme::*,
     util::*,
 };
 use eframe::egui::{
     self, Align2, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use engine::{Match, Outcome, Round};
+use engine::{
+    Match, Outcome, Round,
+    replay::{Readiness, Row, Verb},
+};
 use std::sync::Arc;
 
 const STRIP_H: f32 = 50.0;
@@ -113,7 +116,8 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Rou
         pos2(rect.right() - 24.0 - export_w, y - export_h / 2.0),
         vec2(export_w, export_h),
     );
-    let source_ok = app.source_log_available(m);
+    let source_avail = app.source_log_availability(m);
+    let source_ok = source_avail == SourceAvailability::Available;
     let export_resp = ui
         .interact(export_rect, ui.scope_id().with("export_zip"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -141,12 +145,22 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Rou
         Align2::CENTER_CENTER,
         "Export .zip",
         body(13.0),
-        if source_ok { INK } else { MUTED },
+        match source_avail {
+            SourceAvailability::Available => INK,
+            SourceAvailability::Checking => INK2,
+            SourceAvailability::Missing => MUTED,
+        },
     );
-    let export_tip = if source_ok {
-        "Export this match's combat log as a small .zip for Discord"
-    } else {
-        "Original combat log file is no longer in your WoW Logs folder"
+    let export_tip = match source_avail {
+        SourceAvailability::Available => {
+            "Export this match's combat log as a small .zip for Discord"
+        }
+        SourceAvailability::Checking => {
+            "Checking whether the original combat log is still in your WoW Logs folder…"
+        }
+        SourceAvailability::Missing => {
+            "Original combat log file is no longer in your WoW Logs folder"
+        }
     };
     if export_resp.on_hover_text(export_tip).clicked() {
         app.export_match(Arc::clone(m), ui.ctx().clone());
@@ -279,7 +293,7 @@ fn partial_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match) {
         format!(
             "All 6 rounds recorded, but {undecided} {rword} ended without a death, so there is no lobby result."
         )
-    } else if app.logger_status == crate::logger_addon::AddonStatus::NotInstalled {
+    } else if app.logger.status == crate::logger_addon::AddonStatus::NotInstalled {
         format!(
             "{} of 6 rounds logged, so there is no lobby result. Complete 6-round lobbies record automatically once NemPvPLogger is active.",
             m.rounds.len()
@@ -621,16 +635,12 @@ fn cooldowns_tab(app: &mut App, ui: &mut Ui, r: &Round) {
             }
         }
     });
-    let findings = if !r.all_findings.is_empty() {
-        &r.all_findings
-    } else {
-        &r.findings
-    };
-    let flagged = |spell: &str| {
-        findings
-            .iter()
-            .any(|f| model::unused(&f.fact).is_some_and(|u| u.0 == spell))
-    };
+    let unused_spells: std::collections::BTreeSet<String> = engine::round_mistakes(r, false)
+        .into_iter()
+        .filter(|m| m.rule_slug == "cd.unused")
+        .filter_map(|m| m.spell)
+        .collect();
+    let flagged = |spell: &str| unused_spells.contains(spell);
     let mut rows: Vec<_> = r
         .cooldowns
         .iter()
@@ -755,9 +765,9 @@ fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
     section(ui, &format!("KICKS · {landed} of {} landed", r.kicks.len()));
     for k in &r.kicks {
         let (text, color) = if k.landed {
-            (format!("Interrupted {}", kicked_spell(&k.reason)), WIN)
+            (format!("Interrupted {}", kicked_spell(k)), WIN)
         } else {
-            (kick_short(&k.reason, k.precognition), ORANGE_HI)
+            (kick_short(k), ORANGE_HI)
         };
         let tip = format!("{} on {}\n{}", k.spell, short_label(&k.target), k.reason);
         if event_line(ui, k.at_ms, &text, color, &tip) {
@@ -1293,7 +1303,7 @@ fn casts_card(
     } else {
         curated_cap
     };
-    let (rows, total_near) = t.around_for(at_ms, limit, spell, focus_text);
+    let (rows, total_near) = t.casts_around(at_ms, limit, spell, focus_text);
 
     // Header row with clickable "Key / All" toggle whenever ±3s has more casts than the key subset.
     let (hdr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());

@@ -455,7 +455,7 @@ impl State {
             }
         }
         if let Ok(s) = serde_json::to_string(&self.manifest) {
-            let _ = crate::logger_addon::write_atomic(&self.manifest_path, &s);
+            let _ = crate::storage::write_atomic(&self.manifest_path, &s);
         }
         if !imported_any {
             self.send(Msg::Error(errors.join("\n")));

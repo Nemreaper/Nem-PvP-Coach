@@ -72,27 +72,17 @@ fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: UnitId, at: u32)
     } else {
         1
     };
-    let mut recharges = std::collections::VecDeque::<u32>::new();
+    let mut timeline_events = Vec::new();
     for e in events.iter().filter(|e| e.src == actor && e.cast()) {
         if save.reset != 0 && e.id == save.reset {
-            if e.at >= at.saturating_sub(REACTION) {
-                return false;
-            }
-            recharges.clear();
+            timeline_events.push(cooldown::CooldownEvent::Reset(e.at));
         }
-        if !save.matches_cast(e.id) {
-            continue;
+        if save.matches_cast(e.id) {
+            timeline_events.push(cooldown::CooldownEvent::Use(e.at));
         }
-        if e.at >= at.saturating_sub(REACTION) {
-            return false;
-        }
-        recharges.retain(|t| *t > e.at);
-        if recharges.len() == charges {
-            recharges.pop_front();
-        }
-        recharges.push_back(recharges.back().copied().unwrap_or(e.at).saturating_add(cd));
     }
-    recharges.len() < charges || recharges[0] <= at.saturating_sub(REACTION)
+    cooldown::CooldownTimeline::from_events(cd, charges, timeline_events)
+        .is_ready_with_reaction(at, REACTION)
 }
 
 // Include effects removed during the last reaction interval. Death cleanup can
@@ -113,22 +103,6 @@ fn effects(events: &[Event], at: u32) -> BTreeMap<UnitId, BTreeSet<u32>> {
         result.entry(dst).or_insert_with(BTreeSet::new).insert(id);
     }
     result
-}
-fn distance(events: &[Event], at: u32, actor: UnitId, target: UnitId) -> Option<f32> {
-    let position = |id: UnitId| {
-        events.iter().rev().find_map(|e| {
-            let (x, y) = e.position?;
-            (e.adv_unit == id
-                && e.at <= at
-                && at - e.at <= POSITION_AGE
-                && x.is_finite()
-                && y.is_finite())
-                .then_some((x, y))
-        })
-    };
-    let (a, b) = position(actor)?;
-    let (x, y) = position(target)?;
-    Some((a - x).hypot(b - y))
 }
 
 pub(crate) fn blocked(id: u32, save: &DeathSave) -> bool {
@@ -163,7 +137,7 @@ pub(super) fn is_supported_build(build: &str) -> bool {
 // Some losing teams stop taking actions before every death is recorded.
 // Do not infer a concession from silence alone or from the first casualty.
 fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<UnitId>, events: &[Event]) -> bool {
-    if s.r.bracket == "Shuffle" {
+    if s.r.bracket.is_shuffle() {
         return false;
     }
     let team = s.players[&death.dst].team;
@@ -189,7 +163,7 @@ fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<UnitId>, events: &[Event]
         })
 }
 
-pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
+pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> {
     if !is_supported_build(&s.r.replay.build) || !s.r.complete {
         return vec![];
     }
@@ -200,7 +174,7 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
         if !dead.insert(victim) {
             continue;
         }
-        if s.r.bracket == "Shuffle" && dead.len() > 1 {
+        if s.r.bracket.is_shuffle() && dead.len() > 1 {
             break;
         }
         let events = &s.events[..index];
@@ -281,7 +255,7 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                     victim
                 };
                 let distance_yd = if save.range > 0 {
-                    distance(events, at, actor, target)
+                    ledger.distance_at(actor, target, at, POSITION_AGE)
                 } else {
                     None
                 };
@@ -345,6 +319,10 @@ pub(super) fn review(s: &Segment) -> Vec<DeathFinding> {
                         fact,
                         tip,
                         confidence: confidence.into(),
+                        kind: Some(FindingKind::DeathSave {
+                            rule,
+                            spell: save.name.into(),
+                        }),
                     },
                 });
             }

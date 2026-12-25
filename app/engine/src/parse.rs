@@ -181,6 +181,7 @@ pub(super) struct Segment {
     winner: Option<u32>,
     mmr: Option<[u32; 2]>,
     prep: bool,
+    skip_events: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Stored {
@@ -323,7 +324,7 @@ pub(crate) fn stamp(date: &str) -> Option<i64> {
 /// stopping after `max_fields` fields have been recorded (`usize::MAX` for all fields).
 /// Safe on arbitrary UTF-8 because ASCII `"` (`0x22`) and `,` (`0x2C`) never appear inside multi-byte sequences.
 #[inline]
-fn split_csv_ranges(body: &str, out: &mut Vec<(usize, usize)>, max_fields: usize) {
+pub(crate) fn split_csv_ranges(body: &str, out: &mut Vec<(usize, usize)>, max_fields: usize) {
     out.clear();
     let bytes = body.as_bytes();
     let mut quoted = false;
@@ -346,36 +347,39 @@ fn numbers(s: &str) -> Vec<u32> {
         .filter_map(|v| v.trim_matches(['(', ')']).parse().ok())
         .collect()
 }
-fn owned(flags: &str) -> bool {
+pub(crate) fn owned(flags: &str) -> bool {
     u32::from_str_radix(flags.trim_start_matches("0x"), 16).is_ok_and(|v| v & 0x401 == 0x401)
 }
+
+pub(crate) fn parse_start_fields(body: &str) -> Option<(u32, Bracket)> {
+    let mut f = body.split(',');
+    if f.next()? != "ARENA_MATCH_START" {
+        return None;
+    }
+    let map_id: u32 = f.next()?.parse().ok()?;
+    let _instance_type = f.next()?;
+    let label = f.next()?.trim_matches('"');
+    let bracket = Bracket::from_start_fields(label, f.next())?;
+    Some((map_id, bracket))
+}
+
 impl Segment {
-    fn finish(mut self) -> Stored {
-        #[cfg(test)]
-        if TEST_PANIC_MAP_ID.with(std::cell::Cell::get) == Some(self.r.map_id) {
-            panic!("injected round finish panic for map {}", self.r.map_id);
+    pub(crate) fn new_for_validation(bracket: &Bracket, start: i64) -> Self {
+        Self {
+            start,
+            skip_events: true,
+            r: Round {
+                bracket: bracket.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
-        let mut sorted_players: Vec<(UnitId, &str)> = self
-            .players
-            .keys()
-            .map(|&id| (id, self.guids.resolve(id)))
-            .collect();
-        sorted_players.sort_unstable_by(|a, b| a.1.cmp(b.1));
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        if sorted_players.len() == 6 {
-            for &(_, guid) in &sorted_players {
-                guid.hash(&mut h)
-            }
-        }
-        let roster = if sorted_players.len() == 6 {
-            h.finish()
-        } else {
-            0
-        };
-        let shuffle = self.r.bracket == "Shuffle";
+    }
+
+    pub(crate) fn resolve_metadata(&mut self) {
+        let shuffle = self.r.bracket.is_shuffle();
         if shuffle && let Some((at, _, _)) = &self.death {
             self.r.duration_ms = *at;
-            self.events.retain(|e| e.at <= *at);
         }
         self.r.complete = if shuffle {
             self.death.is_some() || self.prep || self.r.has_end
@@ -386,21 +390,13 @@ impl Segment {
         self.r.reason = "No confirmed winner or local team.".into();
         if let Some(me) = self.players.get(&self.me) {
             self.r.own = spec(me.spec);
-            for &(pid, _) in &sorted_players {
-                let p = &self.players[&pid];
-                if p.team == me.team {
-                    self.r.allies.push(spec(p.spec))
-                } else {
-                    self.r.enemies.push(spec(p.spec))
-                }
-            }
             let mut winner = None;
             if !shuffle && self.winner.is_some() {
                 winner = self.winner;
                 self.r.reason = "Arena match end.".into();
                 self.r.team_mmr = self
                     .mmr
-                    .filter(|_| matches!(self.r.bracket.as_str(), "3v3" | "2v2"))
+                    .filter(|_| self.r.bracket.is_rated_arena())
                     .map(|mut a| {
                         if me.team == 1 {
                             a.swap(0, 1)
@@ -421,16 +417,59 @@ impl Segment {
                 Some(0 | 1) => Outcome::Loss,
                 _ => Outcome::Unknown,
             };
-            if shuffle {
-                self.own_death = self.own_death.filter(|at| *at <= self.r.duration_ms);
-            }
-            analyze::run(&mut self);
         } else {
             self.r.complete = false;
             self.r.own = spec(0);
             self.r.reason =
                 "Missing local COMBATANT_INFO or player identity. Check advanced combat logging."
                     .into();
+        }
+    }
+
+    fn finish(mut self) -> Stored {
+        #[cfg(test)]
+        if TEST_PANIC_MAP_ID.with(std::cell::Cell::get) == Some(self.r.map_id) {
+            panic!("injected round finish panic for map {}", self.r.map_id);
+        }
+        let sorted_player_ids: Vec<UnitId> = {
+            let mut sorted_players: Vec<(UnitId, &str)> = self
+                .players
+                .keys()
+                .map(|&id| (id, self.guids.resolve(id)))
+                .collect();
+            sorted_players.sort_unstable_by(|a, b| a.1.cmp(b.1));
+            sorted_players.into_iter().map(|(id, _)| id).collect()
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if sorted_player_ids.len() == 6 {
+            for &pid in &sorted_player_ids {
+                self.guids.resolve(pid).hash(&mut h)
+            }
+        }
+        let roster = if sorted_player_ids.len() == 6 {
+            h.finish()
+        } else {
+            0
+        };
+        let shuffle = self.r.bracket.is_shuffle();
+        if shuffle && let Some((at, _, _)) = &self.death {
+            self.events.retain(|e| e.at <= *at);
+        }
+        self.resolve_metadata();
+        if let Some(me) = self.players.get(&self.me) {
+            let my_team = me.team;
+            for &pid in &sorted_player_ids {
+                let p = &self.players[&pid];
+                if p.team == my_team {
+                    self.r.allies.push(spec(p.spec))
+                } else {
+                    self.r.enemies.push(spec(p.spec))
+                }
+            }
+            if shuffle {
+                self.own_death = self.own_death.filter(|at| *at <= self.r.duration_ms);
+            }
+            analyze::run(&mut self);
         }
         Stored {
             round: self.r,
@@ -443,7 +482,7 @@ impl Segment {
         let mut ranges = Vec::with_capacity(48);
         self.line_with(date, body, end, &mut ranges);
     }
-    fn line_with(&mut self, date: &str, body: &str, end: u64, ranges: &mut Vec<(usize, usize)>) {
+    pub(crate) fn line_with(&mut self, date: &str, body: &str, end: u64, ranges: &mut Vec<(usize, usize)>) {
         let raw_kind = if !body.starts_with('"') {
             Some(body.split_once(',').map_or(body, |(k, _)| k))
         } else {
@@ -459,7 +498,7 @@ impl Segment {
         else {
             return;
         };
-        let shuffle_post_death = self.r.bracket == "Shuffle"
+        let shuffle_post_death = self.r.bracket.is_shuffle()
             && self.death.is_some_and(|(death_at, _, _)| at > death_at);
         let is_absorbed = raw_kind == Some("SPELL_ABSORBED");
         // Fast path: in Shuffle after the deciding death, only ARENA_MATCH_END, Arena Prep
@@ -476,7 +515,13 @@ impl Segment {
         split_csv_ranges(
             body,
             ranges,
-            if is_absorbed || shuffle_post_death {
+            if self.skip_events {
+                if raw_kind == Some("COMBATANT_INFO") {
+                    26
+                } else {
+                    10
+                }
+            } else if is_absorbed || shuffle_post_death {
                 10
             } else {
                 usize::MAX
@@ -490,7 +535,7 @@ impl Segment {
         self.r.replay.end = end;
         if kind_str == "ARENA_MATCH_END" {
             self.r.has_end = true;
-            if self.r.bracket != "Shuffle" {
+            if !self.r.bracket.is_shuffle() {
                 self.winner = get(1).parse().ok();
                 self.r.duration_ms = get(2)
                     .parse::<u32>()
@@ -528,6 +573,18 @@ impl Segment {
             let (Ok(team @ 0..=1), Ok(spec)) = (get(2).parse::<u32>(), get(25).parse()) else {
                 return;
             };
+            let pid = self.guids.intern(get(1));
+            if self.skip_events {
+                self.players.insert(
+                    pid,
+                    Player {
+                        team,
+                        spec,
+                        ..Default::default()
+                    },
+                );
+                return;
+            }
             let (tree, pvp) = body
                 .split_once('[')
                 .and_then(|(_, x)| x.split_once("],"))
@@ -554,7 +611,6 @@ impl Segment {
                         .collect()
                 })
                 .unwrap_or_default();
-            let pid = self.guids.intern(get(1));
             self.players.insert(
                 pid,
                 Player {
@@ -591,7 +647,7 @@ impl Segment {
         };
         if kind == EventKind::SpellAuraApplied
             && id == 32727
-            && self.r.bracket == "Shuffle"
+            && self.r.bracket.is_shuffle()
             && at > 1000
         {
             self.prep = true;
@@ -609,6 +665,9 @@ impl Segment {
                 self.own_death.get_or_insert(at);
             }
             self.death.get_or_insert((at, dead_uid, id));
+        }
+        if self.skip_events {
+            return;
         }
         let base = if swing { 9 } else { 12 };
         if kind_str == "SPELL_SUMMON"
@@ -942,30 +1001,13 @@ fn parse_reader_each_from<R: BufRead>(
             resume_offset = begin;
             resume_build = build.clone();
             let Some(start) = stamp(date) else { return };
-            let mut f = body.split(',');
-            let Ok(map_id) = f.nth(1).unwrap_or("").parse() else {
+            let Some((map_id, bracket)) = parse_start_fields(body) else {
                 return;
-            };
-            let label = f.nth(1).unwrap_or("").trim_matches('"');
-            let bracket = match label {
-                "Rated Solo Shuffle" | "Solo Shuffle" => "Shuffle",
-                "3v3" | "2v2" if f.next() != Some("0") => label,
-                "Skirmish" | "2v2" | "3v3" | "Arena Skirmish" => "Skirmish",
-                "Battleground Blitz" | "Rated Battleground Blitz" | "Blitz" => "Blitz",
-                "Rated Battleground" | "Rated Battlegrounds" | "Rated BG" | "RBG" => "RBG",
-                "Unrated Battleground"
-                | "Unrated Battlegrounds"
-                | "Unrated BG"
-                | "Battleground"
-                | "Random Battleground"
-                | "Epic Battleground"
-                | "BG" => "Unrated BG",
-                _ => return,
             };
             let r = Round {
                 id: format!("{start}-{map_id}-{bracket}"),
                 date: date.into(),
-                bracket: bracket.into(),
+                bracket,
                 map_id,
                 map: DATA
                     .maps

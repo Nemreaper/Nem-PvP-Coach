@@ -1,10 +1,19 @@
 //! Data folder, settings and World of Warcraft folder discovery. No personal paths.
+use crate::storage::JsonFile;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
+
+const SETTINGS_FILE: JsonFile<Settings> =
+    JsonFile::new("settings.json", "settings", "Saved settings", true);
+const CALIBRATION_FILE: JsonFile<CalibrationStore> = JsonFile::new(
+    "calibration.json",
+    "calibration verdicts",
+    "Saved calibration verdicts",
+    false,
+);
 
 fn app_data_base_for(
     os: &str,
@@ -141,18 +150,17 @@ impl Default for LogModes {
 }
 
 impl LogModes {
-    /// Whether matches from the given engine bracket label are currently enabled.
-    pub fn allows_bracket(&self, bracket: &str) -> bool {
-        match bracket {
-            "2v2" | "2v2 Arena" => self.arena_2v2,
-            "3v3" | "3v3 Arena" => self.arena_3v3,
-            "Shuffle" | "Solo Shuffle" | "Rated Solo Shuffle" => self.solo_shuffle,
-            "Skirmish" | "Arena Skirmish" => self.arena_2v2 || self.arena_3v3,
-            "RBG" | "Rated BG" | "Rated Battleground" | "Rated Battlegrounds" => self.rated_bg,
-            "Blitz" | "Battleground Blitz" | "Rated Battleground Blitz" => self.bg_blitz,
-            "Unrated BG" | "Unrated Battleground" | "Unrated Battlegrounds" | "Battleground"
-            | "Random Battleground" | "Epic Battleground" | "BG" => self.unrated_bg,
-            _ => false,
+    /// Whether matches from the given engine bracket are currently enabled.
+    pub fn allows_bracket(&self, bracket: impl AsRef<str>) -> bool {
+        match engine::Bracket::parse(bracket.as_ref()) {
+            engine::Bracket::Arena2v2 => self.arena_2v2,
+            engine::Bracket::Arena3v3 => self.arena_3v3,
+            engine::Bracket::Shuffle => self.solo_shuffle,
+            engine::Bracket::Skirmish => self.arena_2v2 || self.arena_3v3,
+            engine::Bracket::Rbg => self.rated_bg,
+            engine::Bracket::Blitz => self.bg_blitz,
+            engine::Bracket::UnratedBg => self.unrated_bg,
+            engine::Bracket::Other(_) => false,
         }
     }
 }
@@ -172,87 +180,22 @@ pub struct Settings {
 }
 impl Settings {
     /// Load `settings.json`, returning `Ok(Default)` only if the file does not exist.
-    /// Any I/O error or parse error returns `Err` so callers never silently overwrite
-    /// unreadable or corrupt user data with defaults.
     pub fn load(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("settings.json");
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => {
-                return Err(format!(
-                    "Could not read settings.json ({e}). Saving settings is paused to protect existing data."
-                ));
-            }
-        };
-        serde_json::from_slice::<Self>(&bytes).map_err(|e| {
-            format!(
-                "Could not parse settings.json ({e}). Saving settings is paused to protect existing data."
-            )
-        })
+        SETTINGS_FILE.load(dir)
     }
 
-    /// Load `settings.json` at startup.
-    /// - Missing file -> `Ok((Default, None))`.
-    /// - I/O read failure -> `Err(notice)` (caller must block saves until a re-read succeeds).
-    /// - Corrupt JSON -> backs up original bytes to `settings.json.bad`, atomically writes default
-    ///   `settings.json` so subsequent `Settings::update` calls succeed, and returns
-    ///   `Ok((Default, Some(notice)))`; returns `Err(notice)` if backup or default write fails.
+    /// Load `settings.json` at startup with `.bad` backup and I/O-error pause recovery.
     pub fn load_with_notice(dir: &Path) -> Result<(Self, Option<String>), String> {
-        let path = dir.join("settings.json");
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Self::default(), None));
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Could not read settings.json ({e}). Default settings were loaded and saving is paused until settings.json can be read again."
-                ));
-            }
-        };
-        match serde_json::from_slice::<Self>(&bytes) {
-            Ok(settings) => Ok((settings, None)),
-            Err(_) => {
-                let bad_path = dir.join("settings.json.bad");
-                if let Err(e) = crate::logger_addon::write_atomic_bytes(&bad_path, &bytes)
-                    .or_else(|_| fs::write(&bad_path, &bytes))
-                {
-                    return Err(format!(
-                        "Saved settings could not be parsed and backing them up to settings.json.bad failed ({e}). Saving is paused to protect settings.json."
-                    ));
-                }
-                let defaults = Self::default();
-                if let Err(e) = defaults.save(dir) {
-                    return Err(format!(
-                        "Saved settings could not be parsed (backed up to settings.json.bad), and writing default settings.json failed ({e}). Saving is paused."
-                    ));
-                }
-                Ok((
-                    defaults,
-                    Some(
-                        "Saved settings could not be read and were reset to defaults. The original file was backed up to settings.json.bad."
-                            .into(),
-                    ),
-                ))
-            }
-        }
+        SETTINGS_FILE.load_with_notice(dir)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let s = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Could not serialize settings.json: {e}"))?;
-        crate::logger_addon::write_atomic(&dir.join("settings.json"), &s)
-            .map_err(|e| format!("Could not save settings.json: {e}"))
+        SETTINGS_FILE.save(dir, self)
     }
 
     /// Read `settings.json`, apply `f`, and save atomically.
-    /// Aborts without writing if reading or parsing `settings.json` fails.
     pub fn update(dir: &Path, f: impl FnOnce(&mut Self)) -> Result<Self, String> {
-        let mut s = Self::load(dir)?;
-        f(&mut s);
-        s.save(dir)?;
-        Ok(s)
+        SETTINGS_FILE.update(dir, f)
     }
 }
 
@@ -285,61 +228,12 @@ pub struct CalibrationStore {
 
 impl CalibrationStore {
     pub fn load(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("calibration.json");
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => {
-                return Err(format!(
-                    "Could not read calibration.json ({e}). Saving calibration verdicts is paused to protect existing data."
-                ));
-            }
-        };
-        serde_json::from_slice::<Self>(&bytes).map_err(|e| {
-            format!(
-                "Could not parse calibration.json ({e}). Saving calibration verdicts is paused to protect existing data."
-            )
-        })
+        CALIBRATION_FILE.load(dir)
     }
 
-    /// Load `calibration.json` at startup.
-    /// - Missing file -> `Ok((Default, None))`.
-    /// - I/O read failure -> `Err(notice)` (caller must set `read_failed = true` and block saves).
-    /// - Corrupt JSON -> backs up original bytes to `calibration.json.bad` and returns
-    ///   `Ok((Default, Some(notice)))` if backup succeeded, or `Err(notice)` if backup failed.
+    /// Load `calibration.json` at startup with `.bad` backup and I/O-error pause recovery.
     pub fn load_with_notice(dir: &Path) -> Result<(Self, Option<String>), String> {
-        let path = dir.join("calibration.json");
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Self::default(), None));
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Could not read calibration.json ({e}). Saving calibration verdicts is paused until calibration.json can be read again."
-                ));
-            }
-        };
-        match serde_json::from_slice::<Self>(&bytes) {
-            Ok(store) => Ok((store, None)),
-            Err(_) => {
-                let bad_path = dir.join("calibration.json.bad");
-                if let Err(e) = crate::logger_addon::write_atomic_bytes(&bad_path, &bytes)
-                    .or_else(|_| fs::write(&bad_path, &bytes))
-                {
-                    return Err(format!(
-                        "Saved calibration verdicts could not be parsed and backing them up to calibration.json.bad failed ({e}). Saving is paused to protect calibration.json."
-                    ));
-                }
-                Ok((
-                    Self::default(),
-                    Some(
-                        "Saved calibration verdicts could not be read and were reset. The original file was backed up to calibration.json.bad."
-                            .into(),
-                    ),
-                ))
-            }
-        }
+        CALIBRATION_FILE.load_with_notice(dir)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
@@ -349,10 +243,7 @@ impl CalibrationStore {
                     .into(),
             );
         }
-        let s = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Could not serialize calibration.json: {e}"))?;
-        crate::logger_addon::write_atomic(&dir.join("calibration.json"), &s)
-            .map_err(|e| format!("Could not save calibration.json: {e}"))
+        CALIBRATION_FILE.save(dir, self)
     }
 
     pub fn verdict_for(
@@ -439,38 +330,13 @@ impl CalibrationStore {
 }
 
 /// Combat log files the engine reads: `WoWCombatLog*.txt` and `Archive-WoWCombatLog*.txt`,
-/// recursively, as `(path, size, modified seconds)`.
+/// delegated to the canonical `engine::list_combat_logs` lister as `(path, size, modified seconds)`.
 pub fn list_logs(dir: &Path) -> Vec<(PathBuf, u64, u64)> {
-    let mut out = vec![];
-    fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>, depth: usize) {
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let Ok(ty) = e.file_type() else { continue };
-            if ty.is_dir() && depth < 4 {
-                walk(&e.path(), out, depth + 1);
-            } else if ty.is_file()
-                && is_log_name(&e.file_name().to_string_lossy())
-                // Ask the file, not the directory entry: Windows keeps the entry's size stale
-                // while another program (WoW) still has the file open.
-                && let Ok(md) = fs::metadata(e.path())
-            {
-                let modified = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                out.push((e.path(), md.len(), modified));
-            }
-        }
-    }
-    walk(dir, &mut out, 0);
-    out.sort();
-    out
-}
-
-pub fn is_log_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    (n.starts_with("wowcombatlog") || n.starts_with("archive-wowcombatlog")) && n.ends_with(".txt")
+    engine::list_combat_logs(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| (f.path, f.size, f.modified_secs))
+        .collect()
 }
 
 /// Turn a folder the player picked into the Logs folder: accepts the WoW folder,
@@ -665,9 +531,9 @@ mod tests {
     use super::*;
     #[test]
     fn names_and_choices() {
-        assert!(is_log_name("WoWCombatLog-sample-01.txt"));
-        assert!(is_log_name("Archive-WoWCombatLog-sample-01.txt"));
-        assert!(!is_log_name("Client.log"));
+        assert!(engine::is_combat_log_name("WoWCombatLog-sample-01.txt"));
+        assert!(engine::is_combat_log_name("Archive-WoWCombatLog-sample-01.txt"));
+        assert!(!engine::is_combat_log_name("Client.log"));
         let t = std::env::temp_dir().join(format!("mc-paths-{}", std::process::id()));
         let wow = t.join("World of Warcraft");
         fs::create_dir_all(wow.join("_retail_").join("Logs")).unwrap();
@@ -1144,6 +1010,7 @@ mod tests {
 
         // Clear read-only before assertions and cleanup
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let settings_path = unicode_dir.join("settings.json");
             let mut perms = fs::metadata(&settings_path).unwrap().permissions();
@@ -1335,6 +1202,7 @@ mod tests {
         );
 
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut perms = fs::metadata(&cal_path).unwrap().permissions();
             perms.set_readonly(false);
