@@ -773,9 +773,8 @@ mod tests {
         assert!(r.death_findings.iter().all(|d| d.spell_id != 196555));
 
         // Negative: Blur buff aura (212800) already active suppresses Blur D2.
-        let active = run_round(
-            &(log.clone() + &aura_applied(7, 0, 0, 212800, "Blur") + &kill(0, 4)),
-        );
+        let active =
+            run_round(&(log.clone() + &aura_applied(7, 0, 0, 212800, "Blur") + &kill(0, 4)));
         assert!(active.death_findings.iter().all(|d| d.spell_id != 198589));
 
         // Negative: spent Blur suppresses Blur D2 (when Demonic Resilience not taken).
@@ -792,12 +791,8 @@ mod tests {
             (260, "", ""),
         ]);
         // Positive: Darkness D3 fires on ally death within 8 yd.
-        let near = run_round(
-            &(dh.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 5.0, 0.0)
-                + &kill(2, 4)),
-        );
+        let near =
+            run_round(&(dh.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 5.0, 0.0) + &kill(2, 4)));
         assert!(
             near.death_findings
                 .iter()
@@ -814,9 +809,7 @@ mod tests {
         assert!(covered.death_findings.iter().all(|d| d.spell_id != 196718));
 
         // Negative: ally at 15 yd (> 8 yd) suppresses Darkness D3.
-        let far = run_round(
-            &(dh + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 15.0, 0.0) + &kill(2, 4)),
-        );
+        let far = run_round(&(dh + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 15.0, 0.0) + &kill(2, 4)));
         assert!(far.death_findings.iter().all(|d| d.spell_id != 196718));
     }
 
@@ -878,11 +871,7 @@ mod tests {
         );
 
         // Situational Consume Magic never emits an unused finding.
-        assert!(
-            r.findings
-                .iter()
-                .all(|f| !f.fact.contains("Consume Magic"))
-        );
+        assert!(r.findings.iter().all(|f| !f.fact.contains("Consume Magic")));
 
         // Havoc-only Chaos Nova (179057) does NOT appear on Devourer.
         assert!(r.cooldowns.iter().all(|c| c.id != 179057));
@@ -911,12 +900,7 @@ mod tests {
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 204021)
         );
         // Negative: enemy out of 30 yd suppresses Fiery Brand Redirect save.
-        let far = run_round(
-            &(veng
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 1, 45.0, 0.0)
-                + &kill(0, 1)),
-        );
+        let far = run_round(&(veng + &pos(9, 0, 0.0, 0.0) + &pos(9, 1, 45.0, 0.0) + &kill(0, 1)));
         assert!(far.death_findings.iter().all(|d| d.spell_id != 204021));
     }
 }

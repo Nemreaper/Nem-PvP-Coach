@@ -257,9 +257,8 @@ impl Drop for FileCleanupGuard {
 
 fn dos_timestamp_now() -> (u16, u16) {
     let now = chrono::Local::now();
-    let time = ((now.hour() as u16) << 11)
-        | ((now.minute() as u16) << 5)
-        | ((now.second() as u16) / 2);
+    let time =
+        ((now.hour() as u16) << 11) | ((now.minute() as u16) << 5) | ((now.second() as u16) / 2);
     let year = now.year().clamp(1980, 2107) as u16;
     let date = ((year - 1980) << 9) | ((now.month() as u16) << 5) | (now.day() as u16);
     (time, date)
@@ -289,9 +288,8 @@ pub fn write_zip<W: Write>(
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "ZIP entry name exceeds u16")
         })?;
-        let uncompressed_len = u32::try_from(data.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "ZIP entry exceeds 4 GiB")
-        })?;
+        let uncompressed_len = u32::try_from(data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ZIP entry exceeds 4 GiB"))?;
         let local_offset = u32::try_from(offset).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "ZIP archive exceeds 4 GiB")
         })?;
@@ -301,7 +299,10 @@ pub fn write_zip<W: Write>(
         encoder.write_all(data)?;
         let compressed = encoder.finish()?;
         let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "compressed entry exceeds 4 GiB")
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "compressed entry exceeds 4 GiB",
+            )
         })?;
 
         // Local file header (30 bytes + filename).
@@ -333,7 +334,10 @@ pub fn write_zip<W: Write>(
     }
 
     let cd_offset = u32::try_from(offset).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "central directory offset > 4 GiB")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "central directory offset > 4 GiB",
+        )
     })?;
     let mut cd_size: u64 = 0;
 
@@ -364,11 +368,13 @@ pub fn write_zip<W: Write>(
     }
 
     let cd_size_u32 = u32::try_from(cd_size).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "central directory exceeds 4 GiB")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "central directory exceeds 4 GiB",
+        )
     })?;
-    let entry_count = u16::try_from(records.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "too many ZIP entries")
-    })?;
+    let entry_count = u16::try_from(records.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many ZIP entries"))?;
 
     let mut eocd = [0u8; 22];
     eocd[0..4].copy_from_slice(&0x06054b50u32.to_le_bytes());
@@ -415,7 +421,10 @@ fn verify_zip_buffer(zip_bytes: &[u8], expected_entries: u16) -> io::Result<()> 
 
 /// Export one match atomically into `<data_dir>/exports/<slug>.zip` without clobbering
 /// concurrent exports.
-pub fn export_match_to_dir(m: &Match, data_dir: &Path) -> Result<(PathBuf, String, u64), ExportError> {
+pub fn export_match_to_dir(
+    m: &Match,
+    data_dir: &Path,
+) -> Result<(PathBuf, String, u64), ExportError> {
     let slice = extract_match_slice(m)?;
     let meta = build_match_meta(m);
     let meta_json = serde_json::to_vec_pretty(&meta)
@@ -565,11 +574,15 @@ mod tests {
     fn read_and_verify_zip(zip_bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         assert!(zip_bytes.len() >= 22, "archive too short for EOCD");
         let eocd_pos = zip_bytes.len() - 22;
-        assert_eq!(&zip_bytes[eocd_pos..eocd_pos + 4], &0x06054b50u32.to_le_bytes());
+        assert_eq!(
+            &zip_bytes[eocd_pos..eocd_pos + 4],
+            &0x06054b50u32.to_le_bytes()
+        );
         let total_entries =
             u16::from_le_bytes([zip_bytes[eocd_pos + 10], zip_bytes[eocd_pos + 11]]) as usize;
-        let cd_size = u32::from_le_bytes(zip_bytes[eocd_pos + 12..eocd_pos + 16].try_into().unwrap())
-            as usize;
+        let cd_size =
+            u32::from_le_bytes(zip_bytes[eocd_pos + 12..eocd_pos + 16].try_into().unwrap())
+                as usize;
         let cd_offset =
             u32::from_le_bytes(zip_bytes[eocd_pos + 16..eocd_pos + 20].try_into().unwrap())
                 as usize;
@@ -590,8 +603,7 @@ mod tests {
                 u32::from_le_bytes(zip_bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
             let uncomp_len =
                 u32::from_le_bytes(zip_bytes[pos + 24..pos + 28].try_into().unwrap()) as usize;
-            let name_len =
-                u16::from_le_bytes([zip_bytes[pos + 28], zip_bytes[pos + 29]]) as usize;
+            let name_len = u16::from_le_bytes([zip_bytes[pos + 28], zip_bytes[pos + 29]]) as usize;
             let local_off =
                 u32::from_le_bytes(zip_bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
 
@@ -627,7 +639,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mc-export-{tag}-{}-{seq}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mc-export-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -866,7 +879,9 @@ mod tests {
 
     #[test]
     fn explorer_select_arg_handles_verbatim_prefix_and_spaces() {
-        let p = Path::new(r"\\?\C:\Users\Player Name\AppData\Local\NemPvPCoach\exports\2026-12-18_shuffle_hunter_marksmanship.zip");
+        let p = Path::new(
+            r"\\?\C:\Users\Player Name\AppData\Local\NemPvPCoach\exports\2026-12-18_shuffle_hunter_marksmanship.zip",
+        );
         assert_eq!(
             format_explorer_select_arg(p),
             r#"/select,"C:\Users\Player Name\AppData\Local\NemPvPCoach\exports\2026-12-18_shuffle_hunter_marksmanship.zip""#
@@ -1024,7 +1039,9 @@ mod tests {
         assert!(toast.text.ends_with(" KB)"));
         assert!(toast.reveal_path.as_ref().is_some_and(|p| p.is_file()));
         assert!(
-            items.iter().any(|(t, _)| t == "Show in folder" && t.is_ascii()),
+            items
+                .iter()
+                .any(|(t, _)| t == "Show in folder" && t.is_ascii()),
             "missing Show in folder in {items:?}"
         );
 
@@ -1045,7 +1062,8 @@ mod tests {
         assert!(
             warn_items
                 .iter()
-                .any(|(t, _)| t == "Can't export: original WoW combat log file was moved or deleted.")
+                .any(|(t, _)| t
+                    == "Can't export: original WoW combat log file was moved or deleted.")
         );
 
         drop(app);
@@ -1068,7 +1086,11 @@ mod tests {
             shuffle_raw += &(round_start(t, n) + &death(t + 60, n, win));
         }
         shuffle_raw += &line(1170, "ARENA_MATCH_END,0,300,0,0");
-        fs::write(logs.join("WoWCombatLog.txt"), format!("{header}{shuffle_raw}")).unwrap();
+        fs::write(
+            logs.join("WoWCombatLog.txt"),
+            format!("{header}{shuffle_raw}"),
+        )
+        .unwrap();
 
         let report = engine::import(&logs, dir.join("coach.sqlite")).unwrap();
         let m = &report.matches[0];
@@ -1114,7 +1136,10 @@ print('PYTHON_TESTZIP_OK', names)
                 String::from_utf8_lossy(&out.stderr)
             );
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("PYTHON_TESTZIP_OK"), "unexpected stdout: {stdout}");
+            assert!(
+                stdout.contains("PYTHON_TESTZIP_OK"),
+                "unexpected stdout: {stdout}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -1235,10 +1260,19 @@ print('PYTHON_TESTZIP_OK', names)
 
         let payload = b"12/18/2026 17:30:12.528-8  ARENA_MATCH_START,1505,42,3v3,1\r\n".repeat(20);
         let meta = br#"{"date":"2026-12-18"}"#;
-        let entries = [("match.txt", payload.as_slice()), ("match_meta.json", meta.as_slice())];
+        let entries = [
+            ("match.txt", payload.as_slice()),
+            ("match_meta.json", meta.as_slice()),
+        ];
 
         // Fail at 0 bytes, mid-header, mid-payload, mid-central-directory, and on flush.
-        for (limit, fail_flush) in [(0, false), (16, false), (80, false), (200, false), (10_000, true)] {
+        for (limit, fail_flush) in [
+            (0, false),
+            (16, false),
+            (80, false),
+            (200, false),
+            (10_000, true),
+        ] {
             let mut w = StorageFullWriter {
                 limit,
                 written: 0,

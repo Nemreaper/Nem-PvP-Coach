@@ -60,8 +60,16 @@ pub struct Args {
 }
 
 fn parse_args() -> Args {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(iter: I) -> Args
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut a = Args::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = iter.into_iter().map(Into::into);
     while let Some(k) = it.next() {
         let mut v = || it.next().unwrap_or_default();
         match k.as_str() {
@@ -144,5 +152,108 @@ mod tests {
             icon.rgba.chunks_exact(4).any(|px| px[3] > 0),
             "embedded window icon should contain non-zero alpha pixels"
         );
+    }
+
+    #[test]
+    fn parse_args_from_empty_returns_defaults() {
+        let a = parse_args_from(std::iter::empty::<&str>());
+        assert!(a.data_dir.is_none());
+        assert!(a.logs.is_none());
+        assert!(!a.no_detect);
+        assert!(a.shot.is_none());
+        assert!(a.select.is_none());
+        assert!(a.round.is_none());
+        assert!(a.page.is_none());
+        assert!(a.size.is_none());
+        assert!(a.focus.is_none());
+        assert!(a.spec.is_none());
+        assert!(a.zoom.is_none());
+        assert!(a.tab.is_none());
+        assert!(a.trend_tab.is_none());
+        assert!(a.window.is_none());
+        assert!(!a.lobby);
+    }
+
+    #[test]
+    fn parse_args_from_parses_all_valid_flags() {
+        let a = parse_args_from([
+            "--data-dir",
+            "data/dir",
+            "--logs",
+            "wow/Logs",
+            "--no-detect",
+            "--shot",
+            "out/shot.png",
+            "--select",
+            "match-42",
+            "--round",
+            "3",
+            "--page",
+            "review",
+            "--size",
+            "1600x900",
+            "--focus",
+            "2",
+            "--spec",
+            "Marksmanship Hunter",
+            "--zoom",
+            "1.25",
+            "--tab",
+            "deaths",
+            "--trend-tab",
+            "matchups",
+            "--window",
+            "30d",
+            "--lobby",
+        ]);
+        assert_eq!(a.data_dir, Some(std::path::PathBuf::from("data/dir")));
+        assert_eq!(a.logs, Some(std::path::PathBuf::from("wow/Logs")));
+        assert!(a.no_detect);
+        assert_eq!(a.shot, Some(std::path::PathBuf::from("out/shot.png")));
+        assert_eq!(a.select.as_deref(), Some("match-42"));
+        assert_eq!(a.round, Some(3));
+        assert_eq!(a.page.as_deref(), Some("review"));
+        assert_eq!(a.size, Some((1600.0, 900.0)));
+        assert_eq!(a.focus, Some(2));
+        assert_eq!(a.spec.as_deref(), Some("Marksmanship Hunter"));
+        assert_eq!(a.zoom, Some(1.25));
+        assert_eq!(a.tab.as_deref(), Some("deaths"));
+        assert_eq!(a.trend_tab.as_deref(), Some("matchups"));
+        assert_eq!(a.window.as_deref(), Some("30d"));
+        assert!(a.lobby);
+    }
+
+    #[test]
+    fn parse_args_from_handles_invalid_numbers_unknown_flags_and_missing_values() {
+        let a = parse_args_from([
+            "--unknown-flag",
+            "ignored",
+            "--round",
+            "not-a-num",
+            "--focus",
+            "-5",
+            "--zoom",
+            "bad",
+            "--size",
+            "1440xbad",
+            "--page",
+            "trends",
+            "--page",
+            "settings",
+        ]);
+        assert_eq!(a.round, None);
+        assert_eq!(a.focus, None);
+        assert_eq!(a.zoom, None);
+        assert_eq!(a.size, None);
+        assert_eq!(a.page.as_deref(), Some("settings"));
+
+        let missing_size_sep = parse_args_from(["--size", "1440"]);
+        assert_eq!(missing_size_sep.size, None);
+
+        let missing_trailing = parse_args_from(["--round"]);
+        assert_eq!(missing_trailing.round, None);
+
+        let missing_trailing_str = parse_args_from(["--page"]);
+        assert_eq!(missing_trailing_str.page.as_deref(), Some(""));
     }
 }

@@ -301,7 +301,10 @@ fn missed_kick_round_mistake(k: &Kick, tip: String) -> RoundMistake {
             } else {
                 ""
             };
-            let s = format!("{} hit {late_ms} ms after {what} finished{precog}.", k.spell);
+            let s = format!(
+                "{} hit {late_ms} ms after {what} finished{precog}.",
+                k.spell
+            );
             (s.clone(), s)
         }
         _ if k.precognition => (
@@ -355,18 +358,17 @@ fn death_round_mistake(d: &DeathFinding, include_actor: bool) -> RoundMistake {
 }
 
 fn slip_round_mistake(sl: &Slip) -> RoundMistake {
-    let category = if sl.rule.starts_with("ctl.")
-        || sl.rule.starts_with("clr.")
-        || sl.rule.starts_with("cd.")
-    {
-        MistakeCategory::Control
-    } else if sl.rule.starts_with("trk.") {
-        MistakeCategory::Trinket
-    } else if sl.rule.starts_with("sav.") {
-        MistakeCategory::Survival
-    } else {
-        MistakeCategory::Pressure
-    };
+    let category =
+        if sl.rule.starts_with("ctl.") || sl.rule.starts_with("clr.") || sl.rule.starts_with("cd.")
+        {
+            MistakeCategory::Control
+        } else if sl.rule.starts_with("trk.") {
+            MistakeCategory::Trinket
+        } else if sl.rule.starts_with("sav.") {
+            MistakeCategory::Survival
+        } else {
+            MistakeCategory::Pressure
+        };
     let short_tag = match sl.rule.as_str() {
         "ctl.walled" => "WALLED",
         "ctl.wakeup" => "WOKE CC",
@@ -722,7 +724,9 @@ pub fn insights<M: Borrow<Match>>(
                 if e.class == "Unknown" || e.id == 0 {
                     continue;
                 }
-                seen_specs.entry(e.label()).or_insert_with(|| e.class.clone());
+                seen_specs
+                    .entry(e.label())
+                    .or_insert_with(|| e.class.clone());
             }
             for (label, class) in seen_specs {
                 let entry = spec_map.entry(label).or_insert_with(|| SpecAcc {
@@ -756,9 +760,12 @@ pub fn insights<M: Borrow<Match>>(
                 let mut round_kinds: BTreeMap<String, (MistakeImpact, usize, String, u32)> =
                     BTreeMap::new();
                 for x in mistakes {
-                    let e = round_kinds
-                        .entry(x.kind)
-                        .or_insert((x.impact, 0, x.example.clone(), x.at_ms));
+                    let e = round_kinds.entry(x.kind).or_insert((
+                        x.impact,
+                        0,
+                        x.example.clone(),
+                        x.at_ms,
+                    ));
                     if x.impact > e.0 {
                         e.0 = x.impact;
                     }
@@ -1024,8 +1031,7 @@ pub fn insights<M: Borrow<Match>>(
                 {
                     continue;
                 }
-                if parse_timestamp_ms(&m.date)
-                    .is_some_and(|ts| ts >= prior_start && ts < prior_end)
+                if parse_timestamp_ms(&m.date).is_some_and(|ts| ts >= prior_start && ts < prior_end)
                 {
                     for r in &m.rounds {
                         if is_scored_round(r) {
@@ -1051,7 +1057,8 @@ pub fn insights<M: Borrow<Match>>(
                 trend.verdict = Some(compute_verdict(recent_rate, prior_rate));
                 trend.needs_rounds_for_verdict = 0;
             } else {
-                trend.needs_rounds_for_verdict = 10usize.saturating_sub(scored_mistake_counts.len())
+                trend.needs_rounds_for_verdict = 10usize
+                    .saturating_sub(scored_mistake_counts.len())
                     + 10usize.saturating_sub(prior_counts.len());
             }
         }
@@ -1127,11 +1134,7 @@ pub fn insights<M: Borrow<Match>>(
         tempo.most_held_spell = spell_cc_shares
             .into_iter()
             .map(|(spell, (sum, n))| (spell, sum / n as f64, n))
-            .max_by(|a, b| {
-                a.1.total_cmp(&b.1)
-                    .then(a.2.cmp(&b.2))
-                    .then(b.0.cmp(&a.0))
-            })
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)).then(b.0.cmp(&a.0)))
             .map(|(spell, avg, _)| (spell, avg));
     }
     out.tempo = tempo;
@@ -1153,12 +1156,7 @@ mod tests {
         }
     }
 
-    fn mk_round(
-        date: &str,
-        bracket: &str,
-        result: Outcome,
-        enemies: Vec<Spec>,
-    ) -> Round {
+    fn mk_round(date: &str, bracket: &str, result: Outcome, enemies: Vec<Spec>) -> Round {
         Round {
             id: format!("{date}-{bracket}"),
             date: date.into(),
@@ -1233,13 +1231,20 @@ mod tests {
             finding: Finding {
                 round: 1,
                 at_ms: 55_000,
-                fact: "Aspect of the Turtle was estimated ready for you when you died after Envenom.".into(),
+                fact:
+                    "Aspect of the Turtle was estimated ready for you when you died after Envenom."
+                        .into(),
                 confidence: "Medium".into(),
                 tip: "Check Turtle.".into(),
                 ..Default::default()
             },
         });
-        let m1 = mk_match("m1", "12/14/2026 12:00:00.000-8", "Shuffle", vec![r.clone()]);
+        let m1 = mk_match(
+            "m1",
+            "12/14/2026 12:00:00.000-8",
+            "Shuffle",
+            vec![r.clone()],
+        );
         let ins = insights(
             std::slice::from_ref(&m1),
             None,
@@ -1293,7 +1298,10 @@ mod tests {
         }
         let ins10 = insights(&all, None, None, TimeWindow::All, ref_now_ms());
         assert_eq!(ins10.deaths.own_deaths, 2);
-        assert_eq!(ins10.deaths.first_deaths, 1, "second death in 3v3 is not first-blood");
+        assert_eq!(
+            ins10.deaths.first_deaths, 1,
+            "second death in 3v3 is not first-blood"
+        );
         assert_eq!(ins10.deaths.first_death_needs_rounds, 0);
         assert!((ins10.deaths.first_death_pct.unwrap() - 10.0).abs() < 1e-6);
     }
@@ -1328,7 +1336,12 @@ mod tests {
         assert_eq!(one_match.habits.needs_matches, 1);
 
         // Second match with Scatter AND a Critical death finding in both matches -> Critical outranks Opportunity.
-        let mut d_round = mk_round("12/14/2026 13:00:00.000-8", "Shuffle", Outcome::Loss, vec![]);
+        let mut d_round = mk_round(
+            "12/14/2026 13:00:00.000-8",
+            "Shuffle",
+            Outcome::Loss,
+            vec![],
+        );
         d_round.findings.push(scatter.clone());
         d_round.death_findings.push(DeathFinding {
             rule: DeathRule::D1,
@@ -1385,22 +1398,28 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &k)| {
-                    let mut r = mk_round(
-                        "12/14/2026 12:00:00.000-8",
-                        "3v3",
-                        Outcome::Win,
-                        vec![],
-                    );
+                    let mut r = mk_round("12/14/2026 12:00:00.000-8", "3v3", Outcome::Win, vec![]);
                     for j in 0..k {
                         r.findings.push(unused(10_000 + j as u32 * 1000));
                     }
-                    mk_match(&format!("m{i}"), "12/14/2026 12:00:00.000-8", "3v3", vec![r])
+                    mk_match(
+                        &format!("m{i}"),
+                        "12/14/2026 12:00:00.000-8",
+                        "3v3",
+                        vec![r],
+                    )
                 })
                 .collect()
         };
 
         // 4 rounds: below both gates
-        let ins4 = insights(&make_n(&[1, 1, 1, 1]), None, None, TimeWindow::All, ref_now_ms());
+        let ins4 = insights(
+            &make_n(&[1, 1, 1, 1]),
+            None,
+            None,
+            TimeWindow::All,
+            ref_now_ms(),
+        );
         assert!(ins4.trend.overall_rate.is_none());
         assert_eq!(ins4.trend.needs_rounds_for_rate, 1);
         assert!(ins4.trend.verdict.is_none());
@@ -1415,7 +1434,13 @@ mod tests {
         // 20 rounds: prior 10 = 2.0/rd, recent 10 = 1.0/rd -> Improving (-50%)
         let mut improving = vec![2; 10];
         improving.extend([1; 10]);
-        let ins_imp = insights(&make_n(&improving), None, None, TimeWindow::All, ref_now_ms());
+        let ins_imp = insights(
+            &make_n(&improving),
+            None,
+            None,
+            TimeWindow::All,
+            ref_now_ms(),
+        );
         assert_eq!(ins_imp.trend.verdict, Some(TrendVerdict::Improving));
         assert!((ins_imp.trend.recent_rate.unwrap() - 1.0).abs() < 1e-6);
         assert!((ins_imp.trend.prior_rate.unwrap() - 2.0).abs() < 1e-6);
@@ -1440,15 +1465,30 @@ mod tests {
         // 4 rounds vs Mage: below 5-round minimum.
         let mut ms = Vec::new();
         for i in 0..4 {
-            let r = mk_round("12/14/2026 12:00:00.000-8", "3v3", Outcome::Loss, vec![mage.clone()]);
-            ms.push(mk_match(&format!("m{i}"), "12/14/2026 12:00:00.000-8", "3v3", vec![r]));
+            let r = mk_round(
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                Outcome::Loss,
+                vec![mage.clone()],
+            );
+            ms.push(mk_match(
+                &format!("m{i}"),
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                vec![r],
+            ));
         }
         let ins4 = insights(&ms, None, None, TimeWindow::All, ref_now_ms());
         assert!(ins4.matchups.toughest.is_none());
         assert_eq!(ins4.matchups.needs_rounds, 1);
 
         // 5th round vs Mage (now 0-5), plus 5 rounds vs Rogue (0-5) with 2 first deaths -> Rogue wins tie-break on death rate.
-        let r5 = mk_round("12/14/2026 12:00:00.000-8", "3v3", Outcome::Loss, vec![mage.clone()]);
+        let r5 = mk_round(
+            "12/14/2026 12:00:00.000-8",
+            "3v3",
+            Outcome::Loss,
+            vec![mage.clone()],
+        );
         ms.push(mk_match("m4", "12/14/2026 12:00:00.000-8", "3v3", vec![r5]));
         for i in 0..5 {
             let mut r = mk_round(
@@ -1464,13 +1504,21 @@ mod tests {
                     ..Default::default()
                 });
             }
-            ms.push(mk_match(&format!("r{i}"), "12/14/2026 12:00:00.000-8", "Shuffle", vec![r]));
+            ms.push(mk_match(
+                &format!("r{i}"),
+                "12/14/2026 12:00:00.000-8",
+                "Shuffle",
+                vec![r],
+            ));
         }
         let ins = insights(&ms, None, None, TimeWindow::All, ref_now_ms());
         let t = ins.matchups.toughest.as_ref().unwrap();
         assert_eq!(t.spec, "Assassination Rogue");
         assert_eq!(t.score.n, 5);
-        assert!(t.score.win_pct.is_none(), "win_pct stays None below 10 rounds");
+        assert!(
+            t.score.win_pct.is_none(),
+            "win_pct stays None below 10 rounds"
+        );
         assert_eq!(t.first_deaths, 2);
     }
 
@@ -1483,13 +1531,15 @@ mod tests {
             reason: "Interrupted Fear.".into(),
             ..Default::default()
         };
-        let miss = |at_ms| Kick {
+        let miss = |at_ms| {
+            Kick {
             at_ms,
             spell: "Counter Shot".into(),
             landed: false,
             precognition: true,
             reason: "The kick was late by 40 ms after Chaos Bolt completed. The target gained Precognition.".into(),
             ..Default::default()
+        }
         };
         // 5 kicks in only 2 rounds -> counts shown, accuracy % still gated (needs 1 more round).
         let mut r1 = mk_round("12/14/2026 12:00:00.000-8", "3v3", Outcome::Win, vec![]);
@@ -1503,7 +1553,13 @@ mod tests {
         r2.kicks = vec![hit(1000), hit(2000)];
         let m1 = mk_match("m1", "12/14/2026 12:00:00.000-8", "3v3", vec![r1]);
         let m2 = mk_match("m2", "12/14/2026 12:05:00.000-8", "3v3", vec![r2]);
-        let ins2 = insights(&[m1.clone(), m2.clone()], None, None, TimeWindow::All, ref_now_ms());
+        let ins2 = insights(
+            &[m1.clone(), m2.clone()],
+            None,
+            None,
+            TimeWindow::All,
+            ref_now_ms(),
+        );
         assert_eq!((ins2.kicks.landed, ins2.kicks.attempts), (4, 5));
         assert!(ins2.kicks.accuracy_pct.is_none());
         assert_eq!(ins2.kicks.needs_rounds, 1);
@@ -1564,7 +1620,12 @@ mod tests {
                 duration_ms: 3000,
                 ..Default::default()
             }];
-            ms.push(mk_match(&format!("t{i}"), "12/14/2026 12:00:00.000-8", "3v3", vec![r]));
+            ms.push(mk_match(
+                &format!("t{i}"),
+                "12/14/2026 12:00:00.000-8",
+                "3v3",
+                vec![r],
+            ));
         }
         let ins4 = insights(&ms[..4], None, None, TimeWindow::All, ref_now_ms());
         assert!(ins4.tempo.avg_control_ready_pct.is_none());
@@ -1661,7 +1722,10 @@ mod tests {
         }
 
         let ins = insights(&all, None, None, TimeWindow::All, ref_now_ms());
-        assert_eq!(ins.scored_rounds, 20, "overall record still counts all 20 rounds");
+        assert_eq!(
+            ins.scored_rounds, 20,
+            "overall record still counts all 20 rounds"
+        );
         assert_eq!(ins.habits.scored_rounds, 10);
         assert_eq!(ins.habits.unsupported_rounds, 10);
         assert_eq!(ins.trend.scored_rounds, 10);
@@ -1752,9 +1816,15 @@ mod tests {
         }
 
         let ins = insights(&all, None, None, TimeWindow::All, ref_now_ms());
-        assert_eq!(ins.scored_rounds, 20, "record counts all 20 rounds (v5 + v6)");
+        assert_eq!(
+            ins.scored_rounds, 20,
+            "record counts all 20 rounds (v5 + v6)"
+        );
         assert_eq!((ins.record.wins, ins.record.losses), (10, 10));
-        assert_eq!(ins.matchups.by_spec[0].score.n, 20, "matchups include v5 + v6");
+        assert_eq!(
+            ins.matchups.by_spec[0].score.n, 20,
+            "matchups include v5 + v6"
+        );
         assert_eq!(ins.habits.scored_rounds, 10, "habits count v6 rounds only");
         assert_eq!(ins.habits.older_rule_rounds, 10);
         assert_eq!(ins.trend.scored_rounds, 10, "trend counts v6 rounds only");
@@ -1791,7 +1861,12 @@ mod tests {
             r.rules = rules;
             r.kicks = vec![Kick {
                 at_ms: 10_000,
-                spell: if rules.0 == 5 { "Axe Toss" } else { "Counter Shot" }.into(),
+                spell: if rules.0 == 5 {
+                    "Axe Toss"
+                } else {
+                    "Counter Shot"
+                }
+                .into(),
                 landed,
                 ..Default::default()
             }];
@@ -1814,20 +1889,36 @@ mod tests {
             all.push(mk_kick_round(&format!("v5-{i}"), (5, 0), false, 90_000));
         }
         for i in 0..5 {
-            all.push(mk_kick_round(&format!("w1-{i}"), (RULE_VERSION, DATA_REVISION - 1), false, 80_000));
+            all.push(mk_kick_round(
+                &format!("w1-{i}"),
+                (RULE_VERSION, DATA_REVISION - 1),
+                false,
+                80_000,
+            ));
         }
         for i in 0..5 {
-            all.push(mk_kick_round(&format!("w2-{i}"), (RULE_VERSION, DATA_REVISION), true, 20_000));
+            all.push(mk_kick_round(
+                &format!("w2-{i}"),
+                (RULE_VERSION, DATA_REVISION),
+                true,
+                20_000,
+            ));
         }
 
         let ins = insights(&all, None, None, TimeWindow::All, ref_now_ms());
         assert_eq!(ins.scored_rounds, 15, "overall record counts all 15 rounds");
-        assert_eq!(ins.kicks.older_rule_rounds, 10, "5 v5 + 5 Wave 1 rounds excluded from I5");
+        assert_eq!(
+            ins.kicks.older_rule_rounds, 10,
+            "5 v5 + 5 Wave 1 rounds excluded from I5"
+        );
         assert_eq!((ins.kicks.landed, ins.kicks.attempts), (5, 5));
         assert_eq!(ins.kicks.spell_name.as_deref(), Some("Counter Shot"));
         assert!((ins.kicks.accuracy_pct.unwrap() - 100.0).abs() < 1e-6);
 
-        assert_eq!(ins.tempo.older_rule_rounds, 10, "5 v5 + 5 Wave 1 rounds excluded from I6");
+        assert_eq!(
+            ins.tempo.older_rule_rounds, 10,
+            "5 v5 + 5 Wave 1 rounds excluded from I6"
+        );
         assert_eq!(ins.tempo.valid_rounds, 5);
         assert_eq!(ins.tempo.medallion_uses, 5);
         assert!((ins.tempo.avg_control_ready_pct.unwrap() - 20.0).abs() < 1e-6);
@@ -1850,7 +1941,12 @@ mod tests {
             tip: "Slip tip.".into(),
         };
         let mk_shuf_round = |slips: Vec<Slip>| {
-            let mut r = mk_round("12/14/2026 12:00:00.000-8", "Shuffle", Outcome::Loss, vec![]);
+            let mut r = mk_round(
+                "12/14/2026 12:00:00.000-8",
+                "Shuffle",
+                Outcome::Loss,
+                vec![],
+            );
             r.rules = (RULE_VERSION, DATA_REVISION);
             r.slips = slips;
             r
@@ -1884,7 +1980,11 @@ mod tests {
                 mk_shuf_round(vec![mk_slip("ctl.walled"), mk_slip("cd.shelf")]),
                 mk_shuf_round(vec![mk_slip("cd.shelf")]),
                 mk_shuf_round(vec![mk_slip("ctl.wakeup"), mk_slip("cd.shelf")]),
-                mk_shuf_round(vec![mk_slip("ctl.walled"), mk_slip("ctl.wakeup"), mk_slip("cd.shelf")]),
+                mk_shuf_round(vec![
+                    mk_slip("ctl.walled"),
+                    mk_slip("ctl.wakeup"),
+                    mk_slip("cd.shelf"),
+                ]),
             ],
         );
         let ins = insights(&[m6], None, None, TimeWindow::All, ref_now_ms());

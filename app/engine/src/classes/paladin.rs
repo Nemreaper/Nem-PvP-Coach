@@ -882,9 +882,8 @@ mod tests {
                 .iter()
                 .any(|d| d.rule == DeathRule::D1 && d.spell_id == 642)
         );
-        let locked = run_round(
-            &(log.clone() + &aura_applied(5, 0, 0, 25771, "Forbearance") + &kill(0, 1)),
-        );
+        let locked =
+            run_round(&(log.clone() + &aura_applied(5, 0, 0, 25771, "Forbearance") + &kill(0, 1)));
         assert!(locked.death_findings.iter().all(|d| d.spell_id != 642));
 
         let spent = run_round(&(log + &cast(2, 0, 642) + &kill(0, 1)));
@@ -901,12 +900,8 @@ mod tests {
             (260, "", ""),
         ]);
         // Magic kill on ally within 40 yd fires D3 Spellwarding and D3 Aura Mastery.
-        let r = run_round(
-            &(holy.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 20.0, 0.0)
-                + &kill(2, 4)),
-        );
+        let r =
+            run_round(&(holy.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 20.0, 0.0) + &kill(2, 4)));
         assert!(
             r.death_findings
                 .iter()
@@ -918,21 +913,13 @@ mod tests {
                 .any(|d| d.rule == DeathRule::D3 && d.spell_id == 31821)
         );
         // Physical kill does NOT fire Spellwarding (wrong school).
-        let phys = run_round(
-            &(holy.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 20.0, 0.0)
-                + &kill(2, 1)),
-        );
+        let phys =
+            run_round(&(holy.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 20.0, 0.0) + &kill(2, 1)));
         assert!(phys.death_findings.iter().all(|d| d.spell_id != 204018));
 
         // Out of 40 yd range suppresses both D3 externals.
-        let far = run_round(
-            &(holy.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 55.0, 0.0)
-                + &kill(2, 4)),
-        );
+        let far =
+            run_round(&(holy.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 55.0, 0.0) + &kill(2, 4)));
         assert!(far.death_findings.iter().all(|d| d.rule != DeathRule::D3));
 
         // Silenced healer (Strangulate 47476) cannot cast Spellwarding or Aura Mastery.
@@ -999,7 +986,12 @@ mod tests {
         );
 
         // Holy Paladin (65) does NOT have Rebuke in its tracked spells.
-        let holy = run_round(&arena([(65, "", ""), (267, "", ""), (254, "", ""), (260, "", "")]));
+        let holy = run_round(&arena([
+            (65, "", ""),
+            (267, "", ""),
+            (254, "", ""),
+            (260, "", ""),
+        ]));
         assert!(holy.cooldowns.iter().all(|c| c.id != 96231));
     }
 }

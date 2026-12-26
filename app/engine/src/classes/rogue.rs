@@ -554,7 +554,8 @@ mod tests {
             (260, "", ""),
             (260, "", ""),
         ]);
-        let melee_death = run_round(&(talented.clone() + &melee(8, 0) + &melee(10, 0) + &died(10, 0)));
+        let melee_death =
+            run_round(&(talented.clone() + &melee(8, 0) + &melee(10, 0) + &died(10, 0)));
         assert!(
             melee_death
                 .death_findings
@@ -563,7 +564,12 @@ mod tests {
         );
         // Magic spell hit does not trigger melee-only Evasion
         let spell_death = run_round(&(talented.clone() + &kill(0, 4)));
-        assert!(spell_death.death_findings.iter().all(|d| d.spell_id != 5277));
+        assert!(
+            spell_death
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 5277)
+        );
         // Spent Evasion does not fire
         let spent = run_round(
             &(talented.clone() + &cast(2, 0, 5277) + &melee(8, 0) + &melee(10, 0) + &died(10, 0)),

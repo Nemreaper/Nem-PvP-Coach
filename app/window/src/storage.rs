@@ -18,6 +18,8 @@ fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     #[link(name = "kernel32")]
+    // SAFETY: `MoveFileExW` is a standard Win32 API exported by `kernel32.dll` using the
+    // `system` ABI with parameter and return types matching the Windows SDK signature.
     unsafe extern "system" {
         fn MoveFileExW(
             lpExistingFileName: *const u16,
@@ -230,7 +232,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mc-storage-{tag}-{}-{seq}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mc-storage-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -359,7 +362,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(!leftovers.iter().any(|n| n.contains(".tmp.")), "{leftovers:?}");
+        assert!(
+            !leftovers.iter().any(|n| n.contains(".tmp.")),
+            "{leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

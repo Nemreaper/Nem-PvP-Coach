@@ -382,7 +382,9 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
                     "No losing spec yet · died first {} of {}",
                     t.first_deaths, t.score.n
                 ),
-                (true, false) => format!("You died first {} of {} rounds", t.first_deaths, t.score.n),
+                (true, false) => {
+                    format!("You died first {} of {} rounds", t.first_deaths, t.score.n)
+                }
                 (false, true) => format!(
                     "No losing spec yet · died 1st {}/{} · % needs {}",
                     t.first_deaths,
@@ -415,7 +417,10 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             "TOUGHEST MATCHUP",
             "–".into(),
             MUTED,
-            format!("Needs {} vs one spec", rounds_need(ins.matchups.needs_rounds)),
+            format!(
+                "Needs {} vs one spec",
+                rounds_need(ins.matchups.needs_rounds)
+            ),
             MUTED,
             "Requires 5 scored rounds against one enemy spec.\nClick to view Matchups.".into(),
         ),
@@ -707,7 +712,10 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             } else {
                 LOSS
             };
-            let mut note = format!("{}/{} landed · {} Precog", k.landed, k.attempts, k.precog_misses);
+            let mut note = format!(
+                "{}/{} landed · {} Precog",
+                k.landed, k.attempts, k.precog_misses
+            );
             if let Some((cast, _)) = &k.top_late_cast {
                 note.push_str(&format!(" · Late: {cast}"));
             }
@@ -871,7 +879,10 @@ fn shuffle_group_pips(
     let mut pip_clicked = None;
     for ri in 0..6 {
         let pr = Rect::from_min_size(
-            pos2(grp.left() + 4.0 + ri as f32 * (PIP_W + PIP_GAP), grp.top() + 3.0),
+            pos2(
+                grp.left() + 4.0 + ri as f32 * (PIP_W + PIP_GAP),
+                grp.top() + 3.0,
+            ),
             vec2(PIP_W, 20.0),
         );
         if let Some(round) = m.rounds.get(ri) {
@@ -1029,16 +1040,14 @@ fn tabs(app: &mut App, ui: &mut Ui, cache: &TrendsCache, nav_list: &[usize]) {
         });
         ui.add_space(8.0);
         match app.trend_tab {
-            TrendTab::Repeats => {
-                repeat_list(
-                    app,
-                    ui,
-                    ins.habits.scored_rounds,
-                    &ins.habits.rows,
-                    &ins.shuffle_repeats,
-                    nav_list,
-                )
-            }
+            TrendTab::Repeats => repeat_list(
+                app,
+                ui,
+                ins.habits.scored_rounds,
+                &ins.habits.rows,
+                &ins.shuffle_repeats,
+                nav_list,
+            ),
             TrendTab::Matchups => {
                 if app.matchup_by_spec {
                     spec_table(app, ui, &ins.matchups.by_spec);
@@ -1334,12 +1343,7 @@ fn table(app: &mut App, ui: &mut Ui, what: &str, rows: &BTreeMap<String, Score>)
     let mut list: Vec<(&String, &Score)> = rows.iter().collect();
     list.sort_by_key(|(_, s)| std::cmp::Reverse(s.n));
     let low = list.iter().filter(|(_, s)| s.n < LOW).count();
-    let line = |ui: &mut Ui,
-                name: &str,
-                record: &str,
-                pct: &str,
-                color,
-                tip: Option<String>| {
+    let line = |ui: &mut Ui, name: &str, record: &str, pct: &str, color, tip: Option<String>| {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         let p = ui.painter();
         let y = rect.center().y;

@@ -666,24 +666,16 @@ mod tests {
             (254, "", ""),
             (260, "", ""),
         ]);
-        let stunned = run_round(
-            &(base.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(2, 1)),
-        );
+        let stunned =
+            run_round(&(base.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(2, 1)));
         assert!(
             stunned
                 .death_findings
                 .iter()
                 .any(|d| d.rule == DeathRule::D3 && d.spell_id == 33206)
         );
-        let silenced = run_round(
-            &(base + &aura_applied(6, 1, 0, 15487, "Silence") + &kill(2, 1)),
-        );
-        assert!(
-            silenced
-                .death_findings
-                .iter()
-                .all(|d| d.spell_id != 33206)
-        );
+        let silenced = run_round(&(base + &aura_applied(6, 1, 0, 15487, "Silence") + &kill(2, 1)));
+        assert!(silenced.death_findings.iter().all(|d| d.spell_id != 33206));
     }
 
     #[test]
@@ -701,9 +693,8 @@ mod tests {
                 .iter()
                 .any(|d| d.rule == DeathRule::D3 && d.spell_id == 62618)
         );
-        let under_barrier = run_round(
-            &(base + &aura_applied(6, 0, 2, 81782, "Power Word: Barrier") + &kill(2, 1)),
-        );
+        let under_barrier =
+            run_round(&(base + &aura_applied(6, 0, 2, 81782, "Power Word: Barrier") + &kill(2, 1)));
         assert!(
             under_barrier
                 .death_findings
@@ -805,7 +796,12 @@ mod tests {
             (260, "", ""),
         ]) + &cast(2, 0, 33206)
             + &kill(2, 1);
-        assert!(run_round(&one).death_findings.iter().all(|d| d.spell_id != 33206));
+        assert!(
+            run_round(&one)
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 33206)
+        );
 
         let two = arena([
             (256, "(1,103713,1),(2,103714,1)", ""),
@@ -825,12 +821,8 @@ mod tests {
 
     #[test]
     fn shadow_silence_cast_15487_matches_interrupt_alias_220543() {
-        let shadow = arena([
-            (258, "", ""),
-            (267, "", ""),
-            (256, "", ""),
-            (260, "", ""),
-        ]) + &cast_start(3, 1, 0, 5782, "Fear")
+        let shadow = arena([(258, "", ""), (267, "", ""), (256, "", ""), (260, "", "")])
+            + &cast_start(3, 1, 0, 5782, "Fear")
             + &cast_on(4, 0, 1, 15487, "Silence")
             + &interrupt(4, 0, 1, 220543, "Silence", 5782, "Fear");
         let r = run_round(&shadow);

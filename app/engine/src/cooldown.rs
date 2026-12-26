@@ -70,7 +70,11 @@ impl CooldownTimeline {
                     if pending.len() >= max {
                         pending.pop_front();
                     }
-                    let next_done = pending.back().copied().unwrap_or(t).saturating_add(self.cd_ms);
+                    let next_done = pending
+                        .back()
+                        .copied()
+                        .unwrap_or(t)
+                        .saturating_add(self.cd_ms);
                     pending.push_back(next_done);
                 }
             }
@@ -128,7 +132,11 @@ impl CooldownTimeline {
                     if pending.len() >= max {
                         pending.pop_front();
                     }
-                    let next_done = pending.back().copied().unwrap_or(t).saturating_add(self.cd_ms);
+                    let next_done = pending
+                        .back()
+                        .copied()
+                        .unwrap_or(t)
+                        .saturating_add(self.cd_ms);
                     pending.push_back(next_done);
                     if pending.len() >= max {
                         busy.push((t, pending[0]));
@@ -175,7 +183,11 @@ impl CooldownTimeline {
                     if pending.len() >= max {
                         pending.pop_front();
                     }
-                    let next_done = pending.back().copied().unwrap_or(t).saturating_add(self.cd_ms);
+                    let next_done = pending
+                        .back()
+                        .copied()
+                        .unwrap_or(t)
+                        .saturating_add(self.cd_ms);
                     pending.push_back(next_done);
                 }
             }
@@ -232,7 +244,11 @@ impl CooldownTimeline {
                     if pending.len() >= max {
                         pending.pop_front();
                     }
-                    let next_done = pending.back().copied().unwrap_or(t).saturating_add(self.cd_ms);
+                    let next_done = pending
+                        .back()
+                        .copied()
+                        .unwrap_or(t)
+                        .saturating_add(self.cd_ms);
                     pending.push_back(next_done);
                 }
             }

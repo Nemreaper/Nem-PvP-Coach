@@ -210,13 +210,18 @@ impl PartialEq<String> for Bracket {
 }
 
 impl Serialize for Bracket {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
     }
 }
 
 impl<'de> Deserialize<'de> for Bracket {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         Ok(Self::parse(&s))
     }
@@ -300,10 +305,21 @@ pub struct Match {
 /// Structured interrupt outcome for a `Kick` attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KickOutcome {
-    Interrupted { spell: String },
-    Late { spell: String, late_ms: u32 },
-    StoppedCast { spell: String, after_ms: Option<u32> },
-    CastActiveNoInterrupt { spell: String, after_ms: u32 },
+    Interrupted {
+        spell: String,
+    },
+    Late {
+        spell: String,
+        late_ms: u32,
+    },
+    StoppedCast {
+        spell: String,
+        after_ms: Option<u32>,
+    },
+    CastActiveNoInterrupt {
+        spell: String,
+        after_ms: u32,
+    },
     Immune,
     TeammateFirst,
     Penance,
@@ -522,13 +538,32 @@ pub struct Slip {
 /// Structured classification of a `Finding` stored on a `Round`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FindingKind {
-    KickMiss { spell: String },
-    KickSummary { landed: usize, total: usize },
-    DeathRecap { source: String, damage: u64 },
-    DeathSave { rule: DeathRule, spell: String },
-    UnusedCooldown { spell_id: u32, spell: String, seconds: u32 },
-    TrinketUse { followup_cc: bool },
-    Slip { rule: String },
+    KickMiss {
+        spell: String,
+    },
+    KickSummary {
+        landed: usize,
+        total: usize,
+    },
+    DeathRecap {
+        source: String,
+        damage: u64,
+    },
+    DeathSave {
+        rule: DeathRule,
+        spell: String,
+    },
+    UnusedCooldown {
+        spell_id: u32,
+        spell: String,
+        seconds: u32,
+    },
+    TrinketUse {
+        followup_cc: bool,
+    },
+    Slip {
+        rule: String,
+    },
     Other,
 }
 

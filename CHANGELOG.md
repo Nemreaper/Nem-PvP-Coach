@@ -2,6 +2,12 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [0.9.5] - 2026-12-25
+
+- Added a `64x64` flagship `.tga` emblem (`## IconTexture:`) to the bundled `NemPvPLogger` companion addon and embedded installer.
+- Hardened Windows and macOS release binaries with scrubbed PDB/local paths, fat LTO, and Windows static CRT (`+crt-static`, removing the `VCRUNTIME140.dll` runtime dependency) while preserving `panic = "unwind"`.
+- Improved background updater spawn error recovery and thread-safe screenshot flag handling (`AtomicBool`), plus expanded engine and UI test coverage.
+
 ## [0.9.4] - 2026-12-24
 
 ### Architecture & Engine Refactor

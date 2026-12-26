@@ -660,12 +660,7 @@ mod tests {
                 .any(|d| d.rule == DeathRule::D1 && d.spell_id == 186265)
         );
         let spent = run_round(&(base + &cast(2, 0, 186265) + &kill(0, 1)));
-        assert!(
-            spent
-                .death_findings
-                .iter()
-                .all(|d| d.spell_id != 186265)
-        );
+        assert!(spent.death_findings.iter().all(|d| d.spell_id != 186265));
     }
 
     #[test]
@@ -788,10 +783,7 @@ mod tests {
         );
         assert!(r.cooldowns.iter().any(|c| c.id == 212638));
         assert!(r.cooldowns.iter().any(|c| c.id == 212640));
-        assert_eq!(
-            r.cooldowns.iter().find(|c| c.id == 190925).unwrap().uses,
-            1
-        );
+        assert_eq!(r.cooldowns.iter().find(|c| c.id == 190925).unwrap().uses, 1);
         // Counter Shot (147362) must NOT appear for Survival
         assert!(r.cooldowns.iter().all(|c| c.id != 147362));
         // Unselected PvP Sticky Tar Bomb (407028) must NOT appear

@@ -67,20 +67,13 @@ const PHYSICAL_MELEE_WHITELIST: &[u32] = &[
     // Warrior
     12294, 163201, 5308, 281000, 167105, 7384, 23881, 85288, 184367, 23922, 107570, 436358,
     // Rogue
-    196819, 32645, 185438, 280719, 2098, 315341, 1329, 408, 1833,
-    // Paladin
-    85256, 383328, 184575, 24275, 255937, 35395,
-    // Death Knight
-    49020, 55090, 49998, 49143, 85948,
-    // Monk
-    107428, 113656, 392983, 100784,
-    // Feral Druid
-    22568, 5221, 1822, 22570,
-    // Demon Hunter
-    162794, 201427, 188499, 210152, 258860, 370965,
-    // Survival Hunter
-    259387, 186270, 259489, 1250646,
-    // Enhancement Shaman
+    196819, 32645, 185438, 280719, 2098, 315341, 1329, 408, 1833, // Paladin
+    85256, 383328, 184575, 24275, 255937, 35395, // Death Knight
+    49020, 55090, 49998, 49143, 85948, // Monk
+    107428, 113656, 392983, 100784, // Feral Druid
+    22568, 5221, 1822, 22570, // Demon Hunter
+    162794, 201427, 188499, 210152, 258860, 370965, // Survival Hunter
+    259387, 186270, 259489, 1250646, // Enhancement Shaman
     17364, 115356, 60103,
 ];
 
@@ -89,20 +82,20 @@ const PHYSICAL_MELEE_WHITELIST: &[u32] = &[
 /// Instant windows use 1,200 ms because 12.1.7 DR-immune `SPELL_MISSED` lines can arrive ~800 ms after cast.
 const TARGETED_CONTROLS: &[(u32, &[u32], u32)] = &[
     // Stuns
-    (408, &[408], 1_200),             // Kidney Shot
-    (1833, &[1833], 1_200),           // Cheap Shot
-    (853, &[853], 1_200),             // Hammer of Justice
-    (5211, &[5211], 1_200),           // Mighty Bash
-    (22570, &[203123], 1_200),        // Maim
-    (107570, &[132169], 2_000),       // Storm Bolt
-    (19577, &[24394], 2_000),         // Intimidation
-    (474421, &[24394], 2_000),        // Intimidation (petless)
-    (221562, &[221562], 1_200),       // Asphyxiate
-    (89766, &[89766], 2_000),         // Axe Toss
-    (305483, &[305485], 1_200),       // Lightning Lasso
+    (408, &[408], 1_200),              // Kidney Shot
+    (1833, &[1833], 1_200),            // Cheap Shot
+    (853, &[853], 1_200),              // Hammer of Justice
+    (5211, &[5211], 1_200),            // Mighty Bash
+    (22570, &[203123], 1_200),         // Maim
+    (107570, &[132169], 2_000),        // Storm Bolt
+    (19577, &[24394], 2_000),          // Intimidation
+    (474421, &[24394], 2_000),         // Intimidation (petless)
+    (221562, &[221562], 1_200),        // Asphyxiate
+    (89766, &[89766], 2_000),          // Axe Toss
+    (305483, &[305485], 1_200),        // Lightning Lasso
     (88625, &[200196, 200200], 1_200), // Holy Word: Chastise
     // Incapacitates
-    (118, &[118], 1_200),             // Polymorph
+    (118, &[118], 1_200), // Polymorph
     (61305, &[61305], 1_200),
     (28271, &[28271], 1_200),
     (161354, &[161354], 1_200),
@@ -117,7 +110,7 @@ const TARGETED_CONTROLS: &[(u32, &[u32], u32)] = &[
     (61780, &[61780], 1_200),
     (161355, &[161355], 1_200),
     (161372, &[161372], 1_200),
-    (51514, &[51514], 1_200),         // Hex
+    (51514, &[51514], 1_200), // Hex
     (210873, &[210873], 1_200),
     (211004, &[211004], 1_200),
     (211010, &[211010], 1_200),
@@ -126,21 +119,21 @@ const TARGETED_CONTROLS: &[(u32, &[u32], u32)] = &[
     (277778, &[277778], 1_200),
     (277784, &[277784], 1_200),
     (309328, &[309328], 1_200),
-    (213691, &[213691], 2_000),       // Scatter Shot
-    (115078, &[115078], 1_200),       // Paralysis
-    (1776, &[1776], 1_200),           // Gouge
-    (6770, &[6770], 1_200),           // Sap
+    (213691, &[213691], 2_000),         // Scatter Shot
+    (115078, &[115078], 1_200),         // Paralysis
+    (1776, &[1776], 1_200),             // Gouge
+    (6770, &[6770], 1_200),             // Sap
     (217832, &[217832, 221527], 1_200), // Imprison
-    (6789, &[6789], 2_000),           // Mortal Coil
-    (20066, &[20066], 1_200),         // Repentance
+    (6789, &[6789], 2_000),             // Mortal Coil
+    (20066, &[20066], 1_200),           // Repentance
     // Disorients
-    (33786, &[33786], 1_200),         // Cyclone
-    (2094, &[2094], 1_200),           // Blind
-    (5782, &[118699, 5782], 1_200),   // Fear
-    (360806, &[360806], 1_200),       // Sleep Walk
+    (33786, &[33786], 1_200),       // Cyclone
+    (2094, &[2094], 1_200),         // Blind
+    (5782, &[118699, 5782], 1_200), // Fear
+    (360806, &[360806], 1_200),     // Sleep Walk
     // Silences
-    (15487, &[15487], 1_200),         // Silence
-    (47476, &[47476], 1_200),         // Strangulate
+    (15487, &[15487], 1_200), // Silence
+    (47476, &[47476], 1_200), // Strangulate
 ];
 
 /// Curated whitelist of intentional hard-cast spells eligible for `brst.bounce`.
@@ -154,9 +147,8 @@ const REFLECT_HARDCASTS: &[u32] = &[
     48181,  // Haunt
     316099, // Unstable Affliction
     // Mage (Polymorph + variants, hard-cast nukes)
-    118, 61305, 28271, 161354, 161353, 126819, 277787, 61721, 28272, 277792, 391622, 460392,
-    383121, 61780, 161355, 161372,
-    199786, // Glacial Spike
+    118, 61305, 28271, 161354, 161353, 126819, 277787, 61721, 28272, 277792, 391622, 460392, 383121,
+    61780, 161355, 161372, 199786, // Glacial Spike
     11366,  // Pyroblast
     133,    // Fireball
     116,    // Frostbolt
@@ -168,8 +160,7 @@ const REFLECT_HARDCASTS: &[u32] = &[
     194153, // Starfire
     190984, // Wrath
     // Shaman (Hex + variants, hard-cast nukes)
-    51514, 210873, 211004, 211010, 211015, 269352, 277778, 277784, 309328,
-    51505,  // Lava Burst
+    51514, 210873, 211004, 211010, 211015, 269352, 277778, 277784, 309328, 51505,  // Lava Burst
     117014, // Elemental Blast
     188196, // Lightning Bolt
     // Priest
@@ -179,13 +170,13 @@ const REFLECT_HARDCASTS: &[u32] = &[
     34914,  // Vampiric Touch
     263165, // Void Torrent
     // Paladin
-    20066,  // Repentance
-    10326,  // Turn Evil
+    20066, // Repentance
+    10326, // Turn Evil
     // Evoker
     360806, // Sleep Walk
     361469, // Living Flame
     // Demon Hunter
-    370965, // The Hunt
+    370965,  // The Hunt
     1246168, // The Hunt (12.1.7)
 ];
 
@@ -500,7 +491,10 @@ fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
                 imm.name,
                 f64::from(up_ms) / 1000.0
             ),
-            tip: format!("Hold {} until {} ends or swap targets.", spell.name, imm.name),
+            tip: format!(
+                "Hold {} until {} ends or swap targets.",
+                spell.name, imm.name
+            ),
         });
     }
 }
@@ -660,9 +654,7 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
 
         // Require any other friendly healer to be free at the trinket moment.
         let other_healer_cced = living_allies.iter().any(|&(uid, p)| {
-            uid != s.me
-                && classes::is_healer_spec(p.spec)
-                && ledger.is_hard_controlled(uid, e.at)
+            uid != s.me && classes::is_healer_spec(p.spec) && ledger.is_hard_controlled(uid, e.at)
         });
         if other_healer_cced {
             continue;
@@ -788,9 +780,7 @@ fn detect_dispels(
             ddef,
             cast_times,
             busy,
-        }) = owner_dispels
-            .iter()
-            .find(|od| od.ddef.removes(meta.dispel))
+        }) = owner_dispels.iter().find(|od| od.ddef.removes(meta.dispel))
         else {
             continue;
         };
@@ -1009,7 +999,11 @@ fn save_cd_busy_windows(
 
 /// Build aura intervals `(spell_id, start_ms, end_ms)` on `unit` up to `until_ms`.
 /// Closes on `SPELL_AURA_REMOVED` only (consistent with ledger K2).
-fn unit_aura_intervals(events: &[parse::Event], unit: UnitId, until_ms: u32) -> Vec<(u32, u32, u32)> {
+fn unit_aura_intervals(
+    events: &[parse::Event],
+    unit: UnitId,
+    until_ms: u32,
+) -> Vec<(u32, u32, u32)> {
     let mut open: BTreeMap<(UnitId, u32), u32> = BTreeMap::new();
     let mut out = Vec::new();
     for e in events.iter().filter(|e| e.at <= until_ms && e.dst == unit) {
@@ -1157,9 +1151,9 @@ fn detect_low_hp_save_held(
                 && e.src == s.me
                 && e.at >= ep_start
                 && e.at <= ep_end.saturating_add(2_000)
-                && classes::all_death_saves()
-                    .iter()
-                    .any(|sv| matches!(sv.rule, DeathRule::D1 | DeathRule::D2) && sv.matches_cast(e.id))
+                && classes::all_death_saves().iter().any(|sv| {
+                    matches!(sv.rule, DeathRule::D1 | DeathRule::D2) && sv.matches_cast(e.id)
+                })
         });
         if save_pressed {
             continue;
@@ -1173,7 +1167,9 @@ fn detect_low_hp_save_held(
 
         let ready_save = classes::all_death_saves()
             .iter()
-            .filter(|save| save.rule == DeathRule::D2 && save.known(me) && save.relevant(latest_hit))
+            .filter(|save| {
+                save.rule == DeathRule::D2 && save.known(me) && save.relevant(latest_hit)
+            })
             .filter_map(|save| {
                 let mut blocked = save_cd_busy_windows(save, me, prior_events, s.me, ep_end);
                 for &(aura_id, a_start, a_end) in &owner_auras {
@@ -1233,7 +1229,8 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
         if !e.cast() || resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
-        let Some(&(_, aura_ids, window_ms)) = TARGETED_CONTROLS.iter().find(|(id, _, _)| *id == e.id)
+        let Some(&(_, aura_ids, window_ms)) =
+            TARGETED_CONTROLS.iter().find(|(id, _, _)| *id == e.id)
         else {
             continue;
         };
@@ -1376,9 +1373,9 @@ fn detect_sanctuary(
             MistakeImpact::High
         };
 
-        let used_on_target = sanc_casts
-            .iter()
-            .find(|&&(t, dst)| dst == iv.target && t >= iv.start_ms && t <= iv.end_ms.saturating_add(200));
+        let used_on_target = sanc_casts.iter().find(|&&(t, dst)| {
+            dst == iv.target && t >= iv.start_ms && t <= iv.end_ms.saturating_add(200)
+        });
 
         if let Some(&(cast_ms, _)) = used_on_target {
             let prior_times: Vec<u32> = cast_times
@@ -1387,8 +1384,7 @@ fn detect_sanctuary(
                 .filter(|&t| t.saturating_add(150) < cast_ms)
                 .collect();
             let prior_busy = cooldown_busy_windows(&prior_times, 60_000, 1);
-            let (actionable, _) =
-                ledger.actionable_ms_in(s.me, iv.start_ms, cast_ms, &prior_busy);
+            let (actionable, _) = ledger.actionable_ms_in(s.me, iv.start_ms, cast_ms, &prior_busy);
             if actionable < 2_000 {
                 continue;
             }
@@ -1610,7 +1606,10 @@ fn detect_shelved_cd(
             continue;
         }
         let cand = (net_ms, u32::MAX - spell.priority, cd_ms, spell, at_ms);
-        if best.as_ref().is_none_or(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2)) {
+        if best
+            .as_ref()
+            .is_none_or(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2))
+        {
             best = Some(cand);
         }
     }
@@ -1756,7 +1755,15 @@ mod tests {
     use crate::classes::test_helpers::*;
     use crate::{Side, actionable_mistakes, parse};
 
-    fn missed(t_ms: u32, src: u32, dst: u32, id: u32, name: &str, school: u32, miss: &str) -> String {
+    fn missed(
+        t_ms: u32,
+        src: u32,
+        dst: u32,
+        id: u32,
+        name: &str,
+        school: u32,
+        miss: &str,
+    ) -> String {
         at_ms(
             t_ms,
             &format!(
@@ -1787,10 +1794,22 @@ mod tests {
         let base = arena([(261, "", ""), (257, "", ""), (64, "", ""), (71, "", "")]);
         // Two stuns landed (Kidney + Cheap Shot), then 3rd single-target stun IMMUNE -> fires.
         let third_stun = base.clone()
-            + &at_ms(2000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(7000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
+            + &at_ms(
+                2000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                7000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
             + &missed(12000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE")
             + &end_match(20, 0);
         let r = run_round(&third_stun);
@@ -1801,32 +1820,68 @@ mod tests {
         // Silent when target has Precognition (377362) or Phase Shift (408558).
         for imm_id in [377362u32, 408558] {
             let log = base.clone()
-                + &at_ms(2000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-                + &at_ms(7000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-                + &at_ms(8000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-                + &at_ms(10000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-                + &at_ms(11500, &format!("SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,{imm_id},\"Imm\",1,BUFF"))
+                + &at_ms(
+                    2000,
+                    "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+                )
+                + &at_ms(
+                    7000,
+                    "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+                )
+                + &at_ms(
+                    8000,
+                    "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+                )
+                + &at_ms(
+                    10000,
+                    "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+                )
+                + &at_ms(
+                    11500,
+                    &format!(
+                        "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,{imm_id},\"Imm\",1,BUFF"
+                    ),
+                )
                 + &missed(12000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE")
                 + &end_match(20, 0);
-            assert!(run_round(&log).slips.is_empty(), "immunity {imm_id} must suppress ctl.walled");
+            assert!(
+                run_round(&log).slips.is_empty(),
+                "immunity {imm_id} must suppress ctl.walled"
+            );
         }
 
         // Silent on AoE stun (Leg Sweep 119381).
         let aoe = base.clone()
-            + &at_ms(2000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(7000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
+            + &at_ms(
+                2000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                7000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
             + &missed(12000, 0, 1, 119381, "Leg Sweep", 1, "IMMUNE")
             + &end_match(20, 0);
         assert!(run_round(&aoe).slips.is_empty());
 
         // Silent when ledger is NOT immune (only 1 stun landed).
-        let not_immune = base
-            + &at_ms(2000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(7000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &missed(8000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE")
-            + &end_match(20, 0);
+        let not_immune =
+            base + &at_ms(
+                2000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            ) + &at_ms(
+                7000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            ) + &missed(8000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE")
+                + &end_match(20, 0);
         assert!(run_round(&not_immune).slips.is_empty());
     }
 
@@ -1836,10 +1891,19 @@ mod tests {
         // Teammate (Player-2) Polymorphs Player-1 at 4s (6s max -> ends 10s).
         // Owner (Player-0) casts Eviscerate at 6.8s and breaks it with 3.2s left -> fires.
         let valid = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(6800, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                6800,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1",
+            )
             + &broken_spell(6800, 0, 1, 118, "Polymorph", 196819, "Eviscerate")
-            + &at_ms(6805, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                6805,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         let r = run_round(&valid);
         assert_eq!(r.slips.len(), 1);
@@ -1849,47 +1913,95 @@ mod tests {
 
         // Silent for owner's own control.
         let own_cc = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,2094,\"Blind\",1,DEBUFF")
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,2094,\"Blind\",1,DEBUFF",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1",
+            )
             + &broken_spell(5000, 0, 1, 2094, "Blind", 196819, "Eviscerate")
-            + &at_ms(5005, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,2094,\"Blind\",1,DEBUFF")
+            + &at_ms(
+                5005,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,2094,\"Blind\",1,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&own_cc).slips.is_empty());
 
         // Silent for earlier DoT tick (cast before CC landed + periodic damage).
         let dot = base.clone()
-            + &at_ms(2000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,1943,\"Rupture\",1")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(5000, "SPELL_PERIODIC_DAMAGE,Player-0,nil,0x511,0,Player-1,nil,0,0,1943,\"Rupture\",1,500,500,-1,1")
+            + &at_ms(
+                2000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,1943,\"Rupture\",1",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_PERIODIC_DAMAGE,Player-0,nil,0x511,0,Player-1,nil,0,0,1943,\"Rupture\",1,500,500,-1,1",
+            )
             + &broken_spell(5000, 0, 1, 118, "Polymorph", 1943, "Rupture")
-            + &at_ms(5005, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                5005,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&dot).slips.is_empty());
 
         // Silent for roots (Frost Nova 122).
         let root = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF")
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1",
+            )
             + &broken_spell(5000, 0, 1, 122, "Frost Nova", 196819, "Eviscerate")
-            + &at_ms(5005, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF")
+            + &at_ms(
+                5005,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&root).slips.is_empty());
 
         // Silent for enemy breaker (Player-3 breaks Polymorph).
         let enemy_breaker = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &broken_spell(5000, 3, 1, 118, "Polymorph", 12294, "Mortal Strike")
-            + &at_ms(5005, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                5005,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&enemy_breaker).slips.is_empty());
 
         // Silent when target was the team's focus damage target in the prior 3 s.
         let focus = base
-            + &at_ms(3000, "SPELL_DAMAGE,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1,50000,50000,-1,1")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1")
+            + &at_ms(
+                3000,
+                "SPELL_DAMAGE,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1,50000,50000,-1,1",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1",
+            )
             + &broken_spell(5000, 0, 1, 118, "Polymorph", 196819, "Eviscerate")
-            + &at_ms(5005, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                5005,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&focus).slips.is_empty());
     }
@@ -1899,10 +2011,19 @@ mod tests {
         let base = arena([(261, "", ""), (257, "", ""), (64, "", ""), (71, "", "")]);
         // Break at +150 ms (inside 250 ms reaction grace) must be ignored.
         let in_flight = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(4150, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                4150,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1",
+            )
             + &broken_spell(4150, 0, 1, 118, "Polymorph", 196819, "Eviscerate")
-            + &at_ms(4155, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                4155,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(
             run_round(&in_flight).slips.is_empty(),
@@ -1911,10 +2032,19 @@ mod tests {
 
         // Break at +700 ms (well past 250 ms reaction grace) must be flagged as ctl.wakeup.
         let late_break = base
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(4700, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                4700,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,196819,\"Eviscerate\",1",
+            )
             + &broken_spell(4700, 0, 1, 118, "Polymorph", 196819, "Eviscerate")
-            + &at_ms(4705, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                4705,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         let r = run_round(&late_break);
         assert_eq!(r.slips.len(), 1);
@@ -1928,9 +2058,18 @@ mod tests {
         // or Destruction Warlock (267) casting Soul Fire (6353, 45 s CD, fire school 4).
         let rogue = arena([(259, "", ""), (64, "", ""), (256, "", ""), (261, "", "")]);
         let fire_750 = rogue.clone()
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF")
-            + &at_ms(5750, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,360194,\"Deathmark\",1")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF",
+            )
+            + &at_ms(
+                5750,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,360194,\"Deathmark\",1",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF",
+            )
             + &end_match(20, 0);
         let r = run_round(&fire_750);
         assert_eq!(r.slips.len(), 1);
@@ -1939,17 +2078,35 @@ mod tests {
 
         // Silent at 749 ms.
         let silent_749 = rogue.clone()
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF")
-            + &at_ms(5749, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,360194,\"Deathmark\",1")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF",
+            )
+            + &at_ms(
+                5749,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,360194,\"Deathmark\",1",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,45438,\"Ice Block\",16,BUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&silent_749).slips.is_empty());
 
         // Physical offensive cooldown (school 1) into Cloak of Shadows (31224, magic-only) is silent.
         let phys_into_cloak = rogue
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-3,nil,0,0,31224,\"Cloak of Shadows\",32,BUFF")
-            + &at_ms(6000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-3,nil,0,0,360194,\"Deathmark\",1")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-3,nil,0,0,31224,\"Cloak of Shadows\",32,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-3,nil,0,0,31224,\"Cloak of Shadows\",32,BUFF",
+            )
+            + &at_ms(
+                6000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-3,nil,0,0,360194,\"Deathmark\",1",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-3,nil,0,0,31224,\"Cloak of Shadows\",32,BUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&phys_into_cloak).slips.is_empty());
     }
@@ -1959,27 +2116,46 @@ mod tests {
         let base = arena([(267, "", ""), (71, "", ""), (256, "", ""), (260, "", "")]);
         // Spell Reflection up for 900 ms (and removed 10 ms before REFLECT line, as in live logs).
         let reflected = base.clone()
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF")
-            + &at_ms(5890, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF",
+            )
+            + &at_ms(
+                5890,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF",
+            )
             + &missed(5900, 0, 1, 116858, "Chaos Bolt", 4, "REFLECT")
             + &end_match(20, 0);
         let r = run_round(&reflected);
         assert_eq!(r.slips.len(), 1);
         assert_eq!(r.slips[0].rule, "brst.bounce");
-        assert!(r.slips[0].fact.contains("Spell Reflection was up 0.9 s before Chaos Bolt landed"));
+        assert!(
+            r.slips[0]
+                .fact
+                .contains("Spell Reflection was up 0.9 s before Chaos Bolt landed")
+        );
 
         // Automatic effect (Pestilence 327093, Chilled 205708) stays silent.
         let auto_effect = base.clone()
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF",
+            )
             + &missed(6000, 0, 1, 327093, "Pestilence", 32, "REFLECT")
             + &missed(6100, 0, 1, 205708, "Chilled", 16, "REFLECT")
-            + &at_ms(7000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF")
+            + &at_ms(
+                7000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&auto_effect).slips.is_empty());
 
         // Reflect up < 500 ms stays silent.
         let too_fast = base
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,23920,\"Spell Reflection\",1,BUFF",
+            )
             + &missed(5499, 0, 1, 116858, "Chaos Bolt", 4, "REFLECT")
             + &end_match(20, 0);
         assert!(run_round(&too_fast).slips.is_empty());
@@ -1988,10 +2164,22 @@ mod tests {
     #[test]
     fn more_than_three_slips_are_all_counted_while_cards_cap_at_three() {
         let mut log = arena([(261, "", ""), (257, "", ""), (64, "", ""), (71, "", "")])
-            + &at_ms(2000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(7000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF");
+            + &at_ms(
+                2000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                7000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            );
         for i in 0..4u32 {
             log += &missed(11000 + i * 1000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE");
         }
@@ -2021,11 +2209,26 @@ mod tests {
                 ),
             );
         }
-        log += &line(1, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0x548,0,99,\"Test\",1");
-        log += &at_ms(2000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF");
-        log += &at_ms(7000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF");
-        log += &at_ms(8000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF");
-        log += &at_ms(10000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF");
+        log += &line(
+            1,
+            "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0x548,0,99,\"Test\",1",
+        );
+        log += &at_ms(
+            2000,
+            "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+        );
+        log += &at_ms(
+            7000,
+            "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+        );
+        log += &at_ms(
+            8000,
+            "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+        );
+        log += &at_ms(
+            10000,
+            "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+        );
         log += &line(11, "UNIT_DIED,0,nil,0,0,Player-1,nil,0x548,0,0");
 
         // Round 2 starts 1 second later: DR ledger must start empty (IMMUNE without prior stuns stays silent).
@@ -2040,13 +2243,19 @@ mod tests {
                 ),
             );
         }
-        log += &line(13, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0x548,0,99,\"Test\",1");
+        log += &line(
+            13,
+            "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0x548,0,99,\"Test\",1",
+        );
         log += &missed(14000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE");
         log += &line(16, "UNIT_DIED,0,nil,0,0,Player-1,nil,0x548,0,0");
 
         let rounds = parse::parse_str(&log);
         assert_eq!(rounds.len(), 2);
-        assert!(rounds[1].round.slips.is_empty(), "new Shuffle round must start with empty DR state");
+        assert!(
+            rounds[1].round.slips.is_empty(),
+            "new Shuffle round must start with empty DR state"
+        );
     }
 
     fn hp_sample(t_ms: u32, unit: u32, cur: u32, max: u32) -> String {
@@ -2089,34 +2298,78 @@ mod tests {
         let base = arena([(261, "", ""), (257, "", ""), (65, "", ""), (71, "", "")]);
         // Teammate HoJ (5s) at 4,000 ms; owner Cheap Shot at 5,500 ms (3.5s left, 1.5s after start) -> fires.
         let stacked = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF")
-            + &at_ms(5500, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF")
-            + &at_ms(9500, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                5500,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                9000,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
             + &end_match(20, 0);
         let r = run_round(&stacked);
         assert!(r.slips.iter().any(|s| s.rule == "ctl.stacked"));
 
         // Wave 2 test #4: 400 ms teammate timing race must be suppressed.
         let race = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF")
-            + &at_ms(4400, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
-            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF")
-            + &at_ms(9500, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                4400,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                9000,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(
-            run_round(&race).slips.iter().all(|s| s.rule != "ctl.stacked"),
+            run_round(&race)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.stacked"),
             "400 ms teammate race must be suppressed"
         );
 
         // Roots overlapping roots must stay silent.
         let roots = base
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,339,\"Entangling Roots\",8,DEBUFF")
-            + &at_ms(5500, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF")
-            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,339,\"Entangling Roots\",8,DEBUFF")
-            + &at_ms(9500, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,339,\"Entangling Roots\",8,DEBUFF",
+            )
+            + &at_ms(
+                5500,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF",
+            )
+            + &at_ms(
+                9000,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,339,\"Entangling Roots\",8,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,122,\"Frost Nova\",16,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&roots).slips.iter().all(|s| s.rule != "ctl.stacked"));
+        assert!(
+            run_round(&roots)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.stacked")
+        );
     }
 
     #[test]
@@ -2127,21 +2380,43 @@ mod tests {
         let calm = base.clone()
             + &hp_sample(9000, 0, 900, 1000)
             + &hp_sample(9000, 2, 950, 1000)
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
             + &hp_sample(12000, 0, 850, 1000)
             + &end_match(20, 0);
         let r = run_round(&calm);
-        assert!(r.slips.iter().any(|s| s.rule == "trk.calm"), "expected trk.calm: {:?}", r.slips);
+        assert!(
+            r.slips.iter().any(|s| s.rule == "trk.calm"),
+            "expected trk.calm: {:?}",
+            r.slips
+        );
 
         // Guard 1: stale health (> 2 s old) suppresses.
         let stale = base.clone()
             + &hp_sample(7000, 0, 900, 1000)
             + &hp_sample(9000, 2, 950, 1000)
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
             + &end_match(20, 0);
         assert!(run_round(&stale).slips.iter().all(|s| s.rule != "trk.calm"));
 
@@ -2149,56 +2424,138 @@ mod tests {
         let low_ally = base.clone()
             + &hp_sample(9000, 0, 900, 1000)
             + &hp_sample(9000, 2, 750, 1000)
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&low_ally).slips.iter().all(|s| s.rule != "trk.calm"));
+        assert!(
+            run_round(&low_ally)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.calm")
+        );
 
         // Guard 3: allied healer in hard CC suppresses.
         let healer_cc = base.clone()
             + &hp_sample(9000, 0, 900, 1000)
             + &hp_sample(9000, 2, 950, 1000)
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(8500, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
-            + &at_ms(12500, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF")
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                8500,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
+            + &at_ms(
+                12500,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&healer_cc).slips.iter().all(|s| s.rule != "trk.calm"));
+        assert!(
+            run_round(&healer_cc)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.calm")
+        );
 
         // Guard 4: enemy burst (Avatar 107574) active suppresses.
         let enemy_burst = base.clone()
             + &hp_sample(9000, 0, 900, 1000)
             + &hp_sample(9000, 2, 950, 1000)
-            + &at_ms(9000, "SPELL_CAST_SUCCESS,Player-3,nil,0,0,Player-3,nil,0,0,107574,\"Avatar\",1")
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
+            + &at_ms(
+                9000,
+                "SPELL_CAST_SUCCESS,Player-3,nil,0,0,Player-3,nil,0,0,107574,\"Avatar\",1",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&enemy_burst).slips.iter().all(|s| s.rule != "trk.calm"));
+        assert!(
+            run_round(&enemy_burst)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.calm")
+        );
 
         // Guard 5: own-team burst (Trueshot 288613) active suppresses offensive trinket.
         let own_burst = base.clone()
             + &hp_sample(9000, 0, 900, 1000)
             + &hp_sample(9000, 2, 950, 1000)
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
-            + &at_ms(10500, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,288613,\"Trueshot\",1")
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
+            + &at_ms(
+                10500,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,288613,\"Trueshot\",1",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&own_burst).slips.iter().all(|s| s.rule != "trk.calm"));
+        assert!(
+            run_round(&own_burst)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.calm")
+        );
 
         // Guard 6: teammate drops < 50% within 4 s suppresses.
         let drop_soon = base
             + &hp_sample(9000, 0, 900, 1000)
             + &hp_sample(9000, 2, 950, 1000)
-            + &at_ms(8000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9980, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1")
+            + &at_ms(
+                8000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9980,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,336126,\"Gladiator's Medallion\",1",
+            )
             + &hp_sample(13500, 2, 450, 1000)
             + &end_match(20, 0);
-        assert!(run_round(&drop_soon).slips.iter().all(|s| s.rule != "trk.calm"));
+        assert!(
+            run_round(&drop_soon)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.calm")
+        );
     }
 
     #[test]
@@ -2210,16 +2567,41 @@ mod tests {
         let missed_poly = base.clone()
             + &pos_ms(4000, 0, 0.0, 0.0)
             + &pos_ms(4000, 2, 20.0, 0.0)
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&missed_poly).slips.iter().any(|s| s.rule == "clr.linger"));
+        assert!(
+            run_round(&missed_poly)
+                .slips
+                .iter()
+                .any(|s| s.rule == "clr.linger")
+        );
 
         // 2. Passive/non-whitelisted SPELL_DISPEL (e.g. Disentanglement 389999) is ignored (still counts as undispelled).
         let passive = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &dispel_ev(8010, 2, 2, 389999, "Disentanglement Effect", 118, "Polymorph")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &dispel_ev(
+                8010,
+                2,
+                2,
+                389999,
+                "Disentanglement Effect",
+                118,
+                "Polymorph",
+            )
             + &end_match(20, 0);
         let r_pass = run_round(&passive);
         assert!(r_pass.slips.iter().any(|s| s.rule == "clr.linger"));
@@ -2227,9 +2609,18 @@ mod tests {
 
         // 3. REMOVED precedes DISPEL by 15 ms after 3.2 s -> paired cleanly to clr.slow (not clr.linger).
         let slow = base.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(7200, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(7215, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                7200,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                7215,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2",
+            )
             + &dispel_ev(7215, 0, 2, 527, "Purify", 118, "Polymorph")
             + &end_match(20, 0);
         let r_slow = run_round(&slow);
@@ -2238,38 +2629,97 @@ mod tests {
 
         // 4. Healer controlled for the whole Polymorph suppresses clr.linger.
         let cc_healer = base.clone()
-            + &at_ms(3500, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8500, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
+            + &at_ms(
+                3500,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8500,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&cc_healer).slips.iter().all(|s| !s.rule.starts_with("clr.")));
+        assert!(
+            run_round(&cc_healer)
+                .slips
+                .iter()
+                .all(|s| !s.rule.starts_with("clr."))
+        );
 
         // 5. Purify on 8 s cooldown suppresses clr.linger.
         let on_cd = base.clone()
-            + &at_ms(2000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                2000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&on_cd).slips.iter().all(|s| !s.rule.starts_with("clr.")));
+        assert!(
+            run_round(&on_cd)
+                .slips
+                .iter()
+                .all(|s| !s.rule.starts_with("clr."))
+        );
 
         // 6. Over 40 yd range suppresses clr.linger.
         let oor = base.clone()
             + &pos_ms(4000, 0, 0.0, 0.0)
             + &pos_ms(4000, 2, 48.0, 0.0)
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&oor).slips.iter().all(|s| !s.rule.starts_with("clr.")));
+        assert!(
+            run_round(&oor)
+                .slips
+                .iter()
+                .all(|s| !s.rule.starts_with("clr."))
+        );
 
         // 7. Unstable Affliction (316099) on teammate suppresses magic dispel finding.
         let with_ua = base
-            + &at_ms(3000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,316099,\"Unstable Affliction\",32,DEBUFF")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,316099,\"Unstable Affliction\",32,DEBUFF")
+            + &at_ms(
+                3000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,316099,\"Unstable Affliction\",32,DEBUFF",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,316099,\"Unstable Affliction\",32,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&with_ua).slips.iter().all(|s| !s.rule.starts_with("clr.")));
+        assert!(
+            run_round(&with_ua)
+                .slips
+                .iter()
+                .all(|s| !s.rule.starts_with("clr."))
+        );
     }
 
     #[test]
@@ -2277,26 +2727,42 @@ mod tests {
         let base = arena([(71, "", ""), (261, "", ""), (256, "", ""), (257, "", "")]);
         // Only 1 dodged Mortal Strike -> silent.
         let one = base.clone()
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF",
+            )
             + &missed(6000, 0, 1, 12294, "Mortal Strike", 1, "DODGE")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF")
+            + &at_ms(
+                10000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF",
+            )
             + &end_match(20, 0);
         assert!(run_round(&one).slips.iter().all(|s| s.rule != "brst.evade"));
 
         // 2 dodged whitelisted physical abilities after 750 ms -> fires.
-        let two = base
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF")
-            + &missed(6000, 0, 1, 12294, "Mortal Strike", 1, "DODGE")
-            + &missed(7200, 0, 1, 7384, "Overpower", 1, "DODGE")
-            + &at_ms(10000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF")
-            + &end_match(20, 0);
+        let two =
+            base + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF",
+            ) + &missed(6000, 0, 1, 12294, "Mortal Strike", 1, "DODGE")
+                + &missed(7200, 0, 1, 7384, "Overpower", 1, "DODGE")
+                + &at_ms(
+                    10000,
+                    "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-1,nil,0,0,5277,\"Evasion\",1,BUFF",
+                )
+                + &end_match(20, 0);
         assert!(run_round(&two).slips.iter().any(|s| s.rule == "brst.evade"));
     }
 
     #[test]
     fn sav_redline_respects_1499ms_vs_1500ms_and_death_suppression() {
         // Owner: MM Hunter (254) with Survival of the Fittest (entry 126488).
-        let base = arena([(254, "(1,126488,1)", ""), (267, "", ""), (256, "", ""), (71, "", "")]);
+        let base = arena([
+            (254, "(1,126488,1)", ""),
+            (267, "", ""),
+            (256, "", ""),
+            (71, "", ""),
+        ]);
         let dmg_line = |t_ms: u32| {
             at_ms(
                 t_ms,
@@ -2312,7 +2778,10 @@ mod tests {
             + &hp_sample(7000, 0, 600, 1000)
             + &end_match(20, 0);
         assert!(
-            run_round(&under).slips.iter().all(|s| s.rule != "sav.redline"),
+            run_round(&under)
+                .slips
+                .iter()
+                .all(|s| s.rule != "sav.redline"),
             "1,499 ms under 35% must stay silent"
         );
 
@@ -2326,7 +2795,11 @@ mod tests {
             + &end_match(20, 0);
         let r_exact = run_round(&exact);
         assert_eq!(
-            r_exact.slips.iter().filter(|s| s.rule == "sav.redline").count(),
+            r_exact
+                .slips
+                .iter()
+                .filter(|s| s.rule == "sav.redline")
+                .count(),
             1,
             "1,500 ms under 35% must fire sav.redline"
         );
@@ -2346,7 +2819,10 @@ mod tests {
             "following death must suppress sav.redline"
         );
         assert!(
-            r_dead.death_findings.iter().any(|d| d.actor.side == Side::Owner),
+            r_dead
+                .death_findings
+                .iter()
+                .any(|d| d.actor.side == Side::Owner),
             "death finding must still be present"
         );
     }
@@ -2356,27 +2832,57 @@ mod tests {
         let base = arena([(70, "", ""), (264, "", ""), (256, "", ""), (71, "", "")]);
         // Targeted Hammer of Justice (853) with no aura or miss within 1.2 s -> fires.
         let empty = base.clone()
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2")
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&empty).slips.iter().any(|s| s.rule == "ctl.empty"));
+        assert!(
+            run_round(&empty)
+                .slips
+                .iter()
+                .any(|s| s.rule == "ctl.empty")
+        );
 
         // Suppressed when enemy Shaman dropped Grounding Totem (204336).
         let grounded = base.clone()
-            + &at_ms(4500, "SPELL_CAST_SUCCESS,Player-1,nil,0,0,Player-1,nil,0,0,204336,\"Grounding Totem\",8")
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2")
+            + &at_ms(
+                4500,
+                "SPELL_CAST_SUCCESS,Player-1,nil,0,0,Player-1,nil,0,0,204336,\"Grounding Totem\",8",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&grounded).slips.iter().all(|s| s.rule != "ctl.empty"));
+        assert!(
+            run_round(&grounded)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.empty")
+        );
 
         // Suppressed when SPELL_MISSED IMMUNE arrives 800 ms later (DR-immune melee timing).
         let late_immune = base.clone()
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2")
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
             + &missed(5800, 0, 1, 853, "Hammer of Justice", 2, "IMMUNE")
             + &end_match(20, 0);
-        assert!(run_round(&late_immune).slips.iter().all(|s| s.rule != "ctl.empty"));
+        assert!(
+            run_round(&late_immune)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.empty")
+        );
 
         // AoE Blinding Light (115750) is excluded by design.
         let aoe = base
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,115750,\"Blinding Light\",2")
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,115750,\"Blinding Light\",2",
+            )
             + &end_match(20, 0);
         assert!(run_round(&aoe).slips.iter().all(|s| s.rule != "ctl.empty"));
     }
@@ -2384,30 +2890,66 @@ mod tests {
     #[test]
     fn clr_haven_fires_for_stuns_only_and_stays_silent_for_fear() {
         // Owner: Retribution Paladin (70) with PvP talent Blessing of Sanctuary (210256).
-        let ret = arena([(70, "", "0,210256"), (261, "", ""), (256, "", ""), (267, "", "")]);
+        let ret = arena([
+            (70, "", "0,210256"),
+            (261, "", ""),
+            (256, "", ""),
+            (267, "", ""),
+        ]);
         // Teammate healer stunned 4 s with Sanctuary ready -> fires clr.haven.
         let stunned = ret.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&stunned).slips.iter().any(|s| s.rule == "clr.haven"));
+        assert!(
+            run_round(&stunned)
+                .slips
+                .iter()
+                .any(|s| s.rule == "clr.haven")
+        );
 
         // Wave 2 test #5: silent for Fear (118699) until Q3 closes.
         let feared = ret.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,118699,\"Fear\",32,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(
-            run_round(&feared).slips.iter().all(|s| s.rule != "clr.haven"),
+            run_round(&feared)
+                .slips
+                .iter()
+                .all(|s| s.rule != "clr.haven"),
             "Sanctuary must remain silent for Fear until Q3 live capture closes"
         );
 
         // Silent without PvP talent 210256 selected.
         let no_pvp = arena([(70, "", ""), (261, "", ""), (256, "", ""), (267, "", "")])
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&no_pvp).slips.iter().all(|s| s.rule != "clr.haven"));
+        assert!(
+            run_round(&no_pvp)
+                .slips
+                .iter()
+                .all(|s| s.rule != "clr.haven")
+        );
     }
 
     #[test]
@@ -2416,33 +2958,83 @@ mod tests {
         let base = arena([(254, "", ""), (71, "", ""), (256, "", ""), (267, "", "")]);
         let overlap = base.clone()
             + &hp_sample(5500, 0, 750, 1000)
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF")
-            + &at_ms(6000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF",
+            )
+            + &at_ms(
+                6000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&overlap).slips.iter().any(|s| s.rule == "sav.double"));
+        assert!(
+            run_round(&overlap)
+                .slips
+                .iter()
+                .any(|s| s.rule == "sav.double")
+        );
 
         // Below 40% health -> suppressed.
         let low_hp = base.clone()
             + &hp_sample(5500, 0, 300, 1000)
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF")
-            + &at_ms(6000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF",
+            )
+            + &at_ms(
+                6000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,53480,\"Roar of Sacrifice\",1,BUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF",
+            )
             + &end_match(20, 0);
-        assert!(run_round(&low_hp).slips.iter().all(|s| s.rule != "sav.double"));
+        assert!(
+            run_round(&low_hp)
+                .slips
+                .iter()
+                .all(|s| s.rule != "sav.double")
+        );
 
         // Shuffle cross-caster (Ally Pain Suppression + Owner SotF) -> suppressed.
-        let shuf_cross = base
-            .replace("2v2", "Rated Solo Shuffle")
+        let shuf_cross = base.replace("2v2", "Rated Solo Shuffle")
             + &hp_sample(5500, 0, 800, 1000)
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-0,nil,0,0,33206,\"Pain Suppression\",2,BUFF")
-            + &at_ms(6000, "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-0,nil,0,0,33206,\"Pain Suppression\",2,BUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-0,nil,0,0,33206,\"Pain Suppression\",2,BUFF",
+            )
+            + &at_ms(
+                6000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-0,nil,0,0,33206,\"Pain Suppression\",2,BUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-0,nil,0,0,264735,\"Survival of the Fittest\",1,BUFF",
+            )
             + &at_ms(15000, "UNIT_DIED,0,nil,0,0,Player-1,nil,0,0,0");
-        assert!(run_round(&shuf_cross).slips.iter().all(|s| s.rule != "sav.double"));
+        assert!(
+            run_round(&shuf_cross)
+                .slips
+                .iter()
+                .all(|s| s.rule != "sav.double")
+        );
     }
 
     #[test]
@@ -2451,17 +3043,30 @@ mod tests {
         // First damage at 2 s, Kidney Shot cast at 5 s -> ready at 35 s -> round ends at 100 s (65 s gap).
         let base = arena([(259, "", ""), (257, "", ""), (256, "", ""), (71, "", "")])
             + &hit(2, 1, 1)
-            + &at_ms(5000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,408,\"Kidney Shot\",1");
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,408,\"Kidney Shot\",1",
+            );
         let fired = run_round(&(base.clone() + &end_match(100, 0)));
-        let shelf: Vec<_> = fired.slips.iter().filter(|s| s.rule == "cd.shelf").collect();
+        let shelf: Vec<_> = fired
+            .slips
+            .iter()
+            .filter(|s| s.rule == "cd.shelf")
+            .collect();
         assert_eq!(shelf.len(), 1);
         assert_eq!(shelf[0].spell_id, 408);
 
         // If owner spent 6 s in Polymorph during [35s, 100s], net idle = 59 s < 60 s -> suppressed!
         let cced = run_round(
             &(base
-                + &at_ms(50000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-                + &at_ms(56000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+                + &at_ms(
+                    50000,
+                    "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+                )
+                + &at_ms(
+                    56000,
+                    "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+                )
                 + &end_match(100, 0)),
         );
         assert!(
@@ -2473,30 +3078,56 @@ mod tests {
     #[test]
     fn brst_solo_is_3v3_only_low_confidence_and_respects_partner_and_healer_guards() {
         // Owner: Sub Rogue (261, Shadow Blades 121471 90s), Ally: Arms Warrior (71), Enemy Healer: Disc Priest (256).
-        let base_3v3 = arena([(261, "", ""), (256, "", ""), (71, "", ""), (64, "", "")])
-            .replace("2v2", "3v3");
+        let base_3v3 =
+            arena([(261, "", ""), (256, "", ""), (71, "", ""), (64, "", "")]).replace("2v2", "3v3");
         let solo = base_3v3.clone()
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,121471,\"Shadow Blades\",32")
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,121471,\"Shadow Blades\",32",
+            )
             + &hp_sample(12000, 3, 800, 1000)
             + &end_match(25, 0);
         let r = run_round(&solo);
-        let s_solo = r.slips.iter().find(|s| s.rule == "brst.solo").expect("3v3 solo burst should fire");
+        let s_solo = r
+            .slips
+            .iter()
+            .find(|s| s.rule == "brst.solo")
+            .expect("3v3 solo burst should fire");
         assert_eq!(s_solo.confidence, "Low");
 
         // 2v2 -> suppressed by bracket guard.
         let in_2v2 = arena([(261, "", ""), (256, "", ""), (71, "", ""), (64, "", "")])
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,121471,\"Shadow Blades\",32")
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,121471,\"Shadow Blades\",32",
+            )
             + &hp_sample(12000, 3, 800, 1000)
             + &end_match(25, 0);
-        assert!(run_round(&in_2v2).slips.iter().all(|s| s.rule != "brst.solo"));
+        assert!(
+            run_round(&in_2v2)
+                .slips
+                .iter()
+                .all(|s| s.rule != "brst.solo")
+        );
 
         // Teammate Avatar (107574) within 5 s -> suppressed.
         let synced = base_3v3
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,121471,\"Shadow Blades\",32")
-            + &at_ms(11000, "SPELL_CAST_SUCCESS,Player-2,nil,0,0,Player-2,nil,0,0,107574,\"Avatar\",1")
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,121471,\"Shadow Blades\",32",
+            )
+            + &at_ms(
+                11000,
+                "SPELL_CAST_SUCCESS,Player-2,nil,0,0,Player-2,nil,0,0,107574,\"Avatar\",1",
+            )
             + &hp_sample(12000, 3, 800, 1000)
             + &end_match(25, 0);
-        assert!(run_round(&synced).slips.iter().all(|s| s.rule != "brst.solo"));
+        assert!(
+            run_round(&synced)
+                .slips
+                .iter()
+                .all(|s| s.rule != "brst.solo")
+        );
     }
 
     #[test]
@@ -2507,27 +3138,60 @@ mod tests {
 
         // Live 12.1.7 Unstable Affliction (1259790) on teammate suppresses clr.linger.
         let linger_ua = base.clone()
-            + &at_ms(3000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(8000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF")
+            + &at_ms(
+                3000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(
-            run_round(&linger_ua).slips.iter().all(|s| s.rule != "clr.linger"),
+            run_round(&linger_ua)
+                .slips
+                .iter()
+                .all(|s| s.rule != "clr.linger"),
             "UA 1259790 must suppress clr.linger"
         );
 
         // Live 12.1.7 Unstable Affliction (1259790) on teammate suppresses clr.slow too.
         let slow_ua = base
-            + &at_ms(3000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(7200, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(7215, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2")
+            + &at_ms(
+                3000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                7200,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                7215,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2",
+            )
             + &dispel_ev(7215, 0, 2, 527, "Purify", 118, "Polymorph")
-            + &at_ms(12000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF")
+            + &at_ms(
+                12000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-2,nil,0,0,1259790,\"Unstable Affliction\",32,DEBUFF",
+            )
             + &end_match(20, 0);
         assert!(
-            run_round(&slow_ua).slips.iter().all(|s| s.rule != "clr.slow"),
+            run_round(&slow_ua)
+                .slips
+                .iter()
+                .all(|s| s.rule != "clr.slow"),
             "UA 1259790 must suppress clr.slow"
         );
     }
@@ -2548,15 +3212,24 @@ mod tests {
         let split_stun = rogue.clone()
             + &dmg_line(4500)
             + &hp_sample(5000, 0, 250, 1000)
-            + &at_ms(6200, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF")
+            + &at_ms(
+                6200,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF",
+            )
             + &hp_sample(6700, 0, 220, 1000)
-            + &at_ms(7200, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF")
+            + &at_ms(
+                7200,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF",
+            )
             + &dmg_line(7500)
             + &hp_sample(8400, 0, 260, 1000)
             + &hp_sample(9500, 0, 700, 1000)
             + &end_match(20, 0);
         assert!(
-            run_round(&split_stun).slips.iter().all(|s| s.rule != "sav.redline"),
+            run_round(&split_stun)
+                .slips
+                .iter()
+                .all(|s| s.rule != "sav.redline"),
             "mid-episode stun leaving only 1.2 s continuous free stretches must suppress sav.redline"
         );
 
@@ -2565,9 +3238,15 @@ mod tests {
         let partial_stun = rogue.clone()
             + &dmg_line(4500)
             + &hp_sample(5000, 0, 250, 1000)
-            + &at_ms(5000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF")
+            + &at_ms(
+                5000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF",
+            )
             + &hp_sample(6500, 0, 230, 1000)
-            + &at_ms(7000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF")
+            + &at_ms(
+                7000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,132169,\"Storm Bolt\",1,DEBUFF",
+            )
             + &dmg_line(7500)
             + &hp_sample(8200, 0, 240, 1000)
             + &hp_sample(9000, 0, 250, 1000)
@@ -2589,7 +3268,10 @@ mod tests {
         // (c) Late-ready cooldown: Crimson Vial (30 s CD) cast at 10,000 ms comes off CD at
         //     40,000 ms. Low-HP episode 38,000..41,400 leaves only 1.4 s ready -> suppressed.
         let late_cd_short = rogue.clone()
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,185311,\"Crimson Vial\",8")
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,185311,\"Crimson Vial\",8",
+            )
             + &dmg_line(37500)
             + &hp_sample(38000, 0, 250, 1000)
             + &dmg_line(39500)
@@ -2598,13 +3280,19 @@ mod tests {
             + &hp_sample(42500, 0, 700, 1000)
             + &end_match(50, 0);
         assert!(
-            run_round(&late_cd_short).slips.iter().all(|s| s.rule != "sav.redline"),
+            run_round(&late_cd_short)
+                .slips
+                .iter()
+                .all(|s| s.rule != "sav.redline"),
             "late-ready cooldown leaving < 1.5 s ready must suppress sav.redline"
         );
 
         // (d) Late-ready cooldown leaving 1.6 s ready (40,000..41,600) -> fires and quotes 1.6 s at 40,000 ms.
         let late_cd_ok = rogue
-            + &at_ms(10000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,185311,\"Crimson Vial\",8")
+            + &at_ms(
+                10000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0,0,185311,\"Crimson Vial\",8",
+            )
             + &dmg_line(37500)
             + &hp_sample(38000, 0, 250, 1000)
             + &dmg_line(39500)
@@ -2631,10 +3319,22 @@ mod tests {
         // 1. clr.linger with owner CCd for first 2.5 s of a 5.0 s Polymorph -> quotes 2.5 s.
         let disc = arena([(256, "", ""), (64, "", ""), (71, "", ""), (265, "", "")]);
         let linger_cc = disc.clone()
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(6500, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                6500,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            )
+            + &at_ms(
+                9000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         let r_cc = run_round(&linger_cc);
         let s_cc = r_cc
@@ -2649,11 +3349,17 @@ mod tests {
         );
 
         // 2. clr.linger with Purify (8 s CD) on cooldown for first 2.0 s of a 4.0 s Polymorph -> quotes 2.0 s.
-        let linger_cd = disc
-            + &at_ms(1000, "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2")
-            + &at_ms(7000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &at_ms(11000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF")
-            + &end_match(20, 0);
+        let linger_cd =
+            disc + &at_ms(
+                1000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0,0,527,\"Purify\",2",
+            ) + &at_ms(
+                7000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            ) + &at_ms(
+                11000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            ) + &end_match(20, 0);
         let r_cd = run_round(&linger_cd);
         let s_cd = r_cd
             .slips
@@ -2667,13 +3373,26 @@ mod tests {
         );
 
         // 3. clr.haven with Ret Paladin Feared for first 2.0 s of a 4.5 s Kidney Shot -> quotes 2.5 s.
-        let ret = arena([(70, "", "0,210256"), (261, "", ""), (256, "", ""), (267, "", "")]);
-        let haven_cc = ret
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &at_ms(6000, "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF")
-            + &at_ms(8500, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF")
-            + &end_match(20, 0);
+        let ret = arena([
+            (70, "", "0,210256"),
+            (261, "", ""),
+            (256, "", ""),
+            (267, "", ""),
+        ]);
+        let haven_cc =
+            ret + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            ) + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            ) + &at_ms(
+                6000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118699,\"Fear\",32,DEBUFF",
+            ) + &at_ms(
+                8500,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            ) + &end_match(20, 0);
         let r_haven = run_round(&haven_cc);
         let s_haven = r_haven
             .slips
@@ -2692,9 +3411,18 @@ mod tests {
         // 1. German client Purify (527) SPELL_CAST_FAILED with non-English LoS text suppresses clr.linger.
         let disc = arena([(256, "", ""), (64, "", ""), (71, "", ""), (265, "", "")]);
         let german_dispel_fail = disc
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Verwandlung\",64,DEBUFF")
-            + &at_ms(5500, "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,527,\"Läutern\",2,\"Ziel nicht im Sichtfeld\"")
-            + &at_ms(9000, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Verwandlung\",64,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Verwandlung\",64,DEBUFF",
+            )
+            + &at_ms(
+                5500,
+                "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,527,\"Läutern\",2,\"Ziel nicht im Sichtfeld\"",
+            )
+            + &at_ms(
+                9000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Verwandlung\",64,DEBUFF",
+            )
             + &end_match(20, 0);
         let r_dispel = run_round(&german_dispel_fail);
         assert!(
@@ -2704,11 +3432,25 @@ mod tests {
         );
 
         // 2. French client Blessing of Sanctuary (210256) SPELL_CAST_FAILED suppresses clr.haven.
-        let ret = arena([(70, "", "0,210256"), (261, "", ""), (256, "", ""), (267, "", "")]);
+        let ret = arena([
+            (70, "", "0,210256"),
+            (261, "", ""),
+            (256, "", ""),
+            (267, "", ""),
+        ]);
         let french_haven_fail = ret
-            + &at_ms(4000, "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Aiguillon perfide\",1,DEBUFF")
-            + &at_ms(5000, "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,210256,\"Bénédiction de sanctuaire\",2,\"La cible n'est pas dans le champ de vision\"")
-            + &at_ms(8500, "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Aiguillon perfide\",1,DEBUFF")
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Aiguillon perfide\",1,DEBUFF",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,210256,\"Bénédiction de sanctuaire\",2,\"La cible n'est pas dans le champ de vision\"",
+            )
+            + &at_ms(
+                8500,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,408,\"Aiguillon perfide\",1,DEBUFF",
+            )
             + &end_match(20, 0);
         let r_haven = run_round(&french_haven_fail);
         assert!(

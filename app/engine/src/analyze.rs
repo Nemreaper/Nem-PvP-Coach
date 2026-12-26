@@ -33,7 +33,11 @@ pub(crate) fn mark_situational(r: &mut crate::Round) {
         }
         _ => false,
     };
-    let keep_flags: Vec<bool> = r.findings.iter().map(|f| !is_situational_unused(f)).collect();
+    let keep_flags: Vec<bool> = r
+        .findings
+        .iter()
+        .map(|f| !is_situational_unused(f))
+        .collect();
     let keep_all_flags: Vec<bool> = r
         .all_findings
         .iter()
@@ -42,7 +46,8 @@ pub(crate) fn mark_situational(r: &mut crate::Round) {
     let mut keep_it = keep_flags.into_iter();
     r.findings.retain(|_| keep_it.next().unwrap_or(true));
     let mut keep_all_it = keep_all_flags.into_iter();
-    r.all_findings.retain(|_| keep_all_it.next().unwrap_or(true));
+    r.all_findings
+        .retain(|_| keep_all_it.next().unwrap_or(true));
 }
 impl Event {
     pub(super) fn cast(&self) -> bool {
@@ -148,8 +153,7 @@ fn dedup_spell_casts<'a>(s: &Segment, spell: &SpellDef, casts: Vec<&'a Event>) -
     deduped
 }
 fn is_actor_source(s: &Segment, src: UnitId, include_pet_casts: bool) -> bool {
-    src == s.me
-        || (include_pet_casts && s.owners.get(&src).is_some_and(|&owner| owner == s.me))
+    src == s.me || (include_pet_casts && s.owners.get(&src).is_some_and(|&owner| owner == s.me))
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +429,10 @@ fn attempt_for_spell<'a>(
             String::new()
         });
         (
-            format!("The kick was late by {late_ms} ms after {} completed.", c.name),
+            format!(
+                "The kick was late by {late_ms} ms after {} completed.",
+                c.name
+            ),
             KickOutcome::Late {
                 spell: c.name.clone(),
                 late_ms,
@@ -521,9 +528,7 @@ fn possible(
         }
         let is_heal = classes::is_important_heal(e.id);
         if (!classes::is_important_cast(e.id) && !is_heal)
-            || s.players
-                .get(&e.src)
-                .is_none_or(|p| p.team == owner_team)
+            || s.players.get(&e.src).is_none_or(|p| p.team == owner_team)
         {
             continue;
         }
@@ -904,7 +909,12 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
         );
     }
     let landed = r.kicks.iter().filter(|k| k.landed).count();
-    if let Some(anchor) = r.kicks.iter().find(|k| k.landed).or_else(|| r.kicks.first()) {
+    if let Some(anchor) = r
+        .kicks
+        .iter()
+        .find(|k| k.landed)
+        .or_else(|| r.kicks.first())
+    {
         let tip = if let Some(miss) = r.kicks.iter().find(|k| !k.landed) {
             let time = miss.at_ms / 1000;
             if r.kicks.len() - landed == 1 {
@@ -1418,9 +1428,30 @@ mod tests {
         s.me = me;
         s.r.duration_ms = 20_000;
         s.r.replay.build = SUPPORTED_BUILD.into();
-        s.players.insert(me, parse::Player { team: 0, spec: 254, ..Default::default() });
-        s.players.insert(ally, parse::Player { team: 0, spec: 265, ..Default::default() });
-        s.players.insert(enemy, parse::Player { team: 1, spec: 256, ..Default::default() });
+        s.players.insert(
+            me,
+            parse::Player {
+                team: 0,
+                spec: 254,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            ally,
+            parse::Player {
+                team: 0,
+                spec: 265,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            enemy,
+            parse::Player {
+                team: 1,
+                spec: 256,
+                ..Default::default()
+            },
+        );
         s.owners.insert(ally_pet, ally);
         s.events = vec![
             Event {
@@ -1465,8 +1496,22 @@ mod tests {
         s.me = me;
         s.r.duration_ms = 20_000;
         s.r.replay.build = SUPPORTED_BUILD.into();
-        s.players.insert(me, parse::Player { team: 0, spec: 254, ..Default::default() });
-        s.players.insert(enemy, parse::Player { team: 1, spec: 256, ..Default::default() });
+        s.players.insert(
+            me,
+            parse::Player {
+                team: 0,
+                spec: 254,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            enemy,
+            parse::Player {
+                team: 1,
+                spec: 256,
+                ..Default::default()
+            },
+        );
         s.events = vec![
             Event {
                 at: 5000,
@@ -1525,8 +1570,10 @@ mod review_tests {
         assert!(k.reason.contains("Collapsing Star started 263 ms"));
         assert!(!k.reason.contains("late"));
         assert!(t.unwrap().contains("whether Collapsing Star"));
-        s.events
-            .insert(3, event(q, 1200, 2, "Collapsing Star", EventKind::SpellCastFailed));
+        s.events.insert(
+            3,
+            event(q, 1200, 2, "Collapsing Star", EventKind::SpellCastFailed),
+        );
         assert!(!attempt(&s, &s.events[4]).0.reason.contains("late"));
     }
     #[test]
@@ -1833,8 +1880,22 @@ mod review_tests {
         let q = s.guids.intern("q");
         s.me = p;
         s.r.replay.build = SUPPORTED_BUILD.into();
-        s.players.insert(p, parse::Player { team: 0, spec: 254, ..Default::default() });
-        s.players.insert(q, parse::Player { team: 1, spec: 257, ..Default::default() });
+        s.players.insert(
+            p,
+            parse::Player {
+                team: 0,
+                spec: 254,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            q,
+            parse::Player {
+                team: 1,
+                spec: 257,
+                ..Default::default()
+            },
+        );
 
         // 1. Expanded catalog includes Polymorph (118) without needing low enemy HP.
         s.events = vec![
@@ -1892,8 +1953,22 @@ mod review_tests {
         let p2 = s2.guids.intern("p");
         let q2 = s2.guids.intern("q");
         s2.me = p2;
-        s2.players.insert(p2, parse::Player { team: 0, spec: 254, ..Default::default() });
-        s2.players.insert(q2, parse::Player { team: 1, spec: 64, ..Default::default() });
+        s2.players.insert(
+            p2,
+            parse::Player {
+                team: 0,
+                spec: 254,
+                ..Default::default()
+            },
+        );
+        s2.players.insert(
+            q2,
+            parse::Player {
+                team: 1,
+                spec: 64,
+                ..Default::default()
+            },
+        );
         s2.events = vec![
             Event {
                 at: 5000,
@@ -1914,7 +1989,11 @@ mod review_tests {
             },
         ];
         let (k, tip) = attempt(&s2, &s2.events[1]);
-        assert!(k.reason.contains("Kicked after a stopped Polymorph cast"), "got: {}", k.reason);
+        assert!(
+            k.reason.contains("Kicked after a stopped Polymorph cast"),
+            "got: {}",
+            k.reason
+        );
         assert!(tip.unwrap().contains("movement or a fake"));
     }
 
@@ -2085,8 +2164,16 @@ mod review_tests {
             "all actionable mistakes (>3) must be counted in Trends/Review: {mistakes:?}"
         );
         assert!(mistakes.iter().any(|m| m.kind.contains("Died with")));
-        assert!(mistakes.iter().any(|m| m.kind == "Kick after the cast finished"));
-        assert!(mistakes.iter().any(|m| m.kind == "Medallion, then new control"));
+        assert!(
+            mistakes
+                .iter()
+                .any(|m| m.kind == "Kick after the cast finished")
+        );
+        assert!(
+            mistakes
+                .iter()
+                .any(|m| m.kind == "Medallion, then new control")
+        );
         assert!(mistakes.iter().any(|m| m.kind.ends_with(" unused")));
     }
 }

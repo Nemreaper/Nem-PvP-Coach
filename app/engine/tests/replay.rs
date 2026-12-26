@@ -135,7 +135,13 @@ fn casts_around_pins_causal_enemy_cast_and_owner_kick_at_tight_row_limits() {
     };
     log += &named(8870, "SPELL_CAST_SUCCESS", 0, 19434, "Aimed Shot");
     log += &named(8875, "SPELL_CAST_SUCCESS", 0, 185358, "Arcane Shot");
-    log += &named(9750, "SPELL_CAST_SUCCESS", 0, 264735, "Survival of the Fittest");
+    log += &named(
+        9750,
+        "SPELL_CAST_SUCCESS",
+        0,
+        264735,
+        "Survival of the Fittest",
+    );
     log += &named(7500, "SPELL_CAST_START", 1, 116858, "Chaos Bolt");
     log += &named(9937, "SPELL_CAST_SUCCESS", 1, 116858, "Chaos Bolt");
     log += &named(10000, "SPELL_CAST_SUCCESS", 0, 147362, "Counter Shot");
@@ -168,7 +174,10 @@ fn mirror_specs_owner_target_and_immunity_flag_are_distinguished() {
     for (i, team, spec) in [(0, 0, 254), (1, 0, 264), (2, 1, 264), (3, 1, 267)] {
         log += &line(
             0,
-            &format!("COMBATANT_INFO,Player-{i},{team},{}{spec},[]", "0,".repeat(22)),
+            &format!(
+                "COMBATANT_INFO,Player-{i},{team},{}{spec},[]",
+                "0,".repeat(22)
+            ),
         );
     }
     log += &line(
@@ -271,7 +280,10 @@ fn readiness_handles_persisted_cast_times_aliases_pet_casts_and_legacy_rows() {
         cast_times: vec![],
         ..Default::default()
     };
-    assert_eq!(snap.cooldown_readiness(10_000, &cd_legacy), Readiness::Ready);
+    assert_eq!(
+        snap.cooldown_readiness(10_000, &cd_legacy),
+        Readiness::Ready
+    );
     let cd_legacy_1chg = Cooldown {
         charges: 1,
         ..cd_legacy
@@ -406,7 +418,11 @@ fn slice_validation_rejects_mutated_ends_malformed_shuffle_and_flipped_2v2_winne
     ] {
         let mutated_end = sec_line(270, bad);
         assert_eq!(mutated_end.len(), orig_end.len());
-        fs::write(&log_path, format!("{header}{round1}{round2_body}{mutated_end}")).unwrap();
+        fs::write(
+            &log_path,
+            format!("{header}{round1}{round2_body}{mutated_end}"),
+        )
+        .unwrap();
         assert!(!quick_check_match_slice(shuffle), "should reject {bad}");
         assert_eq!(
             extract_match_slice(shuffle),
@@ -441,7 +457,10 @@ fn slice_validation_rejects_mutated_ends_malformed_shuffle_and_flipped_2v2_winne
             t + 1,
             "SPELL_CAST_SUCCESS,Player-0,\"Self\",0x511,0,Player-2,\"Foe\",0x548,0,19434,\"Aimed Shot\",1",
         );
-        s += &sec_line(t + 10, &format!("ARENA_MATCH_END,{winner},10,{mmr0},{mmr1}"));
+        s += &sec_line(
+            t + 10,
+            &format!("ARENA_MATCH_END,{winner},10,{mmr0},{mmr1}"),
+        );
         s
     };
 

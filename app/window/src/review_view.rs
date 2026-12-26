@@ -119,7 +119,11 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Rou
     let source_avail = app.source_log_availability(m);
     let source_ok = source_avail == SourceAvailability::Available;
     let export_resp = ui
-        .interact(export_rect, ui.scope_id().with("export_zip"), Sense::click())
+        .interact(
+            export_rect,
+            ui.scope_id().with("export_zip"),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let export_fill = if source_ok && export_resp.hovered() {
         SURFACE2
@@ -137,7 +141,10 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Rou
     p.rect_stroke(
         export_rect,
         5.0,
-        Stroke::new(if export_resp.has_focus() { 1.5 } else { 1.0 }, export_stroke),
+        Stroke::new(
+            if export_resp.has_focus() { 1.5 } else { 1.0 },
+            export_stroke,
+        ),
         StrokeKind::Inside,
     );
     p.text(
@@ -912,17 +919,25 @@ fn verdict_strip(
     {
         use crate::paths::CalibrationVerdict;
         let rule = m.rule.as_deref().unwrap_or("other");
-        let current = app.calibration.verdict_for(round_id, m.at_ms, rule, &m.text);
+        let current = app
+            .calibration
+            .verdict_for(round_id, m.at_ms, rule, &m.text);
         let btn_h = 24.0;
         let not_fair_w = 66.0;
         let fair_w = 46.0;
         let gap = 6.0;
         let not_fair_rect = Rect::from_min_size(
-            pos2(clock_box.left() - 14.0 - not_fair_w, rect.center().y - btn_h / 2.0),
+            pos2(
+                clock_box.left() - 14.0 - not_fair_w,
+                rect.center().y - btn_h / 2.0,
+            ),
             vec2(not_fair_w, btn_h),
         );
         let fair_rect = Rect::from_min_size(
-            pos2(not_fair_rect.left() - gap - fair_w, rect.center().y - btn_h / 2.0),
+            pos2(
+                not_fair_rect.left() - gap - fair_w,
+                rect.center().y - btn_h / 2.0,
+            ),
             vec2(fair_w, btn_h),
         );
         text_right = fair_rect.left() - 14.0;
@@ -938,7 +953,11 @@ fn verdict_strip(
                         tip: &str|
          -> bool {
             let resp = ui
-                .interact(r, ui.scope_id().with((id_salt, round_id, m.at_ms)), Sense::click())
+                .interact(
+                    r,
+                    ui.scope_id().with((id_salt, round_id, m.at_ms)),
+                    Sense::click(),
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(tip);
             let fill = if active {
@@ -1533,4 +1552,429 @@ pub fn key_cooldowns<'a>(r: &'a Round, spell: Option<&str>) -> Vec<&'a engine::C
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{App, Focus, Page, ReviewTab},
+        logger_addon::AddonStatus,
+    };
+    use engine::{
+        Control, Cooldown, Death, DeathFinding, DeathRule, Finding, Kick, Match, MistakeImpact,
+        Outcome, Participant, Prompt, Round, Side, Slip, Spec, Trinket,
+    };
+    use std::collections::BTreeMap;
+
+    fn render_with(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        mut body_fn: impl FnMut(&mut Ui),
+    ) -> String {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG))
+                .show(ui, |ui| body_fn(ui));
+        });
+        out.textures_delta.clear();
+        fn walk(shape: &egui::Shape, buf: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    buf.push_str(t.galley.text());
+                    buf.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, buf)),
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut text));
+        text
+    }
+
+    fn make_test_app(slug: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-review-{slug}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.page = Page::Review;
+        (app, ctx, dir)
+    }
+
+    #[test]
+    fn offset_text_moment_and_key_cooldowns_helpers() {
+        assert_eq!(offset_text(0), "0.00s");
+        assert_eq!(offset_text(60), "+0.06s");
+        assert_eq!(offset_text(-1_900), "−1.90s");
+        assert_eq!(offset_text(12_345), "+12.35s");
+
+        let (mut app, _ctx, dir) = make_test_app("helpers");
+        let cd = |id, spell: &str, category: &str, cd_ms, situational| Cooldown {
+            id,
+            spell: spell.into(),
+            category: category.into(),
+            cd_ms,
+            situational,
+            ..Default::default()
+        };
+        let round = Round {
+            duration_ms: 85_000,
+            cooldowns: vec![
+                cd(1, "Kick", "kick", 15_000, false),
+                cd(2, "Short Def", "defense", 60_000, false),
+                cd(3, "Long Def", "defense", 180_000, false),
+                cd(4, "Medallion", "trinket", 120_000, false),
+                cd(5, "Situational", "control", 90_000, true),
+                cd(6, "Stun", "control", 45_000, false),
+                cd(7, "ZeroCd", "offense", 0, false),
+                cd(8, "FocusBurst", "offense", 120_000, false),
+            ],
+            ..Default::default()
+        };
+
+        // Focused spell first, then kick, longest non-situational defense, trinket (capped at 4).
+        let picks = key_cooldowns(&round, Some("FocusBurst"));
+        let names: Vec<&str> = picks.iter().map(|c| c.spell.as_str()).collect();
+        assert_eq!(names, vec!["FocusBurst", "Kick", "Long Def", "Medallion"]);
+
+        // Without focused spell, control fills slot 4; situational & 0-cd entries excluded.
+        let picks_no_spell = key_cooldowns(&round, None);
+        let names_no_spell: Vec<&str> = picks_no_spell.iter().map(|c| c.spell.as_str()).collect();
+        assert_eq!(
+            names_no_spell,
+            vec!["Kick", "Long Def", "Medallion", "Stun"]
+        );
+
+        // moment(): falls back to duration_ms when no focus and no mistakes.
+        assert_eq!(moment(&app, &round, &[]), 85_000);
+        let m = Mistake {
+            at_ms: 32_000,
+            cat: model::Cat::Control,
+            impact: model::Impact::High,
+            text: "Overlapped stun.".into(),
+            tip: "Wait.".into(),
+            tag: "Stun".into(),
+            spell: Some("Stun".into()),
+            who: None,
+            rule: Some("ctl.stacked".into()),
+        };
+        assert_eq!(moment(&app, &round, std::slice::from_ref(&m)), 32_000);
+        // Focus on a different round is ignored; focus on current round wins.
+        app.round = 1;
+        app.focus = Some(Focus {
+            round: 0,
+            at_ms: 12_000,
+            pick: None,
+            since: 0.0,
+        });
+        assert_eq!(moment(&app, &round, std::slice::from_ref(&m)), 32_000);
+        app.focus.as_mut().unwrap().round = 1;
+        assert_eq!(moment(&app, &round, std::slice::from_ref(&m)), 12_000);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_view_handles_empty_populated_all_tabs_and_timeline_error_states() {
+        let (mut app, ctx, dir) = make_test_app("states");
+        let size = egui::vec2(1280.0, 820.0);
+
+        // 1. Empty state (`sel == None`): zero panics, draws nothing.
+        app.sel = None;
+        let empty_txt = render_with(&ctx, size, |ui| show(&mut app, ui, 0.0));
+        assert!(empty_txt.is_empty(), "expected empty output: {empty_txt}");
+
+        // 2. Populated partial Shuffle match with mistakes, death recap, whole-lobby finding,
+        // cooldowns across categories, kicks, control, trinket, and possible kick.
+        let rogue = Spec {
+            id: 261,
+            class: "Rogue".into(),
+            name: "Subtlety".into(),
+        };
+        let priest = Spec {
+            id: 256,
+            class: "Priest".into(),
+            name: "Discipline".into(),
+        };
+        let owner_p = Participant {
+            side: Side::Owner,
+            slot: 1,
+            spec: rogue.clone(),
+        };
+        let ally_p = Participant {
+            side: Side::Ally,
+            slot: 2,
+            spec: priest,
+        };
+        let round = Round {
+            id: "rv-r1".into(),
+            date: "12/20/2026 15:00:00.000-8".into(),
+            bracket: "Shuffle".into(),
+            map: "Mugambala".into(),
+            duration_ms: 90_000,
+            active_ms: 85_000,
+            complete: true,
+            has_end: true,
+            result: Outcome::Loss,
+            own: rogue.clone(),
+            rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+            replay: engine::Replay {
+                build: "12.1.7".into(),
+                ..Default::default()
+            },
+            death: Some(Death {
+                at_ms: 88_000,
+                damage: BTreeMap::from([("Frost Mage · Glacial Spike".into(), 180_000)]),
+                overkill: BTreeMap::from([("Frost Mage · Glacial Spike".into(), 20_000)]),
+                control: vec!["Kidney Shot".into()],
+                estimated_ready: vec!["Cloak of Shadows".into()],
+                ..Default::default()
+            }),
+            death_findings: vec![
+                DeathFinding {
+                    rule: DeathRule::D1,
+                    actor: owner_p.clone(),
+                    victim: owner_p.clone(),
+                    spell_id: 31224,
+                    spell: "Cloak of Shadows".into(),
+                    lethal_source: "Glacial Spike".into(),
+                    distance_yd: None,
+                    finding: Finding {
+                        round: 1,
+                        at_ms: 88_000,
+                        fact: "Cloak of Shadows was estimated ready for you when you died after Glacial Spike.".into(),
+                        tip: "Check whether Cloak of Shadows could have covered Glacial Spike.".into(),
+                        confidence: "Medium".into(),
+                        ..Default::default()
+                    },
+                },
+                DeathFinding {
+                    rule: DeathRule::D3,
+                    actor: ally_p,
+                    victim: owner_p,
+                    spell_id: 33206,
+                    spell: "Pain Suppression".into(),
+                    lethal_source: "Glacial Spike".into(),
+                    distance_yd: Some(22.0),
+                    finding: Finding {
+                        round: 1,
+                        at_ms: 88_000,
+                        fact: "Pain Suppression was estimated ready for Discipline Priest when you died.".into(),
+                        tip: "Review Pain Suppression before the last hit.".into(),
+                        confidence: "Low".into(),
+                        ..Default::default()
+                    },
+                },
+            ],
+            slips: vec![Slip {
+                rule: "ctl.stacked".into(),
+                at_ms: 20_000,
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 1833,
+                target: None,
+                fact: "Cheap Shot overlapped Kidney Shot.".into(),
+                tip: "Wait until Kidney Shot fades.".into(),
+            }],
+            cooldowns: vec![
+                Cooldown {
+                    id: 1766,
+                    spell: "Kick".into(),
+                    category: "kick".into(),
+                    uses: 2,
+                    cd_ms: 15_000,
+                    ready_unused_ms: Some(10_000),
+                    confidence: "High".into(),
+                    ..Default::default()
+                },
+                Cooldown {
+                    id: 31224,
+                    spell: "Cloak of Shadows".into(),
+                    category: "defense".into(),
+                    uses: 0,
+                    cd_ms: 120_000,
+                    ready_unused_ms: Some(85_000),
+                    confidence: "Medium".into(),
+                    ..Default::default()
+                },
+                Cooldown {
+                    id: 6770,
+                    spell: "Sap".into(),
+                    category: "control".into(),
+                    uses: 0,
+                    cd_ms: 0,
+                    situational: true,
+                    confidence: "High".into(),
+                    ..Default::default()
+                },
+            ],
+            kicks: vec![
+                Kick {
+                    at_ms: 12_000,
+                    spell: "Kick".into(),
+                    target: Spec {
+                        id: 64,
+                        class: "Mage".into(),
+                        name: "Frost".into(),
+                    },
+                    landed: true,
+                    reason: "Interrupted Polymorph.".into(),
+                    ..Default::default()
+                },
+                Kick {
+                    at_ms: 40_000,
+                    spell: "Kick".into(),
+                    target: Spec {
+                        id: 64,
+                        class: "Mage".into(),
+                        name: "Frost".into(),
+                    },
+                    landed: false,
+                    reason: "No cast in progress.".into(),
+                    ..Default::default()
+                },
+            ],
+            control: vec![Control {
+                at_ms: 50_000,
+                duration_ms: 4_000,
+                spell: "Kidney Shot".into(),
+                caster_class: "Rogue".into(),
+                ..Default::default()
+            }],
+            trinkets: vec![Trinket {
+                at_ms: 51_000,
+                removed: vec!["Kidney Shot".into()],
+            }],
+            possible: vec![Prompt {
+                at_ms: 60_000,
+                spell: "Polymorph".into(),
+                enemy: Spec {
+                    id: 64,
+                    class: "Mage".into(),
+                    name: "Frost".into(),
+                },
+                distance_yd: 4.0,
+                confidence: "Medium".into(),
+                note: "Kick was ready.".into(),
+            }],
+            ..Default::default()
+        };
+
+        app.report.matches = vec![
+            Match {
+                id: "rv-m1".into(),
+                date: "12/20/2026 15:00:00.000-8".into(),
+                bracket: "Shuffle".into(),
+                map: "Mugambala".into(),
+                own: rogue,
+                duration_ms: 90_000,
+                complete: false,
+                result: Outcome::Unknown,
+                rounds: vec![round.clone()],
+                ..Default::default()
+            }
+            .into(),
+        ];
+        app.caches.bump_report();
+        app.logger.status = AddonStatus::NotInstalled;
+        app.open(0);
+
+        // Mistakes tab with whole-lobby toggle enabled.
+        app.tab = ReviewTab::Mistakes;
+        app.lobby = true;
+        render_with(&ctx, size, |ui| show(&mut app, ui, 1.0));
+        let mistakes_txt = render_with(&ctx, size, |ui| show(&mut app, ui, 1.1));
+        for expected in [
+            "1 of 6 rounds logged",
+            "Whole lobby (1 more)",
+            "Cheap Shot overlapped Kidney Shot.",
+            "Pain Suppression was estimated ready",
+        ] {
+            assert!(
+                mistakes_txt.contains(expected),
+                "missing {expected:?} in Mistakes:\n{mistakes_txt}"
+            );
+        }
+
+        // Deaths tab shows recap damage (overkill removed: 180k - 20k = 160.0k), control, and ready hint.
+        app.tab = ReviewTab::Deaths;
+        let deaths_txt = render_with(&ctx, size, |ui| show(&mut app, ui, 1.2));
+        for expected in [
+            "You died at",
+            "Frost Mage · Glacial Spike",
+            "160.0k",
+            "Controlled by: Kidney Shot",
+            "Estimated ready and not used: Cloak of Shadows",
+        ] {
+            assert!(
+                deaths_txt.contains(expected),
+                "missing {expected:?} in Deaths:\n{deaths_txt}"
+            );
+        }
+
+        // Cooldowns tab across all filters including empty offense filter.
+        app.tab = ReviewTab::Cooldowns;
+        app.cd_filter = "all";
+        let cd_all = render_with(&ctx, size, |ui| show(&mut app, ui, 1.3));
+        assert!(cd_all.contains("Cloak of Shadows"), "{cd_all}");
+        assert!(cd_all.contains("SITUATIONAL"), "{cd_all}");
+        app.cd_filter = "offense";
+        let cd_empty = render_with(&ctx, size, |ui| show(&mut app, ui, 1.4));
+        assert!(
+            cd_empty.contains("No cooldowns of this kind for this spec."),
+            "{cd_empty}"
+        );
+
+        // Events tab shows kicks, CC, medallion, and possible kicks.
+        app.tab = ReviewTab::Events;
+        let ev_txt = render_with(&ctx, size, |ui| show(&mut app, ui, 1.5));
+        for expected in [
+            "KICKS · 1 of 2 landed",
+            "CROWD CONTROL TAKEN",
+            "MEDALLION",
+            "Cleared Kidney Shot",
+            "POSSIBLE KICKS",
+        ] {
+            assert!(
+                ev_txt.contains(expected),
+                "missing {expected:?} in Events:\n{ev_txt}"
+            );
+        }
+
+        // 3. Error & Loading states in arena_card and casts_card.
+        let loading_txt = render_with(&ctx, size, |ui| {
+            arena_card(ui, &TimelineState::Loading, 20_000);
+            casts_card(&mut app, ui, &TimelineState::Loading, &round, None, 20_000);
+        });
+        assert!(
+            loading_txt.contains("Loading round snapshot…"),
+            "{loading_txt}"
+        );
+
+        let err_state = TimelineState::Ready(Err("Source log file missing.".into()));
+        let err_txt = render_with(&ctx, size, |ui| {
+            arena_card(ui, &err_state, 20_000);
+            casts_card(&mut app, ui, &err_state, &round, None, 20_000);
+        });
+        assert!(err_txt.contains("Source log file missing."), "{err_txt}");
+        assert!(
+            err_txt.contains("Casts and cooldowns need the round's log lines."),
+            "{err_txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

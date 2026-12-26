@@ -53,7 +53,10 @@ fn six_mode_filter_updates_immediately_and_rewrites_addon_config() {
     app.page = Page::Matches;
     frame(&mut app, &ctx, size);
     let matches_seen = frame(&mut app, &ctx, size);
-    assert!(matches_seen.contains("Auto-log PvP matches"), "{matches_seen}");
+    assert!(
+        matches_seen.contains("Auto-log PvP matches"),
+        "{matches_seen}"
+    );
     assert!(
         matches_seen.contains(
             "Already logging PvP with Archon, WarcraftLogs, or another addon? Click Skip."
@@ -63,7 +66,10 @@ fn six_mode_filter_updates_immediately_and_rewrites_addon_config() {
     app.page = Page::Settings;
     frame(&mut app, &ctx, size);
     let settings_seen = frame(&mut app, &ctx, size);
-    assert!(!settings_seen.contains("Auto-log PvP matches"), "{settings_seen}");
+    assert!(
+        !settings_seen.contains("Auto-log PvP matches"),
+        "{settings_seen}"
+    );
 
     // Install addon -> banner disappears and toast is set.
     app.install_or_update_logger(1.0);
@@ -120,7 +126,11 @@ fn six_mode_end_to_end_parse_import_and_filter() {
     std::fs::create_dir_all(&logs_dir).unwrap();
 
     let mk_line = |t: u32, body: &str| {
-        format!("12/17/2026 01:{:02}:{:02}.000-8  {body}\r\n", t / 60, t % 60)
+        format!(
+            "12/17/2026 01:{:02}:{:02}.000-8  {body}\r\n",
+            t / 60,
+            t % 60
+        )
     };
     let mut log = mk_line(
         0,
@@ -214,7 +224,10 @@ fn six_mode_end_to_end_parse_import_and_filter() {
         let got = visible_brackets(&app);
         assert_eq!(got.len(), expected.len(), "mode {name}: got {got:?}");
         for e in expected {
-            assert!(got.contains(&(*e).to_string()), "mode {name}: missing {e} in {got:?}");
+            assert!(
+                got.contains(&(*e).to_string()),
+                "mode {name}: missing {e} in {got:?}"
+            );
         }
     }
 

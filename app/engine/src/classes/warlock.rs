@@ -612,24 +612,19 @@ mod tests {
             (260, "", ""),
             (260, "", ""),
         ]);
-        let r = run_round(
-            &(talented + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)),
-        );
+        let r = run_round(&(talented + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)));
         assert!(
             r.death_findings
                 .iter()
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 108416)
         );
-        assert!(
-            r.death_findings
-                .iter()
-                .any(|d| d.rule == DeathRule::D2 && d.spell_id == 104773 && d.finding.confidence == "Low")
-        );
+        assert!(r.death_findings.iter().any(|d| d.rule == DeathRule::D2
+            && d.spell_id == 104773
+            && d.finding.confidence == "Low"));
 
         let untalented = arena([(267, "", ""), (260, "", ""), (260, "", ""), (260, "", "")]);
-        let r2 = run_round(
-            &(untalented + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)),
-        );
+        let r2 =
+            run_round(&(untalented + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)));
         assert!(r2.death_findings.iter().all(|d| d.spell_id != 108416));
         assert!(
             r2.death_findings
@@ -712,8 +707,18 @@ mod tests {
                 .iter()
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 104773)
         );
-        assert!(ready.cooldowns.iter().any(|c| c.id == 104773 && c.cd_ms == 135_000));
-        assert!(ready.cooldowns.iter().any(|c| c.id == 212295 && c.cd_ms == 45_000));
+        assert!(
+            ready
+                .cooldowns
+                .iter()
+                .any(|c| c.id == 104773 && c.cd_ms == 135_000)
+        );
+        assert!(
+            ready
+                .cooldowns
+                .iter()
+                .any(|c| c.id == 212295 && c.cd_ms == 45_000)
+        );
 
         // Spent Unending Resolve does not fire on death.
         let spent = run_round(&(with_pvp + &cast(2, 0, 104773) + &kill(0, 4)));
@@ -757,7 +762,11 @@ mod tests {
         ]) + &cast_on(4, 0, 1, 132409, "Spell Lock");
         let r = run_round(&log);
         assert!(r.cooldowns.iter().any(|c| c.id == 19647 && c.uses == 1));
-        assert!(r.cooldowns.iter().any(|c| c.id == 30283 && c.cd_ms == 45_000));
+        assert!(
+            r.cooldowns
+                .iter()
+                .any(|c| c.id == 30283 && c.cd_ms == 45_000)
+        );
     }
 
     #[test]

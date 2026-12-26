@@ -394,15 +394,15 @@ impl Segment {
             if !shuffle && self.winner.is_some() {
                 winner = self.winner;
                 self.r.reason = "Arena match end.".into();
-                self.r.team_mmr = self
-                    .mmr
-                    .filter(|_| self.r.bracket.is_rated_arena())
-                    .map(|mut a| {
-                        if me.team == 1 {
-                            a.swap(0, 1)
-                        }
-                        a
-                    });
+                self.r.team_mmr =
+                    self.mmr
+                        .filter(|_| self.r.bracket.is_rated_arena())
+                        .map(|mut a| {
+                            if me.team == 1 {
+                                a.swap(0, 1)
+                            }
+                            a
+                        });
             } else if shuffle && let Some((_, target, id)) = &self.death {
                 winner = Some(1 - self.players[target].team);
                 self.r.reason = if *id == 211319 {
@@ -482,7 +482,13 @@ impl Segment {
         let mut ranges = Vec::with_capacity(48);
         self.line_with(date, body, end, &mut ranges);
     }
-    pub(crate) fn line_with(&mut self, date: &str, body: &str, end: u64, ranges: &mut Vec<(usize, usize)>) {
+    pub(crate) fn line_with(
+        &mut self,
+        date: &str,
+        body: &str,
+        end: u64,
+        ranges: &mut Vec<(usize, usize)>,
+    ) {
         let raw_kind = if !body.starts_with('"') {
             Some(body.split_once(',').map_or(body, |(k, _)| k))
         } else {
@@ -498,8 +504,8 @@ impl Segment {
         else {
             return;
         };
-        let shuffle_post_death = self.r.bracket.is_shuffle()
-            && self.death.is_some_and(|(death_at, _, _)| at > death_at);
+        let shuffle_post_death =
+            self.r.bracket.is_shuffle() && self.death.is_some_and(|(death_at, _, _)| at > death_at);
         let is_absorbed = raw_kind == Some("SPELL_ABSORBED");
         // Fast path: in Shuffle after the deciding death, only ARENA_MATCH_END, Arena Prep
         // (32727), and replay.end (plus local player discovery if still unset) matter.
@@ -708,10 +714,7 @@ impl Segment {
             NO_UNIT
         };
         let position = if adv_player_uid != NO_UNIT {
-            get(base + 14)
-                .parse()
-                .ok()
-                .zip(get(base + 15).parse().ok())
+            get(base + 14).parse().ok().zip(get(base + 15).parse().ok())
         } else {
             None
         };
@@ -897,7 +900,10 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read a single `\n`-terminated line into `buf`, capping allocation at `MAX_LINE_BYTES`.
 /// Returns `Ok(Some((bytes_read, truncated)))` for a complete line, or `Ok(None)` at EOF / incomplete trailing line.
-fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<(u64, bool)>> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<(u64, bool)>> {
     buf.clear();
     let mut total: u64 = 0;
     let mut truncated = false;
@@ -934,12 +940,8 @@ fn parse_reader_from<R: BufRead>(
 ) -> Result<ParsedFile> {
     let mut rows = vec![];
     let mut warnings = vec![];
-    let (resume_offset, resume_build) = parse_reader_each_from(
-        reader,
-        file,
-        start_offset,
-        initial_build,
-        |s| {
+    let (resume_offset, resume_build) =
+        parse_reader_each_from(reader, file, start_offset, initial_build, |s| {
             let round_id = s.r.id.clone();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || s.finish())) {
                 Ok(stored) => rows.push(stored),
@@ -949,8 +951,7 @@ fn parse_reader_from<R: BufRead>(
                     panic_payload_text(payload)
                 )),
             }
-        },
-    )?;
+        })?;
     Ok(ParsedFile {
         rows,
         warnings,
@@ -1112,11 +1113,19 @@ mod tests {
             seg.line(d, b, 0);
         }
 
-        let dispel = seg.events.iter().find(|e| e.kind == EventKind::SpellDispel).unwrap();
+        let dispel = seg
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::SpellDispel)
+            .unwrap();
         assert_eq!(dispel.extra_id, 119611);
         assert_eq!(dispel.extra, "Renewing Mist");
 
-        let stolen = seg.events.iter().find(|e| e.kind == EventKind::SpellStolen).unwrap();
+        let stolen = seg
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::SpellStolen)
+            .unwrap();
         assert_eq!(stolen.extra_id, 212295);
         assert_eq!(stolen.extra, "Nether Ward");
 
@@ -1129,7 +1138,11 @@ mod tests {
         assert_eq!(swings[0].extra, "DODGE");
         assert_eq!(swings[1].extra, "ABSORB");
 
-        let range_m = seg.events.iter().find(|e| e.kind == EventKind::RangeMissed).unwrap();
+        let range_m = seg
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::RangeMissed)
+            .unwrap();
         assert_eq!(range_m.extra, "IMMUNE");
         assert_eq!(range_m.school, 1);
 
@@ -1142,12 +1155,20 @@ mod tests {
         assert_eq!(per_m.school, 32);
 
         // SWING_DAMAGE assigns advanced health sample to the attacker (Player-0).
-        let swing_dmg = seg.events.iter().find(|e| e.kind == EventKind::SwingDamage).unwrap();
+        let swing_dmg = seg
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::SwingDamage)
+            .unwrap();
         assert_eq!(seg.guids.resolve(swing_dmg.adv_unit), "Player-0");
         assert_eq!(swing_dmg.health, Some((700_000, 1_000_000)));
 
         // SPELL_DAMAGE assigns advanced health sample to the target (Player-1).
-        let spell_dmg = seg.events.iter().find(|e| e.kind == EventKind::SpellDamage).unwrap();
+        let spell_dmg = seg
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::SpellDamage)
+            .unwrap();
         assert_eq!(seg.guids.resolve(spell_dmg.adv_unit), "Player-1");
         assert_eq!(spell_dmg.health, Some((500_000, 1_000_000)));
 
@@ -1159,12 +1180,19 @@ mod tests {
             .collect();
         assert_eq!(casts.len(), 2);
         assert_eq!(casts[0].health, None, "cur > max must be rejected");
-        assert_eq!(casts[0].school, 4, "SPELL_CAST_SUCCESS school must come from field 11");
+        assert_eq!(
+            casts[0].school, 4,
+            "SPELL_CAST_SUCCESS school must come from field 11"
+        );
         assert_eq!(casts[1].health, None, "max == 0 must be rejected");
         assert_eq!(casts[1].school, 32);
 
         // SPELL_ABSORBED stays excluded in Wave 1.
-        assert!(seg.events.iter().all(|e| e.id != 146739 || e.kind == EventKind::SpellPeriodicMissed));
+        assert!(
+            seg.events
+                .iter()
+                .all(|e| e.id != 146739 || e.kind == EventKind::SpellPeriodicMissed)
+        );
     }
 
     #[test]
@@ -1210,11 +1238,9 @@ mod tests {
     fn fast_stamp_matches_chrono_reference_across_edge_cases() {
         fn chrono_stamp(date: &str) -> Option<i64> {
             let end = date.find('.')? + 4;
-            let t = chrono::NaiveDateTime::parse_from_str(
-                date.get(..end)?,
-                "%m/%d/%Y %H:%M:%S%.3f",
-            )
-            .ok()?;
+            let t =
+                chrono::NaiveDateTime::parse_from_str(date.get(..end)?, "%m/%d/%Y %H:%M:%S%.3f")
+                    .ok()?;
             let offset = date.get(end..)?.parse::<i64>().unwrap_or(0);
             let offset_ms = offset.checked_mul(3_600_000)?;
             t.and_utc().timestamp_millis().checked_sub(offset_ms)
@@ -1319,7 +1345,11 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        assert_eq!(parsed.rows.len(), 2, "rounds 1 and 3 must survive round 2 panic");
+        assert_eq!(
+            parsed.rows.len(),
+            2,
+            "rounds 1 and 3 must survive round 2 panic"
+        );
         assert_eq!(parsed.rows[0].round.map_id, 1505);
         assert_eq!(parsed.rows[1].round.map_id, 2167);
         assert_eq!(parsed.warnings.len(), 1);
@@ -1368,7 +1398,10 @@ mod tests {
         .unwrap();
         assert_eq!(segs.len(), 2);
         // P2-5: Post-death cast at +12s (01:00:13) was skipped, while prep and replay.end were kept.
-        assert!(segs[0].prep, "prep aura 32727 after death must still be recognized");
+        assert!(
+            segs[0].prep,
+            "prep aura 32727 after death must still be recognized"
+        );
         assert!(
             segs[0].events.iter().all(|e| e.at <= 10_000),
             "post-death Shuffle events must not be stored"
@@ -1382,7 +1415,10 @@ mod tests {
         // P1-9: Final Shuffle round ending with ARENA_MATCH_END and no death has complete == true, has_end == true, result == Unknown.
         let r2 = segs.remove(0).finish().round;
         assert!(r2.has_end);
-        assert!(r2.complete, "Shuffle round with has_end must be marked complete");
+        assert!(
+            r2.complete,
+            "Shuffle round with has_end must be marked complete"
+        );
         assert_eq!(r2.result, Outcome::Unknown);
     }
 
@@ -1499,11 +1535,26 @@ mod tests {
             println!(
                 "{label} ({mb:.2} MB, {seg_count} segs, {ev_count} events, median of {runs} runs):"
             );
-            println!("  parse_only    : {m_po:7.2} ms  ({:7.1} MB/s)", mb / (m_po / 1000.0));
-            println!("  ledger::build : {m_lb:7.2} ms  ({:7.1} MB/s)", mb / (m_lb / 1000.0));
-            println!("  analyze(fin)  : {m_an:7.2} ms  ({:7.1} MB/s)", mb / (m_an / 1000.0));
-            println!("  parse+analyze : {m_pf:7.2} ms  ({:7.1} MB/s)", mb / (m_pf / 1000.0));
-            println!("  import_to_db  : {m_db:7.2} ms  ({:7.1} MB/s)", mb / (m_db / 1000.0));
+            println!(
+                "  parse_only    : {m_po:7.2} ms  ({:7.1} MB/s)",
+                mb / (m_po / 1000.0)
+            );
+            println!(
+                "  ledger::build : {m_lb:7.2} ms  ({:7.1} MB/s)",
+                mb / (m_lb / 1000.0)
+            );
+            println!(
+                "  analyze(fin)  : {m_an:7.2} ms  ({:7.1} MB/s)",
+                mb / (m_an / 1000.0)
+            );
+            println!(
+                "  parse+analyze : {m_pf:7.2} ms  ({:7.1} MB/s)",
+                mb / (m_pf / 1000.0)
+            );
+            println!(
+                "  import_to_db  : {m_db:7.2} ms  ({:7.1} MB/s)",
+                mb / (m_db / 1000.0)
+            );
         }
     }
 }

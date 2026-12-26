@@ -415,9 +415,8 @@ impl RoundSnapshot {
         let total_near = near.len();
         let rank = |e: &SnapshotEvent| {
             let dist = e.at.abs_diff(at_ms);
-            let is_focus_own = Some(e.who) == self.me
-                && focus_spell.is_some_and(|s| s == e.spell)
-                && dist <= 250;
+            let is_focus_own =
+                Some(e.who) == self.me && focus_spell.is_some_and(|s| s == e.spell) && dist <= 250;
             let is_focus_mentioned = !e.spell.is_empty()
                 && focus_text.is_some_and(|t| t.contains(e.spell.as_str()))
                 && dist <= 1500;
@@ -522,7 +521,11 @@ impl RoundSnapshot {
         let mut times: Vec<u32> = Vec::with_capacity(raw_times.len());
         let dedup = include_pet || cast_ids.len() > 1;
         for t in raw_times {
-            if dedup && times.last().is_some_and(|&prev| t.saturating_sub(prev) <= 250) {
+            if dedup
+                && times
+                    .last()
+                    .is_some_and(|&prev| t.saturating_sub(prev) <= 250)
+            {
                 continue;
             }
             times.push(t);

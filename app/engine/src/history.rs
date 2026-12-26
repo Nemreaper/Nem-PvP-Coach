@@ -65,10 +65,11 @@ impl HistoryCache {
                 r.get::<_, String>(2)?,
             ))
         })? {
-            match row
-                .ok()
-                .and_then(|(ver, qual, s)| serde_json::from_str::<Stored>(&s).ok().map(|st| (ver, qual, st)))
-            {
+            match row.ok().and_then(|(ver, qual, s)| {
+                serde_json::from_str::<Stored>(&s)
+                    .ok()
+                    .map(|st| (ver, qual, st))
+            }) {
                 Some((ver, qual, mut stored)) => {
                     if stored.round.rules.0 == 0 {
                         stored.round.rules = (ver, 0);
@@ -156,7 +157,12 @@ impl HistoryCache {
             }
             rows.push(st.clone());
         }
-        let mut report = assemble_report(rows, self.skipped, older_shown, self.hidden_ids.len() as i64);
+        let mut report = assemble_report(
+            rows,
+            self.skipped,
+            older_shown,
+            self.hidden_ids.len() as i64,
+        );
         report.files = files;
         for w in extra_warnings {
             report.warnings.push(w.clone());
@@ -306,7 +312,12 @@ fn read(c: &Connection) -> Result<Report> {
     Ok(cache.build_report(0, &[]))
 }
 
-fn assemble_report(mut rows: Vec<Stored>, skipped: usize, older_shown: usize, hidden: i64) -> Report {
+fn assemble_report(
+    mut rows: Vec<Stored>,
+    skipped: usize,
+    older_shown: usize,
+    hidden: i64,
+) -> Report {
     rows.sort_by_key(|r| r.start);
     let mut matches: Vec<Match> = vec![];
     let mut previous = (0, 0);
@@ -701,7 +712,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let legacy_json = v5_data.replace(&format!("\"rules\":[{RULE_VERSION},{DATA_REVISION}],"), "");
+        let legacy_json =
+            v5_data.replace(&format!("\"rules\":[{RULE_VERSION},{DATA_REVISION}],"), "");
         c.execute(
             "UPDATE rounds SET version = 5, data = ?1 WHERE id = ?2 AND version = ?3",
             params![legacy_json, id_v5_only, RULE_VERSION],
@@ -820,9 +832,7 @@ mod tests {
                 );
             } else {
                 // 6th round ends via ARENA_MATCH_END without any player death.
-                log += &format!(
-                    "12/1/2026 01:{min:02}:30.000-8  ARENA_MATCH_END,0,360,0,0\r\n"
-                );
+                log += &format!("12/1/2026 01:{min:02}:30.000-8  ARENA_MATCH_END,0,360,0,0\r\n");
             }
         }
         std::fs::write(&log_path, &log).unwrap();
@@ -833,7 +843,10 @@ mod tests {
         assert!(m.rounds[5].has_end);
         assert!(m.rounds[5].complete);
         assert_eq!(m.rounds[5].result, Outcome::Unknown);
-        assert!(!m.complete, "lobby outcome is undecided when 6th round has no death");
+        assert!(
+            !m.complete,
+            "lobby outcome is undecided when 6th round has no death"
+        );
         assert!(
             m.reason.contains("6 of 6 rounds recorded") && m.reason.contains("5 decided"),
             "reason must separate recorded vs decided: {}",

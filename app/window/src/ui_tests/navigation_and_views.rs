@@ -86,7 +86,10 @@ fn every_tab_draws_and_enter_opens_review() {
             "{seen}"
         );
         for seg in ["R1 W", "R2 L", "R3 W", "R4 W", "R5 L", "R6 W"] {
-            assert!(seen.contains(seg), "missing round strip {seg} at {size:?}: {seen}");
+            assert!(
+                seen.contains(seg),
+                "missing round strip {seg} at {size:?}: {seen}"
+            );
         }
 
         press(&mut app, &ctx, Key::Enter);
@@ -131,7 +134,10 @@ fn every_tab_draws_and_enter_opens_review() {
             app.trend_tab = tab;
             let tseen = frame(&mut app, &ctx, size);
             if tab == TrendTab::Matchups {
-                assert!(tseen.contains("By Spec") && tseen.contains("By Class"), "{tseen}");
+                assert!(
+                    tseen.contains("By Spec") && tseen.contains("By Class"),
+                    "{tseen}"
+                );
             }
         }
         app.trend_tab = TrendTab::Repeats;
@@ -144,7 +150,10 @@ fn every_tab_draws_and_enter_opens_review() {
             "{seen}"
         );
         assert!(seen.contains("Install NemPvPLogger"), "{seen}");
-        assert!(seen.contains("2v2 Arena") && seen.contains("Unrated Battlegrounds"), "{seen}");
+        assert!(
+            seen.contains("2v2 Arena") && seen.contains("Unrated Battlegrounds"),
+            "{seen}"
+        );
         assert!(!seen.contains("/eqol"), "{seen}");
         assert!(!seen.contains("/nempvp"), "{seen}");
     }
@@ -463,8 +472,11 @@ fn unpreventable_death_is_excluded_from_mistakes_and_filter_but_kept_in_deaths()
             finding: Finding {
                 round: 1,
                 at_ms: 92_000,
-                fact: "Pain Suppression was estimated ready for you when you died after Aimed Shot.".into(),
-                tip: "Check whether Pain Suppression could have covered the final Aimed Shot hit.".into(),
+                fact:
+                    "Pain Suppression was estimated ready for you when you died after Aimed Shot."
+                        .into(),
+                tip: "Check whether Pain Suppression could have covered the final Aimed Shot hit."
+                    .into(),
                 confidence: "High".into(),
                 ..Default::default()
             },
@@ -537,7 +549,10 @@ fn unpreventable_death_is_excluded_from_mistakes_and_filter_but_kept_in_deaths()
     app.tab = ReviewTab::Mistakes;
     frame(&mut app, &ctx, size);
     let prev_txt = frame(&mut app, &ctx, size);
-    assert!(prev_txt.contains("SURVIVAL") && prev_txt.contains("CRITICAL"), "{prev_txt}");
+    assert!(
+        prev_txt.contains("SURVIVAL") && prev_txt.contains("CRITICAL"),
+        "{prev_txt}"
+    );
     assert!(prev_txt.contains("Pain Suppression"), "{prev_txt}");
 
     drop(app);
@@ -569,7 +584,10 @@ fn v2_review_1180_fits_all_six_players_and_matches_narrow_overflow() {
     for (i, team, spec) in specs {
         text += &line(
             10,
-            &format!("COMBATANT_INFO,Player-{i},{team},{}{spec},[]", "0,".repeat(22)),
+            &format!(
+                "COMBATANT_INFO,Player-{i},{team},{}{spec},[]",
+                "0,".repeat(22)
+            ),
         );
     }
     // Owner casts + health samples for all 6 players, then enemy dies to finish R1 (1 of 6 partial Shuffle).
@@ -701,7 +719,11 @@ fn v3_review_arrows_follow_trends_list_outside_matches_filters() {
     assert_eq!(app.sel, Some(2));
 
     press(&mut app, &ctx, Key::ArrowDown);
-    assert_eq!(app.sel, Some(1), "ArrowDown in Review must walk Trends list");
+    assert_eq!(
+        app.sel,
+        Some(1),
+        "ArrowDown in Review must walk Trends list"
+    );
     press(&mut app, &ctx, Key::ArrowDown);
     assert_eq!(app.sel, Some(0));
     press(&mut app, &ctx, Key::ArrowUp);
@@ -770,7 +792,10 @@ fn r27_review_verdict_strip_renders_fair_and_not_fair_controls() {
     app.caches.bump_report();
     app.open(0);
     let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
-    assert!(txt.contains("Fair"), "Review verdict strip must show Fair control: {txt}");
+    assert!(
+        txt.contains("Fair"),
+        "Review verdict strip must show Fair control: {txt}"
+    );
     assert!(
         txt.contains("Not fair"),
         "Review verdict strip must show Not fair control: {txt}"

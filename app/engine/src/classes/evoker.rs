@@ -712,7 +712,11 @@ mod tests {
         let r = run_round(&dev);
         assert_eq!(r.kicks.len(), 1);
         assert!(r.kicks[0].landed);
-        assert!(r.cooldowns.iter().any(|c| c.id == 351338 && c.cd_ms == 20_000));
+        assert!(
+            r.cooldowns
+                .iter()
+                .any(|c| c.id == 351338 && c.cd_ms == 20_000)
+        );
 
         let pres = arena([(1468, "", ""), (267, "", ""), (254, "", ""), (260, "", "")]);
         let r2 = run_round(&pres);
@@ -754,9 +758,8 @@ mod tests {
         assert!(far.death_findings.iter().all(|d| d.spell_id != 357170));
 
         // Active Time Dilation aura on victim suppresses duplicate D3 finding.
-        let active = run_round(
-            &(pres + &aura_applied(6, 0, 2, 357170, "Time Dilation") + &kill(2, 1)),
-        );
+        let active =
+            run_round(&(pres + &aura_applied(6, 0, 2, 357170, "Time Dilation") + &kill(2, 1)));
         assert!(active.death_findings.iter().all(|d| d.spell_id != 357170));
     }
 

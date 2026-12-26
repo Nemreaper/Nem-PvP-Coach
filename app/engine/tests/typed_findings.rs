@@ -215,21 +215,29 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
     assert_eq!(report.matches.len(), 2);
     assert_eq!(report.older_shown_rounds, 1);
     assert_eq!(report.older_hidden_rounds, 1);
-    assert!(report
-        .typed_warnings
-        .contains(&ReportWarning::OlderRulesShown { count: 1 }));
-    assert!(report
-        .typed_warnings
-        .contains(&ReportWarning::OlderRulesHidden { count: 1 }));
+    assert!(
+        report
+            .typed_warnings
+            .contains(&ReportWarning::OlderRulesShown { count: 1 })
+    );
+    assert!(
+        report
+            .typed_warnings
+            .contains(&ReportWarning::OlderRulesHidden { count: 1 })
+    );
     // Additive: legacy CLI string warnings remain intact.
-    assert!(report
-        .warnings
-        .iter()
-        .any(|w| w.contains("1 older rounds are shown with older rules")));
-    assert!(report
-        .warnings
-        .iter()
-        .any(|w| w.contains("1 older rounds need source logs to recompute.")));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 older rounds are shown with older rules"))
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("1 older rounds need source logs to recompute."))
+    );
 
     // Legacy v5 round (missing `outcome` and `kind` fields) resolves through missing-field fallback.
     let r_v5 = &report.matches[0].rounds[0];
@@ -249,7 +257,11 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
         }
     );
     let m_v5 = round_mistakes(r_v5, false);
-    assert_eq!(m_v5.len(), 2, "death recap excluded; late kick + unused stay");
+    assert_eq!(
+        m_v5.len(),
+        2,
+        "death recap excluded; late kick + unused stay"
+    );
     assert_eq!(m_v5[0].category, MistakeCategory::Interrupt);
     assert_eq!(m_v5[0].impact, MistakeImpact::High);
     assert_eq!(m_v5[0].rule_slug, "kick.miss");
@@ -454,7 +466,10 @@ fn typed_round_mistakes_uses_structured_kinds_even_when_prose_wording_changes() 
     let with_lobby = round_mistakes(&r, true);
     assert_eq!(with_lobby.len(), 6);
     assert_eq!(with_lobby[5].rule_slug, "death.d1");
-    assert_eq!(with_lobby[5].actor.as_ref().map(|p| p.side), Some(Side::Ally));
+    assert_eq!(
+        with_lobby[5].actor.as_ref().map(|p| p.side),
+        Some(Side::Ally)
+    );
 }
 
 #[test]

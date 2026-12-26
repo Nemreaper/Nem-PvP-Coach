@@ -645,9 +645,8 @@ mod tests {
             (260, "", ""),
         ]);
         // Positive: IBF fires even while stunned (Kidney Shot 408).
-        let stunned = run_round(
-            &(dk.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)),
-        );
+        let stunned =
+            run_round(&(dk.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)));
         assert!(
             stunned
                 .death_findings
@@ -656,12 +655,8 @@ mod tests {
         );
 
         // Positive: AMZ D3 fires on ally magic death within 30 yd.
-        let amz_ready = run_round(
-            &(dk.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 15.0, 0.0)
-                + &kill(2, 4)),
-        );
+        let amz_ready =
+            run_round(&(dk.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 15.0, 0.0) + &kill(2, 4)));
         assert!(
             amz_ready
                 .death_findings
@@ -676,7 +671,12 @@ mod tests {
                 + &aura_applied(7, 0, 2, 145629, "Anti-Magic Zone")
                 + &kill(2, 4)),
         );
-        assert!(amz_active.death_findings.iter().all(|d| d.spell_id != 51052));
+        assert!(
+            amz_active
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 51052)
+        );
     }
 
     #[test]
@@ -726,11 +726,7 @@ mod tests {
         );
 
         // Situational Chains of Ice never emits unused finding.
-        assert!(
-            r.findings
-                .iter()
-                .all(|f| !f.fact.contains("Chains of Ice"))
-        );
+        assert!(r.findings.iter().all(|f| !f.fact.contains("Chains of Ice")));
 
         // Untalented Asphyxiate does not false-positive in cooldowns.
         assert!(r.cooldowns.iter().all(|c| c.id != 221562));

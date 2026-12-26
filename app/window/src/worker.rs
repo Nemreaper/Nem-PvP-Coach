@@ -870,7 +870,10 @@ mod tests {
             })
             .expect("locked manifest on Reset must emit Msg::Error");
         assert!(err1.contains("imported-files.json"), "{err1}");
-        assert!(st.db.is_file(), "DB must not be deleted when manifest delete fails");
+        assert!(
+            st.db.is_file(),
+            "DB must not be deleted when manifest delete fails"
+        );
         drop(manifest_lock);
 
         // 2. If DB removal fails after manifest removal, manifest is already gone & cleared
@@ -890,7 +893,10 @@ mod tests {
             })
             .expect("locked DB on Reset must emit Msg::Error");
         assert!(err2.contains("coach.sqlite"), "{err2}");
-        assert!(!st.manifest_path.exists(), "manifest must be deleted before DB");
+        assert!(
+            !st.manifest_path.exists(),
+            "manifest must be deleted before DB"
+        );
         assert!(st.manifest.files.is_empty());
         assert!(st.db.is_file());
         drop(db_lock);
@@ -1023,8 +1029,13 @@ mod tests {
         assert!(changed.contains(&sixth), "the finished round is news");
         assert!(shuffle.complete);
         assert_eq!(shuffle.result, engine::Outcome::Win);
-        let (waited, (changed, report)) =
-            put(&mut st, &mut log, 700, line(700, "ARENA_MATCH_END,0,100,0,0"), 0);
+        let (waited, (changed, report)) = put(
+            &mut st,
+            &mut log,
+            700,
+            line(700, "ARENA_MATCH_END,0,100,0,0"),
+            0,
+        );
         let arena = &report.matches[1];
         assert_eq!(
             (waited, arena.bracket.as_str(), arena.rounds[0].has_end),
@@ -1048,10 +1059,10 @@ mod tests {
             0,
             "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
         );
-        let r1 = line(10, "ARENA_MATCH_START,1505,42,3v3,1")
-            + &line(50, "ARENA_MATCH_END,0,40,0,0");
-        let r2 = line(100, "ARENA_MATCH_START,1505,42,3v3,1")
-            + &line(140, "ARENA_MATCH_END,0,40,0,0");
+        let r1 =
+            line(10, "ARENA_MATCH_START,1505,42,3v3,1") + &line(50, "ARENA_MATCH_END,0,40,0,0");
+        let r2 =
+            line(100, "ARENA_MATCH_START,1505,42,3v3,1") + &line(140, "ARENA_MATCH_END,0,40,0,0");
 
         let v1 = format!("{header}{r1}");
         std::fs::write(&path, &v1).unwrap();
@@ -1068,7 +1079,10 @@ mod tests {
         let v2 = format!("{v1}{r2}");
         std::fs::write(&path, &v2).unwrap();
         let len2 = std::fs::metadata(&path).unwrap().len();
-        assert_eq!(st.resume_point(&key, &path, len2), (v1.len() as u64, "12.1.7".into()));
+        assert_eq!(
+            st.resume_point(&key, &path, len2),
+            (v1.len() as u64, "12.1.7".into())
+        );
         st.sync(false);
         let rep2 = drain(&rx);
         assert_eq!(rep2.len(), 1);

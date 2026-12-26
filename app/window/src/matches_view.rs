@@ -595,13 +595,12 @@ fn row(
     }
 
     let n = mistake_count;
-    let unverified_match_build = if !m.rounds.is_empty()
-        && m.rounds.iter().all(|r| unverified_build(r).is_some())
-    {
-        unverified_build(&m.rounds[0])
-    } else {
-        None
-    };
+    let unverified_match_build =
+        if !m.rounds.is_empty() && m.rounds.iter().all(|r| unverified_build(r).is_some()) {
+            unverified_build(&m.rounds[0])
+        } else {
+            None
+        };
     let partial_clean = n == 0 && shuffle && !m.complete;
     let (text, fg, bg, bd) = match n {
         0 if unverified_match_build.is_some() => {

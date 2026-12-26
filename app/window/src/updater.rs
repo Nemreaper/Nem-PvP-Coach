@@ -128,19 +128,10 @@ enum UpdateCmd {
 }
 
 enum UpdateEvent {
-    Checking {
-        manual: bool,
-    },
-    UpToDate {
-        manual: bool,
-    },
-    Available {
-        info: ReleaseInfo,
-        manual: bool,
-    },
-    CheckFailed {
-        manual: bool,
-    },
+    Checking { manual: bool },
+    UpToDate { manual: bool },
+    Available { info: ReleaseInfo, manual: bool },
+    CheckFailed { manual: bool },
 }
 
 /// Owns the background update-checker thread handle and UI-facing update state.
@@ -154,15 +145,22 @@ pub struct Updater {
 
 impl Updater {
     pub fn spawn(ctx: egui::Context, auto_check: bool) -> Self {
+        Self::spawn_with(ctx, auto_check, |f| {
+            std::thread::Builder::new().name("updater".into()).spawn(f)
+        })
+    }
+
+    fn spawn_with<F>(ctx: egui::Context, auto_check: bool, spawner: F) -> Self
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>>,
+    {
         let (tx, cmd_rx) = channel();
         let (ev_tx, rx) = channel();
 
-        std::thread::Builder::new()
-            .name("updater".into())
-            .spawn(move || {
-                worker_loop(ctx, cmd_rx, ev_tx);
-            })
-            .expect("start updater thread");
+        let spawned = spawner(Box::new(move || {
+            worker_loop(ctx, cmd_rx, ev_tx);
+        }))
+        .is_ok();
 
         let mut updater = Self {
             tx,
@@ -171,7 +169,7 @@ impl Updater {
             drawer_open: false,
             snoozed_version: None,
         };
-        if auto_check {
+        if spawned && auto_check {
             updater.start_check(false);
         }
         updater
@@ -184,8 +182,17 @@ impl Updater {
         if manual {
             self.snoozed_version = None;
         }
-        self.status = UpdateStatus::Checking { manual };
-        let _ = self.tx.send(UpdateCmd::Check { manual });
+        if self.tx.send(UpdateCmd::Check { manual }).is_ok() {
+            self.status = UpdateStatus::Checking { manual };
+        } else {
+            self.status = UpdateStatus::Error {
+                message: ERR_OFFLINE_CHECK.to_string(),
+                release_url: RELEASES_PAGE_URL.to_string(),
+            };
+            if manual {
+                self.drawer_open = true;
+            }
+        }
     }
 
     pub fn snooze_current(&mut self) {
@@ -414,6 +421,8 @@ pub fn open_release_url(url: &str) {
         const SW_SHOWNORMAL: i32 = 1;
 
         #[link(name = "shell32")]
+        // SAFETY: `ShellExecuteW` is a standard Win32 API exported by `shell32.dll` using the
+        // `system` ABI with parameter and return types matching the Windows SDK signature.
         unsafe extern "system" {
             fn ShellExecuteW(
                 hwnd: *mut core::ffi::c_void,
@@ -425,8 +434,14 @@ pub fn open_release_url(url: &str) {
             ) -> isize;
         }
 
-        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
-        let target: Vec<u16> = OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect();
+        let op: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         // SAFETY: `op` and `target` are NUL-terminated UTF-16 strings that outlive the FFI call.
         unsafe {
             let _ = ShellExecuteW(
@@ -569,9 +584,7 @@ fn extract_summary(body: Option<&str>) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        let cleaned = trimmed
-            .trim_start_matches(['#', '-', '*', '>', ' '])
-            .trim();
+        let cleaned = trimmed.trim_start_matches(['#', '-', '*', '>', ' ']).trim();
         if cleaned.is_empty() {
             continue;
         }
@@ -615,11 +628,7 @@ fn fetch_latest_release(
 ) -> Result<CheckResult, FetchError> {
     let deadline = Instant::now() + METADATA_REQUEST_TIMEOUT;
     let resp = get_with_validated_redirects(agent, RELEASES_API_URL, true, deadline)?;
-    let bytes = read_bounded_bytes(
-        resp.into_body().into_reader(),
-        MAX_METADATA_BYTES,
-        deadline,
-    )?;
+    let bytes = read_bounded_bytes(resp.into_body().into_reader(), MAX_METADATA_BYTES, deadline)?;
     parse_release_json(&bytes, current_version).map_err(|_| FetchError::Network)
 }
 
@@ -684,19 +693,34 @@ mod tests {
         }
 
         // Equal and older versions return UpToDate.
-        assert_eq!(parse_release_json(valid, "0.4.0").unwrap(), CheckResult::UpToDate);
-        assert_eq!(parse_release_json(valid, "0.5.0").unwrap(), CheckResult::UpToDate);
+        assert_eq!(
+            parse_release_json(valid, "0.4.0").unwrap(),
+            CheckResult::UpToDate
+        );
+        assert_eq!(
+            parse_release_json(valid, "0.5.0").unwrap(),
+            CheckResult::UpToDate
+        );
 
         // Draft and prerelease return UpToDate.
         let draft = br#"{"tag_name":"v0.5.0","draft":true,"prerelease":false,"html_url":"https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.5.0"}"#;
-        assert_eq!(parse_release_json(draft, "0.3.0").unwrap(), CheckResult::UpToDate);
+        assert_eq!(
+            parse_release_json(draft, "0.3.0").unwrap(),
+            CheckResult::UpToDate
+        );
 
         let pre = br#"{"tag_name":"v0.5.0","draft":false,"prerelease":true,"html_url":"https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.5.0"}"#;
-        assert_eq!(parse_release_json(pre, "0.3.0").unwrap(), CheckResult::UpToDate);
+        assert_eq!(
+            parse_release_json(pre, "0.3.0").unwrap(),
+            CheckResult::UpToDate
+        );
 
         // Malformed tag returns UpToDate; malformed JSON returns Err.
         let bad_tag = br#"{"tag_name":"v0.5.0-rc1","draft":false,"prerelease":false}"#;
-        assert_eq!(parse_release_json(bad_tag, "0.3.0").unwrap(), CheckResult::UpToDate);
+        assert_eq!(
+            parse_release_json(bad_tag, "0.3.0").unwrap(),
+            CheckResult::UpToDate
+        );
         assert!(parse_release_json(b"{not json", "0.3.0").is_err());
 
         // Spoofed html_url falls back to canonical tag URL on GitHub.
@@ -743,7 +767,9 @@ mod tests {
         }
 
         let start = validate_allowed_url(RELEASES_API_URL).unwrap();
-        assert!(resolve_redirect_hop(&start, "/repos/Nemreaper/Nem-PvP-Coach/releases/1", 0).is_ok());
+        assert!(
+            resolve_redirect_hop(&start, "/repos/Nemreaper/Nem-PvP-Coach/releases/1", 0).is_ok()
+        );
         assert!(resolve_redirect_hop(&start, "https://evil.example/steal", 0).is_err());
         assert!(resolve_redirect_hop(&start, "http://github.com/downgrade", 0).is_err());
         assert!(resolve_redirect_hop(&start, "/too-many-hops", MAX_REDIRECT_HOPS).is_err());
@@ -751,14 +777,16 @@ mod tests {
 
     #[test]
     fn github_release_url_validation_is_strict() {
-        assert!(validate_release_page_url(
-            "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.4.0"
-        )
-        .is_ok());
-        assert!(validate_release_page_url(
-            "https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest"
-        )
-        .is_ok());
+        assert!(
+            validate_release_page_url(
+                "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.4.0"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_release_page_url("https://github.com/Nemreaper/Nem-PvP-Coach/releases/latest")
+                .is_ok()
+        );
 
         for bad in [
             "https://github.com/Nemreaper/Nem-PvP-Coach/releases",
@@ -828,7 +856,11 @@ mod tests {
             }
         }
         assert_eq!(
-            read_bounded_bytes(ResetReader, MAX_METADATA_BYTES, Instant::now() + Duration::from_secs(2)),
+            read_bounded_bytes(
+                ResetReader,
+                MAX_METADATA_BYTES,
+                Instant::now() + Duration::from_secs(2)
+            ),
             Err(FetchError::Network)
         );
 
@@ -852,7 +884,9 @@ mod tests {
                 if let Ok((mut stream, _)) = listener.accept() {
                     let mut req_buf = [0u8; 1024];
                     let _ = stream.read(&mut req_buf);
-                    let resp = format!("HTTP/1.1 {code} Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+                    let resp = format!(
+                        "HTTP/1.1 {code} Err\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
                     let _ = stream.write_all(resp.as_bytes());
                 }
             });
@@ -877,7 +911,8 @@ mod tests {
             let url = format!("http://127.0.0.1:{port}/latest");
             let resp = agent.get(&url).call().unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
-            let read_res = read_bounded_bytes(resp.into_body().into_reader(), MAX_METADATA_BYTES, deadline);
+            let read_res =
+                read_bounded_bytes(resp.into_body().into_reader(), MAX_METADATA_BYTES, deadline);
             if let Ok(bytes) = read_res {
                 assert!(parse_release_json(&bytes, "0.9.0").is_err());
             }
@@ -924,5 +959,73 @@ mod tests {
             );
         }
         assert!(parse_release_json(br#"{"no_tag":true}"#, "0.9.0").is_err());
+    }
+
+    #[test]
+    fn spawn_failure_degrades_gracefully_and_start_check_reports_error() {
+        let ctx = egui::Context::default();
+        let mut updater = Updater::spawn_with(ctx, true, |_task| {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "simulated OS thread limit",
+            ))
+        });
+
+        // Failed startup spawn does not panic and does not leave auto-check stuck in Checking.
+        assert_eq!(updater.status, UpdateStatus::Idle);
+        assert!(!updater.drawer_open);
+
+        // Manual check against unspawned worker transitions to Error (never stuck in Checking).
+        updater.start_check(true);
+        assert_eq!(
+            updater.status,
+            UpdateStatus::Error {
+                message: ERR_OFFLINE_CHECK.to_string(),
+                release_url: RELEASES_PAGE_URL.to_string(),
+            }
+        );
+        assert!(updater.drawer_open);
+
+        // Dismiss returns to Idle; subsequent retries are not permanently blocked.
+        updater.dismiss_drawer();
+        assert_eq!(updater.status, UpdateStatus::Idle);
+        assert!(!updater.drawer_open);
+
+        updater.start_check(true);
+        assert!(matches!(updater.status, UpdateStatus::Error { .. }));
+        assert!(updater.drawer_open);
+    }
+
+    #[test]
+    fn dead_worker_send_failure_transitions_to_error_and_allows_retry() {
+        let ctx = egui::Context::default();
+        // Spawner succeeds, but immediately drops the worker closure so the channel disconnects.
+        let mut updater = Updater::spawn_with(ctx, false, |task| {
+            drop(task);
+            std::thread::Builder::new().spawn(|| {})
+        });
+        assert_eq!(updater.status, UpdateStatus::Idle);
+
+        // Non-manual check against a dead worker records Error without opening the drawer.
+        updater.start_check(false);
+        assert_eq!(
+            updater.status,
+            UpdateStatus::Error {
+                message: ERR_OFFLINE_CHECK.to_string(),
+                release_url: RELEASES_PAGE_URL.to_string(),
+            }
+        );
+        assert!(!updater.drawer_open);
+
+        // Subsequent manual retry is allowed (not blocked by a stuck Checking state).
+        updater.start_check(true);
+        assert_eq!(
+            updater.status,
+            UpdateStatus::Error {
+                message: ERR_OFFLINE_CHECK.to_string(),
+                release_url: RELEASES_PAGE_URL.to_string(),
+            }
+        );
+        assert!(updater.drawer_open);
     }
 }

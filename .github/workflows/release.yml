@@ -23,7 +23,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       plist_version: ${{ steps.ver.outputs.plist_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: ver
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -59,27 +59,70 @@ jobs:
     needs: meta
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain (Apple Silicon + Intel)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.96.0"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app -> target
 
       - name: Run tests
         working-directory: app
-        run: cargo test
+        run: cargo test --locked --workspace
 
       - name: Build arm64 and x86_64 release binaries
         working-directory: app
+        shell: bash
         run: |
-          cargo build --release --bin NemPvPCoach --target aarch64-apple-darwin
-          cargo build --release --bin NemPvPCoach --target x86_64-apple-darwin
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          REMAP_FLAGS="[\"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo\", \"--remap-path-prefix=${HOME}=/home\", \"--remap-path-prefix=${GITHUB_WORKSPACE}=/src\"]"
+          cargo build --locked --release --bin NemPvPCoach --target aarch64-apple-darwin --config "target.aarch64-apple-darwin.rustflags=${REMAP_FLAGS}"
+          cargo build --locked --release --bin NemPvPCoach --target x86_64-apple-darwin --config "target.x86_64-apple-darwin.rustflags=${REMAP_FLAGS}"
+
+      - name: Verify zero local build-path leaks in macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys
+
+          binaries = [
+              "app/target/aarch64-apple-darwin/release/NemPvPCoach",
+              "app/target/x86_64-apple-darwin/release/NemPvPCoach",
+          ]
+          needles = []
+          for val in (
+              os.environ.get("CARGO_HOME", ""),
+              os.environ.get("HOME", ""),
+              os.environ.get("GITHUB_WORKSPACE", ""),
+              f"/Users/{os.environ['USER']}" if os.environ.get("USER") else "",
+          ):
+              if val and val not in needles:
+                  needles.append(val)
+
+          for bin_path in binaries:
+              data = open(bin_path, "rb").read()
+              ascii_text = data.decode("latin-1").lower()
+              utf16_text = data.decode("utf-16-le", errors="ignore").lower()
+              for needle in needles:
+                  low = needle.lower()
+                  a_hits = ascii_text.count(low)
+                  u_hits = utf16_text.count(low)
+                  if a_hits > 0 or u_hits > 0:
+                      print(
+                          f"::error::Release binary {bin_path} leaked local path '{needle}' (ASCII={a_hits}, UTF-16LE={u_hits}).",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+              print(f"Verified zero local path leaks in {bin_path} (checked {len(needles)} needles).")
+          PY
 
       - name: Assemble Universal .app bundle
         env:
@@ -213,7 +256,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/Nem-PvP-Coach-${VERSION}-macos-universal.zip"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nem-pvp-coach-macos-universal
           path: dist/Nem-PvP-Coach-*-macos-universal.zip
@@ -224,23 +267,81 @@ jobs:
     needs: meta
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.96.0"
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: app -> target
 
       - name: Run tests
         working-directory: app
-        run: cargo test
+        run: cargo test --locked --workspace
 
       - name: Build Windows x64 release binary
         working-directory: app
-        run: cargo build --release --bin NemPvPCoach
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $RepoRoot = (Resolve-Path "..").Path
+          $CargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $Flags = @(
+            "-C", "target-feature=+crt-static",
+            "-C", "link-arg=/PDBALTPATH:%_PDB%",
+            "--remap-path-prefix=$CargoHome=/cargo",
+            "--remap-path-prefix=$($env:USERPROFILE)=/home",
+            "--remap-path-prefix=$RepoRoot=/src"
+          )
+          $TomlArray = ($Flags | ForEach-Object { '"' + ($_ -replace '\\', '\\' -replace '"', '\"') + '"' }) -join ', '
+          cargo build --locked --release --bin NemPvPCoach --config "target.x86_64-pc-windows-msvc.rustflags=[$TomlArray]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows binary static CRT and zero local path leaks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Exe = "app/target/release/NemPvPCoach.exe"
+          if (-not (Test-Path $Exe)) {
+            Write-Host "::error::Missing release binary $Exe"
+            exit 1
+          }
+          $ExeBytes = [System.IO.File]::ReadAllBytes($Exe)
+          $ExeAscii = [System.Text.Encoding]::ASCII.GetString($ExeBytes)
+          $ExeUtf16 = [System.Text.Encoding]::Unicode.GetString($ExeBytes)
+          $RepoRoot = (Resolve-Path ".").Path
+          $CargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $Needles = @()
+          foreach ($Candidate in @($env:USERPROFILE, $CargoHome, $RepoRoot)) {
+            if (-not [string]::IsNullOrWhiteSpace($Candidate)) {
+              $Needles += $Candidate
+              $Needles += ($Candidate -replace '\\', '/')
+            }
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+            $Needles += "Users\$($env:USERNAME)"
+            $Needles += "Users/$($env:USERNAME)"
+          }
+          $Needles = $Needles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($Needle in $Needles) {
+            $Pattern = [regex]::Escape($Needle)
+            $AsciiHits = [regex]::Matches($ExeAscii, $Pattern, 'IgnoreCase').Count
+            $Utf16Hits = [regex]::Matches($ExeUtf16, $Pattern, 'IgnoreCase').Count
+            if ($AsciiHits -gt 0 -or $Utf16Hits -gt 0) {
+              Write-Host "::error::Release binary $Exe leaked local path '$Needle' (ASCII=$AsciiHits, UTF-16LE=$Utf16Hits)."
+              exit 1
+            }
+          }
+          $VcRuntimeHits = [regex]::Matches($ExeAscii, [regex]::Escape('VCRUNTIME140.dll'), 'IgnoreCase').Count
+          if ($VcRuntimeHits -gt 0) {
+            Write-Host "::error::Release binary $Exe references dynamic VCRUNTIME140.dll ($VcRuntimeHits hits); expected static CRT."
+            exit 1
+          }
+          Write-Host "Verified static CRT and zero local path leaks in $Exe (checked $($Needles.Count) needles)."
 
       - name: Package Windows x64 ZIP
         env:
@@ -276,7 +377,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nem-pvp-coach-windows-x64
           path: dist/Nem-PvP-Coach-*-windows-x64.zip
@@ -291,7 +392,7 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true

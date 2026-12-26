@@ -722,9 +722,8 @@ mod tests {
     #[test]
     fn barkskin_fires_even_when_stunned_and_not_when_spent() {
         let base = arena([(105, "", ""), (260, "", ""), (260, "", ""), (260, "", "")]);
-        let r = run_round(
-            &(base.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)),
-        );
+        let r =
+            run_round(&(base.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)));
         assert!(
             r.death_findings
                 .iter()
@@ -803,7 +802,10 @@ mod tests {
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 61336)
         );
         let stunned = run_round(
-            &(talented + &cast(2, 0, 22812) + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)),
+            &(talented
+                + &cast(2, 0, 22812)
+                + &aura_applied(6, 1, 0, 408, "Kidney Shot")
+                + &kill(0, 1)),
         );
         assert!(stunned.death_findings.iter().all(|d| d.spell_id != 61336));
     }
@@ -876,7 +878,11 @@ mod tests {
     fn unused_mighty_bash_flags_after_60s_but_situational_and_replaced_do_not() {
         // Talented Mighty Bash (103315) + Soothe (103307) + Tiger Dash (103275 replaces Dash 1850)
         let log = arena([
-            (102, "(1,103315,1),(2,103307,1),(3,103275,1),(4,109839,1)", ""),
+            (
+                102,
+                "(1,103315,1),(2,103307,1),(3,103275,1),(4,109839,1)",
+                "",
+            ),
             (260, "", ""),
             (260, "", ""),
             (260, "", ""),
@@ -886,7 +892,11 @@ mod tests {
         let r = run_round(&log);
         assert!(r.findings.iter().any(|f| f.fact.contains("No Mighty Bash")));
         assert!(r.findings.iter().all(|f| !f.fact.contains("Soothe")));
-        assert!(r.findings.iter().all(|f| !f.fact.contains("Entangling Roots")));
+        assert!(
+            r.findings
+                .iter()
+                .all(|f| !f.fact.contains("Entangling Roots"))
+        );
         // Dash (1850) replaced by Tiger Dash (103275) must not appear uncast
         assert!(r.cooldowns.iter().all(|c| c.id != 1850));
         assert!(r.cooldowns.iter().any(|c| c.id == 252216));
@@ -918,9 +928,7 @@ mod tests {
             (260, "", ""),
             (260, "", ""),
         ]);
-        let r2 = run_round(
-            &(two_charges + &cast(2, 0, 22812) + &cast(3, 0, 22842) + &kill(0, 1)),
-        );
+        let r2 = run_round(&(two_charges + &cast(2, 0, 22812) + &cast(3, 0, 22842) + &kill(0, 1)));
         assert!(
             r2.death_findings
                 .iter()

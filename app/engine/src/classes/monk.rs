@@ -761,9 +761,8 @@ mod tests {
         );
         assert!(far.death_findings.iter().all(|d| d.spell_id != 122470));
         // Active ToK shield buff aura (125174) suppresses D2
-        let active = run_round(
-            &(base + &aura_applied(7, 0, 0, 125174, "Touch of Karma") + &kill(0, 1)),
-        );
+        let active =
+            run_round(&(base + &aura_applied(7, 0, 0, 125174, "Touch of Karma") + &kill(0, 1)));
         assert!(active.death_findings.iter().all(|d| d.spell_id != 122470));
     }
 

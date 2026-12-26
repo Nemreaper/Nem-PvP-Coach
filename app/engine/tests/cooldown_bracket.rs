@@ -1,6 +1,6 @@
+use engine::Bracket;
 use engine::cooldown::{CooldownEvent, CooldownTimeline};
 use engine::replay::Readiness;
-use engine::Bracket;
 
 #[test]
 fn cooldown_timeline_handles_zero_charge_guards_resets_and_saturating_edges() {
@@ -19,7 +19,10 @@ fn cooldown_timeline_handles_zero_charge_guards_resets_and_saturating_edges() {
 
     // Saturating u32::MAX cooldown edge does not overflow.
     let extreme = CooldownTimeline::from_uses(u32::MAX, 1, &[1_000]);
-    assert_eq!(extreme.readiness_at(2_000), Readiness::Wait(u32::MAX - 2_000));
+    assert_eq!(
+        extreme.readiness_at(2_000),
+        Readiness::Wait(u32::MAX - 2_000)
+    );
     assert!(!extreme.is_ready_at(2_000));
 
     // Serial 2-charge recharge + idle_ms + busy_windows + longest_ready_gap.
@@ -141,7 +144,11 @@ fn death_review_suppresses_defensive_pressed_between_lethal_hit_and_unit_died() 
         let dir = std::env::temp_dir().join(format!("mc-f1-death-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("WoWCombatLog.txt"), build_log(include_post_hit_turtle)).unwrap();
+        std::fs::write(
+            dir.join("WoWCombatLog.txt"),
+            build_log(include_post_hit_turtle),
+        )
+        .unwrap();
         let report = engine::import(&dir, dir.join("coach.sqlite")).unwrap();
         let round = report.matches[0].rounds[0].clone();
         let _ = std::fs::remove_dir_all(&dir);

@@ -7,7 +7,10 @@ use crate::{
     updater::{self, UpdateStatus},
     util::date_parts,
 };
-use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
+};
 
 fn heading(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(display(16.0)).color(INK));
@@ -138,7 +141,11 @@ fn mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     let (fill, border, fg) = if *on {
-        (SURFACE2, if resp.hovered() { ORANGE } else { BORDER_HI }, INK)
+        (
+            SURFACE2,
+            if resp.hovered() { ORANGE } else { BORDER_HI },
+            INK,
+        )
     } else {
         (WELL, if resp.hovered() { BORDER_HI } else { BORDER }, MUTED)
     };
@@ -146,7 +153,8 @@ fn mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
     p.rect_stroke(rect, 5.0, Stroke::new(1.0, border), StrokeKind::Inside);
 
     // Compact switch/check indicator on the left.
-    let box_rect = egui::Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(14.0, 14.0));
+    let box_rect =
+        egui::Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(14.0, 14.0));
     if *on {
         p.rect_filled(box_rect, 3.0, ORANGE);
         p.line_segment(
@@ -165,7 +173,12 @@ fn mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
         );
     } else {
         p.rect_filled(box_rect, 3.0, BG);
-        p.rect_stroke(box_rect, 3.0, Stroke::new(1.0, BORDER_HI), StrokeKind::Inside);
+        p.rect_stroke(
+            box_rect,
+            3.0,
+            Stroke::new(1.0, BORDER_HI),
+            StrokeKind::Inside,
+        );
     }
 
     p.text(
@@ -200,8 +213,7 @@ fn primary_button(ui: &mut Ui, text: &str, accented: bool) -> bool {
 }
 
 fn ghost_button(ui: &mut Ui, text: &str, color: Color32) -> bool {
-    let b = egui::Button::new(RichText::new(text).font(body(12.5)).color(color))
-        .frame(false);
+    let b = egui::Button::new(RichText::new(text).font(body(12.5)).color(color)).frame(false);
     ui.add(b)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -228,11 +240,10 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         });
         ui.add_space(6.0);
 
-        let path_text = app
-            .logger
-            .addons_dir
-            .as_ref()
-            .map_or_else(|| "WoW AddOns folder not found".into(), |p| p.display().to_string());
+        let path_text = app.logger.addons_dir.as_ref().map_or_else(
+            || "WoW AddOns folder not found".into(),
+            |p| p.display().to_string(),
+        );
         path_box(ui, &path_text);
         ui.add_space(4.0);
 
@@ -273,9 +284,7 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
             }
         });
 
-        if app.logger.just_installed
-            && matches!(app.logger.status, AddonStatus::Installed { .. })
-        {
+        if app.logger.just_installed && matches!(app.logger.status, AddonStatus::Installed { .. }) {
             ui.label(
                 RichText::new("Installed. Type /reload if WoW is already open.")
                     .font(body(12.5))
@@ -335,7 +344,10 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         } else {
             "Combat logging: no logs detected yet. Install NemPvPLogger above or enable a combat logger."
         };
-        let acl_state_text = match (is_installed, last_info.as_ref().map(|(has_acl, _)| *has_acl)) {
+        let acl_state_text = match (
+            is_installed,
+            last_info.as_ref().map(|(has_acl, _)| *has_acl),
+        ) {
             (true, _) => {
                 "Advanced Combat Logging: turned on automatically by NemPvPLogger. Needed for spec, health, and cooldowns."
             }
@@ -484,4 +496,195 @@ fn data(app: &mut App, ui: &mut Ui) {
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{App, Folder, Page},
+        logger_addon::AddonStatus,
+        updater::{ReleaseInfo, UpdateStatus},
+    };
+    use engine::{Match, Outcome, Round, Spec};
+
+    fn render_settings(app: &mut App, ctx: &egui::Context, size: egui::Vec2, now: f64) -> String {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| show(app, ui, now));
+        });
+        out.textures_delta.clear();
+        fn walk(shape: &egui::Shape, buf: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    buf.push_str(t.galley.text());
+                    buf.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, buf)),
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut text));
+        text
+    }
+
+    fn make_test_app(slug: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-settings-{slug}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.page = Page::Settings;
+        (app, ctx, dir)
+    }
+
+    #[test]
+    fn settings_view_empty_and_missing_folder_state() {
+        let (mut app, ctx, dir) = make_test_app("empty");
+        app.logs = None;
+        app.folder = Folder::Missing;
+        app.logger.status = AddonStatus::NotInstalled;
+        app.logger.addons_dir = None;
+        app.updater.status = UpdateStatus::Idle;
+
+        let size = egui::vec2(1180.0, 720.0);
+        render_settings(&mut app, &ctx, size, 0.0);
+        let txt = render_settings(&mut app, &ctx, size, 0.1);
+        for expected in [
+            "World of Warcraft logs",
+            "Not found",
+            "No folder to watch. Choose your World of Warcraft folder.",
+            "Companion PvP Logger (NemPvPLogger)",
+            "Not installed",
+            "WoW AddOns folder not found",
+            "Install NemPvPLogger",
+            "Skip, I already log PvP",
+            "Desktop import filters",
+            "Combat logging: no logs detected yet.",
+            "Saved data",
+            "Check for updates",
+        ] {
+            assert!(txt.contains(expected), "missing {expected:?} in:\n{txt}");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_view_populated_addon_statuses_acl_and_error_states() {
+        let (mut app, ctx, dir) = make_test_app("populated");
+        app.logs = Some(dir.join("Logs"));
+        app.folder = Folder::Ok;
+        app.log_files = 4;
+        app.logger.addons_dir = Some(dir.join("Interface/AddOns"));
+        app.logger.status = AddonStatus::Installed {
+            version: "1.0.0".into(),
+        };
+        app.logger.just_installed = true;
+        app.logger.error = Some("AddOns directory is read-only.".into());
+        app.confirm_reset = true;
+
+        let spec = Spec {
+            id: 254,
+            class: "Hunter".into(),
+            name: "Marksmanship".into(),
+        };
+        app.report.matches = vec![
+            Match {
+                id: "m1".into(),
+                date: "12/20/2026 14:30:00.000-8".into(),
+                bracket: "3v3".into(),
+                map: "Nagrand Arena".into(),
+                own: spec.clone(),
+                complete: true,
+                result: Outcome::Win,
+                rounds: vec![Round {
+                    id: "r1".into(),
+                    date: "12/20/2026 14:30:00.000-8".into(),
+                    bracket: "3v3".into(),
+                    map: "Nagrand Arena".into(),
+                    own: spec,
+                    complete: true,
+                    result: Outcome::Win,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .into(),
+        ];
+
+        let size = egui::vec2(1440.0, 900.0);
+        // 1. Installed + just_installed + error + updater Available.
+        app.updater.status = UpdateStatus::Available(ReleaseInfo {
+            version: "1.2.0".into(),
+            tag: "v1.2.0".into(),
+            release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v1.2.0".into(),
+            summary: "New release.".into(),
+        });
+        render_settings(&mut app, &ctx, size, 1.0);
+        let txt = render_settings(&mut app, &ctx, size, 1.1);
+        for expected in [
+            "Watching this folder. 4 log files.",
+            "Installed",
+            "Reinstall",
+            "Remove",
+            "Installed. Type /reload if WoW is already open.",
+            "AddOns directory is read-only.",
+            "Modes to log & import",
+            "Combat logging: managed automatically by NemPvPLogger.",
+            "Version v1.2.0 is available.",
+            "Green means the newest logged round,",
+        ] {
+            assert!(txt.contains(expected), "missing {expected:?} in:\n{txt}");
+        }
+
+        // 2. UpdateAvailable + Checking status.
+        app.logger.status = AddonStatus::UpdateAvailable {
+            installed: "0.9.0".into(),
+            bundled: "1.0.0".into(),
+        };
+        app.logger.just_installed = false;
+        app.logger.error = None;
+        app.updater.status = UpdateStatus::Checking { manual: true };
+        let txt = render_settings(&mut app, &ctx, size, 1.2);
+        assert!(txt.contains("Update available"), "{txt}");
+        assert!(txt.contains("Update NemPvPLogger"), "{txt}");
+        assert!(txt.contains("Checking for updates…"), "{txt}");
+
+        // 3. Skipped + another logger detected with ACL vs missing ACL (`own.id == 0`).
+        app.logger.status = AddonStatus::Skipped;
+        app.updater.status = UpdateStatus::Error {
+            message: updater::ERR_OFFLINE_CHECK.into(),
+            release_url: updater::RELEASES_PAGE_URL.into(),
+        };
+        let txt = render_settings(&mut app, &ctx, size, 1.3);
+        assert!(txt.contains("Skipped"), "{txt}");
+        assert!(
+            txt.contains("detected in your latest logged round"),
+            "{txt}"
+        );
+
+        let mut no_acl_match = (*app.report.matches[0]).clone();
+        no_acl_match.rounds[0].own.id = 0;
+        app.report.matches[0] = no_acl_match.into();
+        let txt = render_settings(&mut app, &ctx, size, 1.4);
+        assert!(
+            txt.contains("missing in your latest round"),
+            "missing ACL text expected: {txt}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -101,7 +101,11 @@ pub struct Mistake {
 impl Mistake {
     fn from_engine(m: RoundMistake) -> Self {
         let who = m.actor.map(|p| {
-            let side = if p.side == Side::Ally { "Ally" } else { "Enemy" };
+            let side = if p.side == Side::Ally {
+                "Ally"
+            } else {
+                "Enemy"
+            };
             format!("{side} {}", short_label(&p.spec))
         });
         Self {

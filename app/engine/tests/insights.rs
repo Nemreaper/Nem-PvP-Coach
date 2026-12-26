@@ -104,7 +104,10 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
             mm.habits.rows
         );
         assert!(
-            mm.habits.rows.iter().any(|h| h.title == "Scatter Shot unused" && h.rounds == 4),
+            mm.habits
+                .rows
+                .iter()
+                .any(|h| h.title == "Scatter Shot unused" && h.rounds == 4),
             "Scatter Shot unused appears in 4 rounds: {:?}",
             mm.habits.rows
         );
@@ -139,7 +142,10 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
         .as_ref()
         .expect("Frost Mage has 5 scored rounds");
     assert_eq!(tough.spec, "Frost Mage");
-    assert_eq!((tough.score.wins, tough.score.losses, tough.score.n), (3, 2, 5));
+    assert_eq!(
+        (tough.score.wins, tough.score.losses, tough.score.n),
+        (3, 2, 5)
+    );
     assert_eq!(tough.first_deaths, 2);
     assert!(tough.score.win_pct.is_none(), "n=5 < 10 gates win %");
     assert_eq!(tough.needs_rounds_for_pct, 5);
@@ -151,14 +157,23 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
         assert_eq!(mm.kicks.precog_misses, 2);
         assert!((mm.kicks.accuracy_pct.unwrap() - (2200.0 / 24.0)).abs() < 1e-6);
         assert!(mm.kicks.top_late_cast.is_some());
-        assert!(mm.kicks.possible_count > 0, "possible prompts tracked separately");
+        assert!(
+            mm.kicks.possible_count > 0,
+            "possible prompts tracked separately"
+        );
         assert!(mm.kicks.latest_miss.is_some());
 
         // I6: Control & Trinket Tempo (11 valid 12.1.7 rounds, 4 core MM controls = 55.22%, Scatter Shot most held)
         assert_eq!(mm.tempo.valid_rounds, 11);
         assert_eq!(mm.tempo.needs_rounds, 0);
-        let cc_pct = mm.tempo.avg_control_ready_pct.expect("11 >= 5 valid rounds");
-        assert!((cc_pct - 55.22).abs() < 0.05, "expected ~55.22%, got {cc_pct:.4}%");
+        let cc_pct = mm
+            .tempo
+            .avg_control_ready_pct
+            .expect("11 >= 5 valid rounds");
+        assert!(
+            (cc_pct - 55.22).abs() < 0.05,
+            "expected ~55.22%, got {cc_pct:.4}%"
+        );
         assert_eq!(
             mm.tempo.most_held_spell.as_ref().map(|(s, _)| s.as_str()),
             Some("Scatter Shot")
@@ -177,7 +192,10 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
     assert_eq!(all.matches_count, 17);
     assert_eq!(all.scored_rounds, 22);
     if has_current_rules {
-        assert!(all.trend.verdict.is_some(), "22 >= 20 rounds unlocks trend verdict");
+        assert!(
+            all.trend.verdict.is_some(),
+            "22 >= 20 rounds unlocks trend verdict"
+        );
         assert_eq!(all.trend.needs_rounds_for_verdict, 0);
         assert_eq!((all.trend.recent_rounds, all.trend.prior_rounds), (10, 10));
     } else {
@@ -214,8 +232,14 @@ fn real_17_matches_all_insights_and_below_minimum_cases() {
         assert_eq!(mm_7d.habits.needs_rounds_for_pct, 1);
         assert!(mm_7d.trend.overall_rate.is_some());
         assert!(mm_7d.trend.verdict.is_none());
-        assert_eq!((mm_7d.trend.recent_rounds, mm_7d.trend.prior_rounds), (9, 2));
-        let cc_pct_7d = mm_7d.tempo.avg_control_ready_pct.expect("9 >= 5 valid rounds");
+        assert_eq!(
+            (mm_7d.trend.recent_rounds, mm_7d.trend.prior_rounds),
+            (9, 2)
+        );
+        let cc_pct_7d = mm_7d
+            .tempo
+            .avg_control_ready_pct
+            .expect("9 >= 5 valid rounds");
         assert!(
             (cc_pct_7d - 53.86).abs() < 0.05,
             "expected ~53.86%, got {cc_pct_7d:.4}%"
@@ -304,10 +328,18 @@ fn fresh_v6_import_matches_v6_insight_expectations() {
     // When the real local logs exist on this machine, verify a fresh v6 import into an
     // isolated :memory: DB passes all current-rule (v6) insight assertions end-to-end.
     let configured_logs = std::env::var_os("LOCALAPPDATA")
-        .map(|base| PathBuf::from(base).join("NemPvPCoach").join("settings.json"))
+        .map(|base| {
+            PathBuf::from(base)
+                .join("NemPvPCoach")
+                .join("settings.json")
+        })
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("logs_dir").and_then(|d| d.as_str()).map(PathBuf::from));
+        .and_then(|v| {
+            v.get("logs_dir")
+                .and_then(|d| d.as_str())
+                .map(PathBuf::from)
+        });
     let logs = [
         std::env::var_os("NEM_PVP_COACH_LOGS").map(PathBuf::from),
         configured_logs,
@@ -387,6 +419,12 @@ fn fresh_v6_import_matches_v6_insight_expectations() {
     assert_eq!(mm.kicks.older_rule_rounds, 0);
     assert_eq!(mm.tempo.valid_rounds, 11);
     assert_eq!(mm.tempo.older_rule_rounds, 0);
-    let cc_pct = mm.tempo.avg_control_ready_pct.expect("11 >= 5 valid rounds");
-    assert!((cc_pct - 55.22).abs() < 0.05, "expected ~55.22%, got {cc_pct:.4}%");
+    let cc_pct = mm
+        .tempo
+        .avg_control_ready_pct
+        .expect("11 >= 5 valid rounds");
+    assert!(
+        (cc_pct - 55.22).abs() < 0.05,
+        "expected ~55.22%, got {cc_pct:.4}%"
+    );
 }

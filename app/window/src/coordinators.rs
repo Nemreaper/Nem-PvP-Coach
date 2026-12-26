@@ -122,9 +122,10 @@ impl TimelineLoader {
                         ingest(newer);
                     }
                     if let Some((key, date)) = latest_snap {
-                        let result = RoundSnapshot::open_slice(&key.file, key.start, key.end, &date)
-                            .map(Arc::new)
-                            .map_err(|e| e.to_string());
+                        let result =
+                            RoundSnapshot::open_slice(&key.file, key.start, key.end, &date)
+                                .map(Arc::new)
+                                .map_err(|e| e.to_string());
                         if res_tx.send(TimelineRes::Snapshot { key, result }).is_err() {
                             break;
                         }
@@ -520,7 +521,10 @@ mod tests {
 
         caches.bump_report();
         assert_eq!(caches.report_gen(), 1);
-        assert!(caches.mistakes.is_none(), "bump_report must clear mistakes cache");
+        assert!(
+            caches.mistakes.is_none(),
+            "bump_report must clear mistakes cache"
+        );
         let after = caches.cached_mistakes(&r, false);
         assert!(!Rc::ptr_eq(&first, &after), "new report_gen must recompute");
     }

@@ -235,10 +235,7 @@ fn legend(p: &egui::Painter, right: f32, y: f32, items: &[(Option<Shape_>, Color
                 let left = x - 8.0;
                 for (si, seg_col) in segs.into_iter().enumerate() {
                     p.rect_filled(
-                        Rect::from_min_size(
-                            pos2(left + si as f32 * 4.5, y - 3.5),
-                            vec2(3.8, 7.0),
-                        ),
+                        Rect::from_min_size(pos2(left + si as f32 * 4.5, y - 3.5), vec2(3.8, 7.0)),
                         1.0,
                         seg_col,
                     );
@@ -344,10 +341,8 @@ pub fn show(
         if right - px > 40.0 {
             let lbl = clock(t * 1000);
             let tick_w = p.layout_no_wrap(lbl.clone(), mono(11.5), MUTED).size().x;
-            let tick_r = Rect::from_center_size(
-                pos2(px, well.top() + RULER_H / 2.0),
-                vec2(tick_w, RULER_H),
-            );
+            let tick_r =
+                Rect::from_center_size(pos2(px, well.top() + RULER_H / 2.0), vec2(tick_w, RULER_H));
             if !tick_r.intersects(tag_guard) {
                 p.text(
                     pos2(px, well.top() + RULER_H / 2.0),
@@ -362,10 +357,7 @@ pub fn show(
     }
     let end_lbl = clock(dur);
     let end_w = p.layout_no_wrap(end_lbl.clone(), mono(11.5), INK2).size().x;
-    let end_r = Rect::from_min_size(
-        pos2(right + 8.0 - end_w, well.top()),
-        vec2(end_w, RULER_H),
-    );
+    let end_r = Rect::from_min_size(pos2(right + 8.0 - end_w, well.top()), vec2(end_w, RULER_H));
     if !end_r.intersects(tag_guard) {
         p.text(
             pos2(right + 8.0, well.top() + RULER_H / 2.0),
@@ -674,11 +666,15 @@ mod tests {
             .join("\n");
         assert!(hover_tip.contains("1:32 You died"), "{hover_tip}");
         assert!(
-            hover_tip.contains("Marksmanship Hunter · Aimed Shot dealt 250.0k in your last five seconds."),
+            hover_tip.contains(
+                "Marksmanship Hunter · Aimed Shot dealt 250.0k in your last five seconds."
+            ),
             "{hover_tip}"
         );
         assert!(
-            hover_tip.contains("Pain Suppression was estimated ready for you when you died after Aimed Shot."),
+            hover_tip.contains(
+                "Pain Suppression was estimated ready for you when you died after Aimed Shot."
+            ),
             "{hover_tip}"
         );
     }

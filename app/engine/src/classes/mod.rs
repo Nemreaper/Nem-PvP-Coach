@@ -611,9 +611,7 @@ pub(crate) fn is_i6_core_control(spec_id: u32, class: &str, spec_name: &str, c: 
             .find(|s| s.class_name == class && s.name == spec_name)
     });
     match def {
-        Some(s) if !s.i6_core_controls.is_empty() => {
-            s.i6_core_controls.contains(&c.spell.as_str())
-        }
+        Some(s) if !s.i6_core_controls.is_empty() => s.i6_core_controls.contains(&c.spell.as_str()),
         _ => true,
     }
 }
@@ -690,7 +688,11 @@ pub(crate) fn spell_eligible(
     if cast_count > 0 {
         return true;
     }
-    if spell.replaced_by.iter().any(|entry| p.entries.contains(entry)) {
+    if spell
+        .replaced_by
+        .iter()
+        .any(|entry| p.entries.contains(entry))
+    {
         return false;
     }
     if spell.pvp_also.iter().any(|pvp| p.pvp.contains(pvp)) {
@@ -819,7 +821,10 @@ pub(crate) mod test_helpers {
     }
 
     pub fn died(t_sec: u32, dst: u32) -> String {
-        line(t_sec, &format!("UNIT_DIED,0,nil,0,0,Player-{dst},nil,0,0,0"))
+        line(
+            t_sec,
+            &format!("UNIT_DIED,0,nil,0,0,Player-{dst},nil,0,0,0"),
+        )
     }
 
     /// Standard lethal sequence with prior pressure (t=8, t=10) + death at t=10.
@@ -1028,7 +1033,9 @@ mod tests {
 
     #[test]
     fn shared_trinkets_and_shadowmeld_apply_to_all_specs() {
-        for sp in [71, 65, 252, 1480, 64, 267, 256, 1468, 105, 264, 270, 259, 254] {
+        for sp in [
+            71, 65, 252, 1480, 64, 267, 256, 1468, 105, 264, 270, 259, 254,
+        ] {
             let ids: Vec<u32> = spells_for_spec(sp).map(|d| d.id).collect();
             assert!(ids.contains(&336126), "Medallion missing for spec {sp}");
             assert!(ids.contains(&345228), "Badge missing for spec {sp}");

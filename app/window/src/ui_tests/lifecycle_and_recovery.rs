@@ -277,7 +277,10 @@ fn banner_and_drawer_layout_heights_stay_compact() {
                 let g = fonts.layout_no_wrap(ch.to_string(), fid.clone(), INK);
                 let glyph = &g.rows[0].glyphs[0];
                 assert_eq!(glyph.chr, ch, "font {fname} replaced {ch:?}");
-                assert!(glyph.size().x > 0.0, "font {fname} zero-width glyph for {ch:?}");
+                assert!(
+                    glyph.size().x > 0.0,
+                    "font {fname} zero-width glyph for {ch:?}"
+                );
             }
         }
     });
@@ -723,35 +726,44 @@ fn n1_failed_reset_preserves_results_and_retry_resends_reset() {
     assert!(app.reset_failed);
 
     let txt = frame(&mut app, &ctx, egui::vec2(1280.0, 800.0));
-    assert!(txt.contains("Nagrand Arena"), "existing match must stay shown: {txt}");
-    assert!(txt.contains("Import error") && txt.contains("Saved results are still shown"), "{txt}");
+    assert!(
+        txt.contains("Nagrand Arena"),
+        "existing match must stay shown: {txt}"
+    );
+    assert!(
+        txt.contains("Import error") && txt.contains("Saved results are still shown"),
+        "{txt}"
+    );
 
     // Clicking "Try again" after a failed Reset must retry Cmd::Reset, not Cmd::Refresh.
     let mut retry_rect = None;
-    let run_banner = |events: Vec<egui::Event>, rect_out: &mut Option<egui::Rect>, app: &mut App| {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                Default::default(),
-                egui::vec2(1280.0, 800.0),
-            )),
-            events,
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| {
-            app.error_banner(ui);
-        });
-        out.textures_delta.clear();
-        fn find_try_again(shape: &egui::Shape, out: &mut Option<egui::Rect>) {
-            match shape {
-                egui::Shape::Text(t) if t.galley.text() == "Try again" => {
-                    *out = Some(egui::Rect::from_min_size(t.pos, t.galley.size()));
+    let run_banner =
+        |events: Vec<egui::Event>, rect_out: &mut Option<egui::Rect>, app: &mut App| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Default::default(),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.error_banner(ui);
+            });
+            out.textures_delta.clear();
+            fn find_try_again(shape: &egui::Shape, out: &mut Option<egui::Rect>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Try again" => {
+                        *out = Some(egui::Rect::from_min_size(t.pos, t.galley.size()));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| find_try_again(s, out)),
+                    _ => {}
                 }
-                egui::Shape::Vec(v) => v.iter().for_each(|s| find_try_again(s, out)),
-                _ => {}
             }
-        }
-        out.shapes.iter().for_each(|s| find_try_again(&s.shape, rect_out));
-    };
+            out.shapes
+                .iter()
+                .for_each(|s| find_try_again(&s.shape, rect_out));
+        };
     run_banner(vec![], &mut retry_rect, &mut app);
     let pos = retry_rect.expect("Try again button must render").center();
     run_banner(

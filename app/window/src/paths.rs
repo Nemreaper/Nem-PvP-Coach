@@ -255,7 +255,9 @@ impl CalibrationStore {
     ) -> Option<CalibrationVerdict> {
         self.entries
             .iter()
-            .find(|e| e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact)
+            .find(|e| {
+                e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact
+            })
             .map(|e| e.verdict)
     }
 
@@ -532,7 +534,9 @@ mod tests {
     #[test]
     fn names_and_choices() {
         assert!(engine::is_combat_log_name("WoWCombatLog-sample-01.txt"));
-        assert!(engine::is_combat_log_name("Archive-WoWCombatLog-sample-01.txt"));
+        assert!(engine::is_combat_log_name(
+            "Archive-WoWCombatLog-sample-01.txt"
+        ));
         assert!(!engine::is_combat_log_name("Client.log"));
         let t = std::env::temp_dir().join(format!("mc-paths-{}", std::process::id()));
         let wow = t.join("World of Warcraft");
@@ -609,7 +613,10 @@ mod tests {
         assert!(err.is_err());
 
         let custom = PathBuf::from("/custom/data");
-        assert_eq!(resolve_data_dir(None, Some(custom.clone())).unwrap(), custom);
+        assert_eq!(
+            resolve_data_dir(None, Some(custom.clone())).unwrap(),
+            custom
+        );
     }
 
     #[test]
@@ -667,10 +674,7 @@ mod tests {
         let ptr_addons = ptr.join("Interface").join("AddOns");
         fs::create_dir_all(&ptr_addons).unwrap();
         assert_eq!(normalize_addons_choice(&ptr), ptr_addons);
-        assert_eq!(
-            addons_from_logs(&retail.join("Logs")),
-            Some(addons.clone())
-        );
+        assert_eq!(addons_from_logs(&retail.join("Logs")), Some(addons.clone()));
 
         let _ = fs::remove_dir_all(&t);
     }
@@ -803,7 +807,14 @@ mod tests {
         assert!(store.entries.is_empty());
 
         let v1 = store
-            .toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::Fair)
+            .toggle(
+                &t,
+                "r1",
+                10_000,
+                "ctl.walled",
+                "Fact A",
+                CalibrationVerdict::Fair,
+            )
             .unwrap();
         assert_eq!(v1, Some(CalibrationVerdict::Fair));
         assert_eq!(
@@ -820,11 +831,25 @@ mod tests {
 
         // Switching to NotFair updates in place; clicking NotFair again clears it.
         let v2 = store
-            .toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair)
+            .toggle(
+                &t,
+                "r1",
+                10_000,
+                "ctl.walled",
+                "Fact A",
+                CalibrationVerdict::NotFair,
+            )
             .unwrap();
         assert_eq!(v2, Some(CalibrationVerdict::NotFair));
         let v3 = store
-            .toggle(&t, "r1", 10_000, "ctl.walled", "Fact A", CalibrationVerdict::NotFair)
+            .toggle(
+                &t,
+                "r1",
+                10_000,
+                "ctl.walled",
+                "Fact A",
+                CalibrationVerdict::NotFair,
+            )
             .unwrap();
         assert_eq!(v3, None);
         assert!(store.entries.is_empty());
@@ -846,7 +871,10 @@ mod tests {
         }
         assert_eq!(store.rule_stats("ctl.empty").0, 44);
         assert_eq!(store.rule_stats("ctl.empty").1, 50);
-        assert!(store.needs_tightening("ctl.empty"), "44/50 = 88% < 90% needs tightening");
+        assert!(
+            store.needs_tightening("ctl.empty"),
+            "44/50 = 88% < 90% needs tightening"
+        );
 
         store.entries[49].verdict = CalibrationVerdict::Fair;
         assert!(!store.needs_tightening("ctl.empty"), "45/50 = 90% passes");
@@ -879,7 +907,14 @@ mod tests {
 
         // Saving a fresh verdict afterwards atomically replaces calibration.json without touching .bad.
         loaded
-            .toggle(&t, "r2", 5_000, "ctl.walled", "Fact B", CalibrationVerdict::Fair)
+            .toggle(
+                &t,
+                "r2",
+                5_000,
+                "ctl.walled",
+                "Fact B",
+                CalibrationVerdict::Fair,
+            )
             .unwrap();
         assert_eq!(
             fs::read(t.join("calibration.json.bad")).unwrap(),
@@ -970,7 +1005,11 @@ mod tests {
     fn breakit_cat3_cat4_paths_readonly_unicode_and_leftover_tmp_files() {
         let base = std::env::temp_dir().join(format!("mc-breakit-cat34-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let unicode_dir = base.join("Üñîçødé & Spâces (1)").join("a").join("b").join("c");
+        let unicode_dir = base
+            .join("Üñîçødé & Spâces (1)")
+            .join("a")
+            .join("b")
+            .join("c");
         fs::create_dir_all(&unicode_dir).unwrap();
 
         // Missing directory load returns defaults cleanly with no notice
@@ -980,7 +1019,11 @@ mod tests {
         assert!(s_missing.starred.is_empty());
 
         // Leftover .tmp files do not interfere with loading or saving
-        fs::write(unicode_dir.join(".settings.json.tmp.99999.0"), b"half-written").unwrap();
+        fs::write(
+            unicode_dir.join(".settings.json.tmp.99999.0"),
+            b"half-written",
+        )
+        .unwrap();
         let mut s = Settings {
             starred: vec!["ok".into()],
             ..Default::default()
@@ -1065,7 +1108,14 @@ mod tests {
 
         let mut original_cal = CalibrationStore::default();
         original_cal
-            .toggle(&base, "r-keep", 12_000, "ctl.walled", "Kept verdict", CalibrationVerdict::Fair)
+            .toggle(
+                &base,
+                "r-keep",
+                12_000,
+                "ctl.walled",
+                "Kept verdict",
+                CalibrationVerdict::Fair,
+            )
             .unwrap();
         let original_cal_bytes = fs::read(&cal_path).unwrap();
 
@@ -1125,10 +1175,22 @@ mod tests {
         }
 
         assert!(load_s.is_err(), "unreadable settings.json must return Err");
-        assert!(update_s.is_err(), "Settings::update must abort on read error");
-        assert!(load_c.is_err(), "unreadable calibration.json must return Err");
-        assert!(save_c.is_err(), "blocked CalibrationStore::save must return Err");
-        assert!(toggle_c.is_err(), "blocked CalibrationStore::toggle must return Err");
+        assert!(
+            update_s.is_err(),
+            "Settings::update must abort on read error"
+        );
+        assert!(
+            load_c.is_err(),
+            "unreadable calibration.json must return Err"
+        );
+        assert!(
+            save_c.is_err(),
+            "blocked CalibrationStore::save must return Err"
+        );
+        assert!(
+            toggle_c.is_err(),
+            "blocked CalibrationStore::toggle must return Err"
+        );
 
         // Both files must remain byte-identical on disk (zero wipe/overwrite).
         assert_eq!(fs::read(&settings_path).unwrap(), original_settings_bytes);
@@ -1176,7 +1238,14 @@ mod tests {
         let cal_path = base.join("calibration.json");
         let mut store = CalibrationStore::default();
         store
-            .toggle(&base, "r1", 1000, "ctl.walled", "Fact", CalibrationVerdict::Fair)
+            .toggle(
+                &base,
+                "r1",
+                1000,
+                "ctl.walled",
+                "Fact",
+                CalibrationVerdict::Fair,
+            )
             .unwrap();
         let before = fs::read(&cal_path).unwrap();
 
@@ -1214,7 +1283,10 @@ mod tests {
             fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        assert!(err.is_err(), "read-only calibration.json toggle must surface Err");
+        assert!(
+            err.is_err(),
+            "read-only calibration.json toggle must surface Err"
+        );
         assert_eq!(fs::read(&cal_path).unwrap(), before);
         assert_eq!(
             store.verdict_for("r2", 2000, "ctl.empty", "Fact 2"),

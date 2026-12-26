@@ -94,25 +94,127 @@ impl DispelSpellDef {
 
 const DISPEL_SPELLS: &[DispelSpellDef] = &[
     // Healer primary dispels
-    DispelSpellDef { id: 4987, removes_magic: true, removes_curse: false, removes_poison: true, proactive: true }, // Cleanse (Holy Pal)
-    DispelSpellDef { id: 527, removes_magic: true, removes_curse: false, removes_poison: false, proactive: true }, // Purify (Disc/Holy Priest)
-    DispelSpellDef { id: 88423, removes_magic: true, removes_curse: true, removes_poison: true, proactive: true }, // Nature's Cure (Resto Druid)
-    DispelSpellDef { id: 77130, removes_magic: true, removes_curse: true, removes_poison: false, proactive: true }, // Purify Spirit (Resto Sham)
-    DispelSpellDef { id: 115450, removes_magic: true, removes_curse: false, removes_poison: true, proactive: true }, // Detox (MW Monk)
-    DispelSpellDef { id: 360823, removes_magic: true, removes_curse: false, removes_poison: true, proactive: true }, // Naturalize (Pres Evoker)
+    DispelSpellDef {
+        id: 4987,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: true,
+    }, // Cleanse (Holy Pal)
+    DispelSpellDef {
+        id: 527,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: false,
+        proactive: true,
+    }, // Purify (Disc/Holy Priest)
+    DispelSpellDef {
+        id: 88423,
+        removes_magic: true,
+        removes_curse: true,
+        removes_poison: true,
+        proactive: true,
+    }, // Nature's Cure (Resto Druid)
+    DispelSpellDef {
+        id: 77130,
+        removes_magic: true,
+        removes_curse: true,
+        removes_poison: false,
+        proactive: true,
+    }, // Purify Spirit (Resto Sham)
+    DispelSpellDef {
+        id: 115450,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: true,
+    }, // Detox (MW Monk)
+    DispelSpellDef {
+        id: 360823,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: true,
+    }, // Naturalize (Pres Evoker)
     // Non-healer utility dispels (proactive for curse/poison)
-    DispelSpellDef { id: 475, removes_magic: false, removes_curse: true, removes_poison: false, proactive: true }, // Remove Curse (Mage)
-    DispelSpellDef { id: 2782, removes_magic: false, removes_curse: true, removes_poison: true, proactive: true }, // Remove Corruption (Druid)
-    DispelSpellDef { id: 51886, removes_magic: false, removes_curse: true, removes_poison: false, proactive: true }, // Cleanse Spirit (Sham)
-    DispelSpellDef { id: 213644, removes_magic: false, removes_curse: false, removes_poison: true, proactive: true }, // Cleanse Toxins (Prot/Ret Pal)
-    DispelSpellDef { id: 218164, removes_magic: false, removes_curse: false, removes_poison: true, proactive: true }, // Detox (BrM/WW Monk)
-    DispelSpellDef { id: 365585, removes_magic: false, removes_curse: false, removes_poison: true, proactive: true }, // Expunge (Dev/Aug Evoker)
+    DispelSpellDef {
+        id: 475,
+        removes_magic: false,
+        removes_curse: true,
+        removes_poison: false,
+        proactive: true,
+    }, // Remove Curse (Mage)
+    DispelSpellDef {
+        id: 2782,
+        removes_magic: false,
+        removes_curse: true,
+        removes_poison: true,
+        proactive: true,
+    }, // Remove Corruption (Druid)
+    DispelSpellDef {
+        id: 51886,
+        removes_magic: false,
+        removes_curse: true,
+        removes_poison: false,
+        proactive: true,
+    }, // Cleanse Spirit (Sham)
+    DispelSpellDef {
+        id: 213644,
+        removes_magic: false,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: true,
+    }, // Cleanse Toxins (Prot/Ret Pal)
+    DispelSpellDef {
+        id: 218164,
+        removes_magic: false,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: true,
+    }, // Detox (BrM/WW Monk)
+    DispelSpellDef {
+        id: 365585,
+        removes_magic: false,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: true,
+    }, // Expunge (Dev/Aug Evoker)
     // Long-cooldown / situational active dispels (recognized when cast, not nagged as 8 s missed cleanse)
-    DispelSpellDef { id: 32375, removes_magic: true, removes_curse: false, removes_poison: false, proactive: false }, // Mass Dispel
-    DispelSpellDef { id: 205604, removes_magic: true, removes_curse: false, removes_poison: false, proactive: false }, // Reverse Magic
-    DispelSpellDef { id: 374251, removes_magic: false, removes_curse: true, removes_poison: true, proactive: false }, // Cauterizing Flame
-    DispelSpellDef { id: 115310, removes_magic: true, removes_curse: false, removes_poison: true, proactive: false }, // Revival
-    DispelSpellDef { id: 388615, removes_magic: true, removes_curse: false, removes_poison: true, proactive: false }, // Restoral
+    DispelSpellDef {
+        id: 32375,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: false,
+        proactive: false,
+    }, // Mass Dispel
+    DispelSpellDef {
+        id: 205604,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: false,
+        proactive: false,
+    }, // Reverse Magic
+    DispelSpellDef {
+        id: 374251,
+        removes_magic: false,
+        removes_curse: true,
+        removes_poison: true,
+        proactive: false,
+    }, // Cauterizing Flame
+    DispelSpellDef {
+        id: 115310,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: false,
+    }, // Revival
+    DispelSpellDef {
+        id: 388615,
+        removes_magic: true,
+        removes_curse: false,
+        removes_poison: true,
+        proactive: false,
+    }, // Restoral
 ];
 
 static DISPEL_BY_ID: LazyLock<Vec<(u32, DispelSpellDef)>> = LazyLock::new(|| {
@@ -649,7 +751,12 @@ pub(crate) fn build(s: &Segment) -> Ledger {
 
     for (ev_idx, e) in s.events.iter().enumerate() {
         if !open_controls.is_empty() {
-            expire_open(&mut open_controls, &mut ledger.control_intervals, &mut dr, e.at);
+            expire_open(
+                &mut open_controls,
+                &mut ledger.control_intervals,
+                &mut dr,
+                e.at,
+            );
         }
 
         if e.adv_unit != parse::NO_UNIT && s.players.contains_key(&e.adv_unit) {
@@ -897,7 +1004,9 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             EventKind::SpellMissed if e.extra == "IMMUNE" => {
                 let st = dr.entry((e.dst, meta.dr)).or_default();
                 refresh_reset(st, e.at);
-                ledger.dr_at_immune.insert(ev_idx, (st.step, st.contradicted));
+                ledger
+                    .dr_at_immune
+                    .insert(ev_idx, (st.step, st.contradicted));
             }
             EventKind::SpellAuraApplied => {
                 // R4b: check for same-DR overlap on an active unbroken non-root control
@@ -1223,7 +1332,12 @@ impl Ledger {
     }
 
     /// Minimum health percentage `[0..=100]` observed for `unit` during `[start_ms, end_ms]`.
-    pub(crate) fn min_health_pct_in(&self, unit: UnitId, start_ms: u32, end_ms: u32) -> Option<u32> {
+    pub(crate) fn min_health_pct_in(
+        &self,
+        unit: UnitId,
+        start_ms: u32,
+        end_ms: u32,
+    ) -> Option<u32> {
         let samples = self.health_samples.get(&unit)?;
         let lo = samples.partition_point(|&(t, _, _)| t < start_ms);
         let hi = samples.partition_point(|&(t, _, _)| t <= end_ms);
@@ -1405,8 +1519,22 @@ mod tests {
         let p0 = s.guids.intern("Player-0");
         let p1 = s.guids.intern("Player-1");
         s.me = p0;
-        s.players.insert(p0, parse::Player { team: 0, spec: 261, ..Default::default() });
-        s.players.insert(p1, parse::Player { team: 1, spec: 257, ..Default::default() });
+        s.players.insert(
+            p0,
+            parse::Player {
+                team: 0,
+                spec: 261,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            p1,
+            parse::Player {
+                team: 1,
+                spec: 257,
+                ..Default::default()
+            },
+        );
         s.events = events;
         (s, p0, p1)
     }
@@ -1430,10 +1558,38 @@ mod tests {
         let mut immune_ev = ev(11_000, EventKind::SpellMissed, p0, p1, 1833, "Cheap Shot");
         immune_ev.extra = "IMMUNE".into();
         s.events = vec![
-            ev(1_000, EventKind::SpellAuraApplied, p0, p1, 408, "Kidney Shot"),
-            ev(6_000, EventKind::SpellAuraRemoved, p0, p1, 408, "Kidney Shot"),
-            ev(7_000, EventKind::SpellAuraApplied, p0, p1, 1833, "Cheap Shot"),
-            ev(9_000, EventKind::SpellAuraRemoved, p0, p1, 1833, "Cheap Shot"),
+            ev(
+                1_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            ev(
+                6_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            ev(
+                7_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            ev(
+                9_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
             immune_ev,
         ];
         let l = build(&s);
@@ -1462,14 +1618,39 @@ mod tests {
         root_break.extra = "Aimed Shot".into();
         s.events = vec![
             // Frost Nova (max 6000 ms) breaks at 2,500 ms but stays up until REMOVED at 4,000 ms.
-            ev(2_000, EventKind::SpellAuraApplied, p0, p1, 122, "Frost Nova"),
+            ev(
+                2_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                122,
+                "Frost Nova",
+            ),
             root_break,
-            ev(4_000, EventKind::SpellAuraRemoved, p0, p1, 122, "Frost Nova"),
+            ev(
+                4_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                122,
+                "Frost Nova",
+            ),
             // Kidney Shot (max 5000 ms) never gets a REMOVED line; must cap at 15,000 ms.
-            ev(10_000, EventKind::SpellAuraApplied, p0, p1, 408, "Kidney Shot"),
+            ev(
+                10_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
         ];
         let l = build(&s);
-        let root = l.control_intervals.iter().find(|c| c.spell_id == 122).unwrap();
+        let root = l
+            .control_intervals
+            .iter()
+            .find(|c| c.spell_id == 122)
+            .unwrap();
         assert_eq!(root.start_ms, 2_000);
         assert_eq!(root.broken_at, Some(2_500));
         assert_eq!(
@@ -1478,7 +1659,11 @@ mod tests {
         );
         assert!(!root.capped);
 
-        let ks = l.control_intervals.iter().find(|c| c.spell_id == 408).unwrap();
+        let ks = l
+            .control_intervals
+            .iter()
+            .find(|c| c.spell_id == 408)
+            .unwrap();
         assert_eq!(ks.start_ms, 10_000);
         assert_eq!(ks.end_ms, 15_000, "missing REMOVED must cap at max_ms");
         assert!(ks.capped);
@@ -1525,8 +1710,20 @@ mod tests {
             let linear = PROTECTIONS.iter().copied().find(|p| p.spell_id == id);
             let indexed = find_protection(id);
             assert_eq!(
-                indexed.map(|p| (p.spell_id, p.name, p.damage_school_mask, p.blocks_control_mask, p.reflect)),
-                linear.map(|p| (p.spell_id, p.name, p.damage_school_mask, p.blocks_control_mask, p.reflect)),
+                indexed.map(|p| (
+                    p.spell_id,
+                    p.name,
+                    p.damage_school_mask,
+                    p.blocks_control_mask,
+                    p.reflect
+                )),
+                linear.map(|p| (
+                    p.spell_id,
+                    p.name,
+                    p.damage_school_mask,
+                    p.blocks_control_mask,
+                    p.reflect
+                )),
                 "find_protection diverged for spell_id {id}"
             );
         }
@@ -1538,8 +1735,20 @@ mod tests {
             let linear = DISPEL_SPELLS.iter().copied().find(|d| d.id == id);
             let indexed = find_dispel_spell(id);
             assert_eq!(
-                indexed.map(|d| (d.id, d.removes_magic, d.removes_curse, d.removes_poison, d.proactive)),
-                linear.map(|d| (d.id, d.removes_magic, d.removes_curse, d.removes_poison, d.proactive)),
+                indexed.map(|d| (
+                    d.id,
+                    d.removes_magic,
+                    d.removes_curse,
+                    d.removes_poison,
+                    d.proactive
+                )),
+                linear.map(|d| (
+                    d.id,
+                    d.removes_magic,
+                    d.removes_curse,
+                    d.removes_poison,
+                    d.proactive
+                )),
                 "find_dispel_spell diverged for id {id}"
             );
         }
@@ -1560,5 +1769,419 @@ mod tests {
                 "find_spell_by_cast diverged for cast_id {id}"
             );
         }
+    }
+
+    #[test]
+    fn dr_contradiction_refresh_and_death_reset_transitions() {
+        let (mut s, p0, p1) = make_segment(35_000, vec![]);
+        let mut immune_after_contradiction =
+            ev(12_500, EventKind::SpellMissed, p0, p1, 408, "Kidney Shot");
+        immune_after_contradiction.extra = "IMMUNE".into();
+        let mut death_ev = ev(16_000, EventKind::UnitDied, 0, p1, 0, "");
+        death_ev.player_death = true;
+
+        s.events = vec![
+            // Step 0 -> 1
+            ev(
+                1_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            ev(
+                4_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            // Step 1 -> 2 via refresh with no existing open aura (opens a fresh control).
+            ev(
+                5_000,
+                EventKind::SpellAuraRefresh,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            ev(
+                7_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            // Step already 2 -> 3rd stun landing marks DR as contradicted.
+            ev(
+                8_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            // Refresh on open control extends expected/max end without opening a duplicate.
+            ev(
+                9_000,
+                EventKind::SpellAuraRefresh,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            ev(
+                10_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            immune_after_contradiction,
+            // Open stun interrupted by player death at 16,000 ms (before max_end 20,000 ms).
+            ev(
+                15_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            death_ev,
+        ];
+
+        let l = build(&s);
+        assert_eq!(l.dr_at_immune.get(&7), Some(&(2, true)));
+        assert_eq!(l.player_deaths.get(&p1), Some(&16_000));
+        assert!(l.alive_at(p1, 15_999));
+        assert!(!l.alive_at(p1, 16_000));
+        assert_eq!(
+            l.dr_step_at(p1, DrCategory::Stun, 16_500),
+            0,
+            "player death must clear DR state"
+        );
+        let death_closed = l
+            .control_intervals
+            .iter()
+            .find(|c| c.start_ms == 15_000)
+            .expect("open control closed on death");
+        assert_eq!(death_closed.end_ms, 16_000);
+        assert!(!death_closed.capped);
+    }
+
+    #[test]
+    fn same_dr_overlap_enforces_400ms_start_1500ms_remaining_and_non_root() {
+        let (mut s, p0, p1) = make_segment(25_000, vec![]);
+        s.events = vec![
+            // Kidney Shot (max 5000 ms) at 1,000 -> expected_end 6,000.
+            ev(
+                1_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            // Exactly 400 ms after start: must NOT record overlap (requires > 400 ms).
+            ev(
+                1_400,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            ev(
+                1_450,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            // 500 ms after start with 4,500 ms remaining: MUST record overlap.
+            ev(
+                1_500,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            ev(
+                2_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                1833,
+                "Cheap Shot",
+            ),
+            // At 4,501 ms only 1,499 ms remain on Kidney Shot (< 1,500 ms): must NOT record overlap.
+            ev(
+                4_501,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                853,
+                "Hammer of Justice",
+            ),
+            ev(
+                5_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                853,
+                "Hammer of Justice",
+            ),
+            ev(
+                6_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p1,
+                408,
+                "Kidney Shot",
+            ),
+            // Overlapping roots (Frost Nova 122 + Entangling Roots 339) must NOT record overlap.
+            ev(
+                10_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                122,
+                "Frost Nova",
+            ),
+            ev(
+                11_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p1,
+                339,
+                "Entangling Roots",
+            ),
+        ];
+
+        let l = build(&s);
+        assert_eq!(l.overlaps.len(), 1);
+        assert_eq!(l.overlaps[0].at_ms, 1_500);
+        assert_eq!(l.overlaps[0].existing_spell_id, 408);
+        assert_eq!(l.overlaps[0].new_spell_id, 1833);
+        assert_eq!(l.overlaps[0].existing_remaining_ms, 4_500);
+        assert_eq!(l.overlaps[0].category, DrCategory::Stun);
+    }
+
+    #[test]
+    fn protections_reflect_grace_avoidance_punish_grounding_and_round_end_closure() {
+        assert!(!school_matches(0, SCHOOL_ALL));
+        assert!(school_matches(SCHOOL_ALL, SCHOOL_PHYSICAL));
+        assert!(school_matches(SCHOOL_PHYSICAL, SCHOOL_PHYSICAL));
+        assert!(!school_matches(SCHOOL_PHYSICAL, 0x04));
+        assert!(school_matches(SCHOOL_MAGIC, 0x10));
+        assert!(!school_matches(SCHOOL_MAGIC, SCHOOL_PHYSICAL | 0x10));
+        assert!(school_matches(0x04, 0x04));
+        assert!(!school_matches(0x04, 0x08));
+
+        let (mut s, p0, p1) = make_segment(20_000, vec![]);
+        s.events = vec![
+            // Cloak of Shadows (31224): magic immunity only [1000, 6000].
+            ev(1_000, EventKind::SpellAuraApplied, p0, p0, 31224, ""),
+            ev(6_000, EventKind::SpellAuraRemoved, p0, p0, 31224, ""),
+            // Spell Reflection (23920): reflect [2000, 5000] (+100 ms grace to 5100).
+            ev(2_000, EventKind::SpellAuraApplied, p1, p1, 23920, ""),
+            ev(5_000, EventKind::SpellAuraRemoved, p1, p1, 23920, ""),
+            // Precognition (377362): control immunity only (no damage immunity) [7000, 11000].
+            ev(7_000, EventKind::SpellAuraApplied, p1, p1, 377362, ""),
+            ev(11_000, EventKind::SpellAuraRemoved, p1, p1, 377362, ""),
+            // Evasion (5277) left open until round end (20,000).
+            ev(8_000, EventKind::SpellAuraApplied, p0, p0, 5277, ""),
+            // Unstable Affliction (1259790) applied and refreshed, left open until round end.
+            ev(9_000, EventKind::SpellAuraApplied, p1, p0, 1259790, "UA"),
+            ev(12_000, EventKind::SpellAuraRefresh, p1, p0, 1259790, "UA"),
+            // Grounding Totem cast (204336) at 10,000 -> active [10_000, 13_500].
+            ev(
+                10_000,
+                EventKind::SpellCastSuccess,
+                p1,
+                0,
+                204336,
+                "Grounding Totem",
+            ),
+            // Pain Suppression (33206) save aura left open until round end.
+            ev(
+                13_000,
+                EventKind::SpellAuraApplied,
+                p1,
+                p1,
+                33206,
+                "Pain Suppression",
+            ),
+        ];
+
+        let l = build(&s);
+        // Cloak blocks magic at boundary, not physical, not outside [1000, 6000].
+        assert!(l.has_control_immunity(p0, 1_000, 0x10));
+        assert!(l.has_control_immunity(p0, 6_000, 0x10));
+        assert!(!l.has_control_immunity(p0, 999, 0x10));
+        assert!(!l.has_control_immunity(p0, 6_001, 0x10));
+        assert!(!l.has_control_immunity(p0, 3_000, SCHOOL_PHYSICAL));
+        assert_eq!(
+            l.active_damage_immunity(p0, 3_000, 0x10)
+                .map(|w| w.name.as_str()),
+            Some("Cloak of Shadows")
+        );
+        assert!(
+            l.active_damage_immunity(p0, 3_000, SCHOOL_PHYSICAL)
+                .is_none()
+        );
+
+        // Precognition blocks control but is not a damage immunity.
+        assert!(l.has_control_immunity(p1, 9_000, SCHOOL_ALL));
+        assert!(l.active_damage_immunity(p1, 9_000, SCHOOL_ALL).is_none());
+
+        // Reflect active + 100 ms grace boundary.
+        assert!(l.active_or_recent_reflect(p1, 5_000).is_some());
+        assert!(l.active_or_recent_reflect(p1, 5_100).is_some());
+        assert!(l.active_or_recent_reflect(p1, 5_101).is_none());
+
+        // Avoidance, dispel-punish, save aura closed at duration_ms (20,000).
+        assert_eq!(
+            l.active_avoidance(p0, 20_000).map(|a| a.name.as_str()),
+            Some("Evasion")
+        );
+        assert!(l.has_dispel_punish(p0, 19_500, 20_500));
+        assert!(!l.has_dispel_punish(p0, 1_000, 8_999));
+        assert!(l.has_any_save_aura(p1, 13_000, 20_000));
+        assert!(!l.has_any_save_aura(p1, 0, 12_999));
+
+        // Grounding team 1 window [10_000, 13_500].
+        assert!(l.has_grounding(1, 10_000));
+        assert!(l.has_grounding(1, 13_500));
+        assert!(!l.has_grounding(1, 13_501));
+        assert!(!l.has_grounding(0, 11_000));
+    }
+
+    #[test]
+    fn health_distance_actionable_los_and_pet_dispel_boundaries() {
+        let (mut s, p0, p1) = make_segment(20_000, vec![]);
+        let pet = s.guids.intern("Pet-0");
+        s.owners.insert(pet, p0);
+
+        let mut h_p0_1 = ev(1_000, EventKind::None, 0, 0, 0, "");
+        h_p0_1.adv_unit = p0;
+        h_p0_1.health = Some((80, 100));
+        h_p0_1.position = Some((0.0, 0.0));
+
+        let mut h_p0_2 = ev(3_000, EventKind::None, 0, 0, 0, "");
+        h_p0_2.adv_unit = p0;
+        h_p0_2.health = Some((25, 100));
+        h_p0_2.position = Some((f32::NAN, 10.0)); // non-finite ignored
+
+        let mut h_p0_zero_max = ev(4_000, EventKind::None, 0, 0, 0, "");
+        h_p0_zero_max.adv_unit = p0;
+        h_p0_zero_max.health = Some((0, 0));
+
+        let mut h_p1 = ev(1_200, EventKind::None, 0, 0, 0, "");
+        h_p1.adv_unit = p1;
+        h_p1.position = Some((3.0, 4.0));
+
+        let mut los_fail = ev(2_500, EventKind::SpellCastFailed, p0, 0, 527, "Purify");
+        los_fail.extra = "Target not in LINE OF SIGHT".into();
+        let mut enemy_los_fail = ev(2_600, EventKind::SpellCastFailed, p1, 0, 527, "Purify");
+        enemy_los_fail.extra = "Target not in line of sight".into();
+
+        let mut pet_dispel = ev(6_000, EventKind::SpellDispel, pet, p0, 527, "Purify");
+        pet_dispel.extra_id = 118;
+        pet_dispel.extra = "Polymorph".into();
+        let non_whitelisted_dispel = ev(6_100, EventKind::SpellDispel, p0, p0, 999_999, "Passive");
+
+        let mut death_p0 = ev(12_000, EventKind::UnitDied, 0, p0, 0, "");
+        death_p0.player_death = true;
+
+        s.events = vec![
+            h_p0_1,
+            h_p1,
+            los_fail,
+            enemy_los_fail,
+            h_p0_2,
+            h_p0_zero_max,
+            // Root [2000, 4000] does NOT count as hard control.
+            ev(
+                2_000,
+                EventKind::SpellAuraApplied,
+                p1,
+                p0,
+                122,
+                "Frost Nova",
+            ),
+            ev(
+                4_000,
+                EventKind::SpellAuraRemoved,
+                p1,
+                p0,
+                122,
+                "Frost Nova",
+            ),
+            // Stun [5000, 7000] counts as hard control (half-open [5000, 7000)).
+            ev(
+                5_000,
+                EventKind::SpellAuraApplied,
+                p1,
+                p0,
+                408,
+                "Kidney Shot",
+            ),
+            pet_dispel,
+            non_whitelisted_dispel,
+            ev(
+                7_000,
+                EventKind::SpellAuraRemoved,
+                p1,
+                p0,
+                408,
+                "Kidney Shot",
+            ),
+            death_p0,
+        ];
+
+        let l = build(&s);
+        // Health lookup + max_age_ms + min_health_pct_in ignoring max == 0.
+        assert_eq!(l.health_at(p0, 999, 500), None);
+        assert_eq!(l.health_at(p0, 1_500, 500), Some((1_000, 80, 100)));
+        assert_eq!(l.health_at(p0, 1_501, 500), None);
+        assert_eq!(l.min_health_pct_in(p0, 1_000, 5_000), Some(25));
+
+        // 3-4-5 yard distance; NaN sample at 3,000 was ignored so p0 still uses (0,0) at 1,000.
+        let dist = l.distance_at(p0, p1, 2_000, 1_000).expect("distance");
+        assert!((dist - 5.0).abs() < 1e-4, "expected 5.0 yd, got {dist}");
+        assert_eq!(l.distance_at(p0, p1, 2_001, 1_000), None);
+
+        // Hard control excludes Root and is half-open [5000, 7000).
+        assert!(!l.is_hard_controlled(p0, 3_000));
+        assert!(l.is_hard_controlled(p0, 5_000));
+        assert!(l.is_hard_controlled(p0, 6_999));
+        assert!(!l.is_hard_controlled(p0, 7_000));
+        assert!(l.is_free_for_range(p0, 2_000, 4_500));
+        assert!(!l.is_free_for_range(p0, 4_500, 5_500));
+
+        // actionable_ms_in merges stun [5000, 7000] + busy [6500, 8000] and clamps at death 12_000:
+        // free gaps inside [3000, 15000] -> [3000, 5000] (2000 ms) and [8000, 12000] (4000 ms).
+        assert_eq!(l.actionable_ms_in(p0, 5_000, 5_000, &[]), (0, 0));
+        assert_eq!(
+            l.actionable_ms_in(p0, 3_000, 15_000, &[(6_500, 8_000)]),
+            (6_000, 4_000)
+        );
+        assert_eq!(l.actionable_ms_in(p0, 12_000, 15_000, &[]), (0, 0));
+
+        // Owner-only LoS & dispel failed casts; pet dispel attributed to owner, non-whitelisted ignored.
+        assert!(l.has_los_failure(2_500, 2_500));
+        assert!(!l.has_los_failure(2_600, 3_000));
+        assert!(l.has_failed_cast_matching(|id| id == 527, 2_000, 3_000));
+        assert!(!l.has_failed_cast_matching(|id| id == 210256, 2_000, 3_000));
+        assert_eq!(l.dispels.len(), 1);
+        assert_eq!(l.dispels[0].caster, p0);
+        assert_eq!(l.dispels[0].removed_spell_id, 118);
     }
 }

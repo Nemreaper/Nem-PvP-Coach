@@ -88,7 +88,10 @@ fn cli_import_and_load_preserve_warnings_and_typed_wire_contract() {
 #[test]
 fn churn_guard_legacy_spells_catalog_remains_present() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let spells_v1 = manifest_dir.join("..").join("engine").join("spells-v1.json");
+    let spells_v1 = manifest_dir
+        .join("..")
+        .join("engine")
+        .join("spells-v1.json");
     assert!(
         spells_v1.is_file(),
         "unrelated legacy app/engine/spells-v1.json must remain untouched"

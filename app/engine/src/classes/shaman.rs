@@ -707,14 +707,11 @@ mod tests {
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 108271)
         );
         // Stun suppresses both Burrow and Astral Shift
-        let stunned = run_round(
-            &(base.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)),
-        );
+        let stunned =
+            run_round(&(base.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 4)));
         assert!(stunned.death_findings.is_empty());
         // Spent CDs do not fire
-        let spent = run_round(
-            &(base + &cast(2, 0, 409293) + &cast(3, 0, 108271) + &kill(0, 4)),
-        );
+        let spent = run_round(&(base + &cast(2, 0, 409293) + &cast(3, 0, 108271) + &kill(0, 4)));
         assert!(spent.death_findings.is_empty());
     }
 
@@ -752,7 +749,11 @@ mod tests {
     #[test]
     fn unused_capacitor_flags_but_situational_tremor_and_replaced_earthbind_do_not() {
         let log = arena([
-            (262, "(1,127851,1),(2,127874,1),(3,127902,1),(4,127899,1),(5,117491,1)", ""),
+            (
+                262,
+                "(1,127851,1),(2,127874,1),(3,127902,1),(4,127899,1),(5,117491,1)",
+                "",
+            ),
             (260, "", ""),
             (260, "", ""),
             (260, "", ""),
@@ -761,9 +762,9 @@ mod tests {
             + &end_match(70, 0);
         let r = run_round(&log);
         assert!(
-            r.findings
-                .iter()
-                .any(|f| f.fact.contains("No Capacitor Totem") || f.fact.contains("No Thunderstorm"))
+            r.findings.iter().any(
+                |f| f.fact.contains("No Capacitor Totem") || f.fact.contains("No Thunderstorm")
+            )
         );
         assert!(r.findings.iter().all(|f| !f.fact.contains("Tremor Totem")));
         // Earthbind Totem (2484) replaced by Earthgrab Totem (127902)

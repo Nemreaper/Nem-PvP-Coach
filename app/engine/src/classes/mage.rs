@@ -750,9 +750,8 @@ mod tests {
         assert!(spent.death_findings.iter().all(|d| d.spell_id != 45438));
 
         // Cold Snap resets Ice Block -> D1 finding fires again.
-        let reset = run_round(
-            &(base.clone() + &cast(2, 0, 45438) + &cast(4, 0, 235219) + &kill(0, 1)),
-        );
+        let reset =
+            run_round(&(base.clone() + &cast(2, 0, 45438) + &cast(4, 0, 235219) + &kill(0, 1)));
         assert!(
             reset
                 .death_findings
@@ -803,7 +802,8 @@ mod tests {
         assert!(
             r.findings
                 .iter()
-                .any(|f| f.fact.starts_with("No Frost Nova cast") || f.fact.starts_with("No Dragon's Breath cast"))
+                .any(|f| f.fact.starts_with("No Frost Nova cast")
+                    || f.fact.starts_with("No Dragon's Breath cast"))
         );
         assert!(
             r.findings

@@ -703,9 +703,7 @@ mod tests {
                 .iter()
                 .any(|d| d.rule == DeathRule::D2 && d.spell_id == 118038)
         );
-        let disarmed = run_round(
-            &(arms + &aura_applied(6, 1, 0, 236077, "Disarm") + &kill(0, 1)),
-        );
+        let disarmed = run_round(&(arms + &aura_applied(6, 1, 0, 236077, "Disarm") + &kill(0, 1)));
         assert!(disarmed.death_findings.is_empty());
 
         // Negative: untalented Arms warrior does NOT false-positive.
@@ -723,9 +721,8 @@ mod tests {
             (260, "", ""),
         ]);
         // Positive: usable while stunned (Kidney Shot 408).
-        let stunned = run_round(
-            &(fury.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)),
-        );
+        let stunned =
+            run_round(&(fury.clone() + &aura_applied(6, 1, 0, 408, "Kidney Shot") + &kill(0, 1)));
         assert!(
             stunned
                 .death_findings
@@ -852,12 +849,8 @@ mod tests {
             (260, "", ""),
         ]);
         // Positive: Rallying Cry D3 fires on ally death within 40 yd.
-        let near = run_round(
-            &(log.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 20.0, 0.0)
-                + &kill(2, 1)),
-        );
+        let near =
+            run_round(&(log.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 20.0, 0.0) + &kill(2, 1)));
         assert!(
             near.death_findings
                 .iter()
@@ -874,12 +867,8 @@ mod tests {
         assert!(active.death_findings.iter().all(|d| d.spell_id != 97462));
 
         // Negative: ally out of 40 yd suppresses Rallying Cry D3.
-        let far = run_round(
-            &(log.clone()
-                + &pos(9, 0, 0.0, 0.0)
-                + &pos(9, 2, 55.0, 0.0)
-                + &kill(2, 1)),
-        );
+        let far =
+            run_round(&(log.clone() + &pos(9, 0, 0.0, 0.0) + &pos(9, 2, 55.0, 0.0) + &kill(2, 1)));
         assert!(far.death_findings.iter().all(|d| d.spell_id != 97462));
 
         // Positive: missed Pummel into Precognition (377362) is tracked.

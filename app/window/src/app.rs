@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -318,7 +318,7 @@ pub struct App {
 pub(crate) struct Shot {
     pub(crate) path: PathBuf,
     pub(crate) requested: bool,
-    pub(crate) done: Arc<Mutex<bool>>,
+    pub(crate) done: Arc<AtomicBool>,
 }
 
 impl App {
@@ -391,10 +391,7 @@ impl App {
         );
         let timelines = TimelineLoader::spawn(cc.egui_ctx.clone());
         let exports = ExportCoordinator::new();
-        let updater = Updater::spawn(
-            cc.egui_ctx.clone(),
-            !cfg!(test) && args.shot.is_none(),
-        );
+        let updater = Updater::spawn(cc.egui_ctx.clone(), !cfg!(test) && args.shot.is_none());
         let (calibration, calibration_notice) = match CalibrationStore::load_with_notice(&data) {
             Ok((c, notice)) => (c, notice),
             Err(e) => (
@@ -469,7 +466,7 @@ impl App {
             shot: args.shot.clone().map(|path| Shot {
                 path,
                 requested: false,
-                done: Arc::new(Mutex::new(false)),
+                done: Arc::new(AtomicBool::new(false)),
             }),
             frames: 0,
             toast: None,
@@ -1150,8 +1147,7 @@ impl App {
                     } => {
                         self.db_loaded = true;
                         self.worker_seen = true;
-                        let first =
-                            self.report.matches.is_empty() && !auto && !self.manual_refresh;
+                        let first = self.report.matches.is_empty() && !auto && !self.manual_refresh;
                         let prev = self.current().map(|m| m.id.clone());
                         let had_default = self.filters.spec == self.default_spec()
                             && self.rec_spec == self.default_spec();
@@ -1251,7 +1247,10 @@ impl App {
 
     /// Safely read, update, and atomically persist `settings.json`.
     /// Aborts without overwriting if `settings.json` cannot be read or saved, surfacing a notice.
-    pub(crate) fn update_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    pub(crate) fn update_settings(
+        &mut self,
+        f: impl FnOnce(&mut Settings),
+    ) -> Result<Settings, String> {
         match Settings::update(&self.data, f) {
             Ok(updated) => {
                 self.settings_read_failed = false;

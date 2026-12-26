@@ -11,6 +11,7 @@ use crate::{
 use eframe::egui::{
     self, Align2, CornerRadius, Frame, Key, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
+use std::sync::atomic::Ordering;
 
 pub const TOP_H: f32 = 54.0;
 const TABS: [(Page, &str); 4] = [
@@ -27,7 +28,10 @@ impl App {
         }
         let any_focus = ctx.memory(|m| m.focused().is_some());
         let key = |k| ctx.input(|i| i.key_pressed(k));
-        let (up, down) = (!any_focus && key(Key::ArrowUp), !any_focus && key(Key::ArrowDown));
+        let (up, down) = (
+            !any_focus && key(Key::ArrowUp),
+            !any_focus && key(Key::ArrowDown),
+        );
         match self.page {
             Page::Matches => {
                 let enter = !any_focus && key(Key::Enter);
@@ -244,11 +248,7 @@ impl App {
                 egui::StrokeKind::Inside,
             );
             p.circle_filled(pos2(upd_pill.left() + 14.0, y), 4.0, dot_col);
-            p.galley(
-                pos2(upd_pill.left() + 24.0, y - ug.size().y / 2.0),
-                ug,
-                fg,
-            );
+            p.galley(pos2(upd_pill.left() + 24.0, y - ug.size().y / 2.0), ug, fg);
             if uresp.clicked() {
                 self.updater.drawer_open = !self.updater.drawer_open;
             }
@@ -825,7 +825,11 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Settings notice").font(semi(14.0)).color(GOLD));
+                    ui.label(
+                        RichText::new("Settings notice")
+                            .font(semi(14.0))
+                            .color(GOLD),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         dismiss = ui.button("Dismiss").clicked();
                     });
@@ -953,11 +957,11 @@ impl eframe::App for App {
                 let c2 = ctx.clone();
                 ctx.request_screenshot(move |img| {
                     save_png(&path, &img);
-                    *done.lock().unwrap() = true;
+                    done.store(true, Ordering::Release);
                     c2.request_repaint();
                 });
             }
-            if *s.done.lock().unwrap() {
+            if s.done.load(Ordering::Acquire) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint();
@@ -986,5 +990,303 @@ pub(crate) fn save_png(path: &std::path::Path, img: &egui::ColorImage) {
         .collect();
     if let Ok(mut w) = enc.write_header() {
         let _ = w.write_image_data(&bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{News, Toast};
+    use engine::{Match, Outcome, Round, Spec};
+
+    fn make_test_app(slug: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mc-shell-{slug}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        (app, ctx, dir)
+    }
+
+    fn render_panel(ctx: &egui::Context, size: egui::Vec2, mut f: impl FnMut(&mut Ui)) -> String {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| f(ui));
+        });
+        out.textures_delta.clear();
+        let mut text = String::new();
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut text));
+        text
+    }
+
+    fn press_key(app: &mut App, ctx: &egui::Context, key: Key) {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.keyboard(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    fn sample_match(id: &str, rounds: usize) -> Match {
+        let own = Spec {
+            id: 254,
+            class: "Hunter".into(),
+            name: "Marksmanship".into(),
+        };
+        Match {
+            id: id.into(),
+            date: "12/20/2026 12:00:00.000-8".into(),
+            bracket: if rounds > 1 {
+                "Shuffle".into()
+            } else {
+                "3v3".into()
+            },
+            map: "Nagrand Arena".into(),
+            own: own.clone(),
+            complete: true,
+            result: Outcome::Win,
+            rounds: (0..rounds)
+                .map(|i| Round {
+                    id: format!("{id}-r{i}"),
+                    date: "12/20/2026 12:00:00.000-8".into(),
+                    bracket: if rounds > 1 {
+                        "Shuffle".into()
+                    } else {
+                        "3v3".into()
+                    },
+                    map: "Nagrand Arena".into(),
+                    own: own.clone(),
+                    complete: true,
+                    result: Outcome::Win,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keyboard_handles_empty_selection_round_bounds_and_page_transitions() {
+        let (mut app, ctx, dir) = make_test_app("keys");
+        // Empty match list: navigation keys do nothing without panicking.
+        app.page = Page::Matches;
+        app.sel = None;
+        press_key(&mut app, &ctx, Key::ArrowDown);
+        press_key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.sel, None);
+        assert_eq!(app.page, Page::Matches);
+
+        // Populated with two matches (newest first in visible = [1, 0]).
+        app.report.matches = vec![sample_match("m0", 1).into(), sample_match("m1", 3).into()];
+        app.caches.bump_report();
+        app.sel = None;
+
+        // Enter with no selection stays on Matches; ArrowDown picks newest (1).
+        press_key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.page, Page::Matches);
+        press_key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.sel, Some(1));
+
+        // Enter opens Review and clears stale review_list.
+        app.review_list = Some(vec![0]);
+        press_key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.page, Page::Review);
+        assert!(app.review_list.is_none());
+
+        // Left/Right clamp round to [0, rounds - 1].
+        app.round = 0;
+        press_key(&mut app, &ctx, Key::ArrowLeft);
+        assert_eq!(app.round, 0);
+        press_key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(app.round, 1);
+        press_key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(app.round, 2);
+        press_key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(app.round, 2, "must clamp at last round");
+
+        // Escape returns to Matches; Trends/Settings ignore arrows.
+        press_key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.page, Page::Matches);
+        app.page = Page::Settings;
+        press_key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.sel, Some(1));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_state_renders_all_branch_messages_without_panics() {
+        let (mut app, ctx, dir) = make_test_app("empty-states");
+        let size = egui::vec2(1280.0, 800.0);
+
+        // 1. Missing folder with no logs path.
+        app.folder = Folder::Missing;
+        app.logs = None;
+        let t1 = render_panel(&ctx, size, |ui| app.empty_state(ui));
+        assert!(t1.contains("Where is World of Warcraft?"), "{t1}");
+
+        // 2. Missing folder with explicit logs path.
+        app.logs = Some(dir.join("MissingLogs"));
+        let t2 = render_panel(&ctx, size, |ui| app.empty_state(ui));
+        assert!(t2.contains("World of Warcraft folder not found"), "{t2}");
+
+        // 3. Importing in progress.
+        app.folder = Folder::Ok;
+        app.importing = Some((0, 3));
+        let t3 = render_panel(&ctx, size, |ui| app.empty_state(ui));
+        assert!(t3.contains("Reading your combat logs…"), "{t3}");
+        assert!(t3.contains("File 1 of 3."), "{t3}");
+
+        // 4. Folder OK, worker seen, 0 log files.
+        app.importing = None;
+        app.worker_seen = true;
+        app.log_files = 0;
+        let t4 = render_panel(&ctx, size, |ui| app.empty_state(ui));
+        assert!(t4.contains("No combat logs found"), "{t4}");
+
+        // 5. Folder OK, worker seen, 2 log files but 0 arena matches.
+        app.log_files = 2;
+        let t5 = render_panel(&ctx, size, |ui| app.empty_state(ui));
+        assert!(t5.contains("No arena matches in your logs"), "{t5}");
+        assert!(t5.contains("2 combat logs were read"), "{t5}");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn news_banner_toast_and_banners_transition_cleanly() {
+        let (mut app, ctx, dir) = make_test_app("banners");
+        let size = egui::vec2(1280.0, 800.0);
+        app.report.matches = vec![sample_match("m1", 2).into()];
+        app.caches.bump_report();
+
+        // 1. News banner for unknown match ID auto-clears.
+        app.news = Some(News {
+            match_id: "unknown".into(),
+            round: 0,
+            text: "Gone".into(),
+            opened: false,
+            since: 0.0,
+        });
+        let _ = render_panel(&ctx, size, |ui| app.news_banner(ui, 1.0));
+        assert!(app.news.is_none());
+
+        // 2. Unopened news stays visible on Matches, auto-clears when already viewing that round on Review.
+        app.page = Page::Matches;
+        app.news = Some(News {
+            match_id: "m1".into(),
+            round: 1,
+            text: "New Shuffle result".into(),
+            opened: false,
+            since: 0.0,
+        });
+        let seen = render_panel(&ctx, size, |ui| app.news_banner(ui, 5.0));
+        assert!(seen.contains("New Shuffle result"), "{seen}");
+        assert!(app.news.is_some());
+
+        app.page = Page::Review;
+        app.sel = Some(0);
+        app.round = 1;
+        let _ = render_panel(&ctx, size, |ui| app.news_banner(ui, 6.0));
+        assert!(
+            app.news.is_none(),
+            "viewing the round must clear unopened news"
+        );
+
+        // 3. Opened news fades after 30 s.
+        app.news = Some(News {
+            match_id: "m1".into(),
+            round: 0,
+            text: "Auto-opened".into(),
+            opened: true,
+            since: 10.0,
+        });
+        let seen = render_panel(&ctx, size, |ui| app.news_banner(ui, 35.0));
+        assert!(seen.contains("Auto-opened"), "{seen}");
+        assert!(app.news.is_some());
+        let _ = render_panel(&ctx, size, |ui| app.news_banner(ui, 41.0));
+        assert!(app.news.is_none(), "opened news must expire after 30 s");
+
+        // 4. Toast renders all three kinds and expires past duration.
+        for (toast, now_ok, now_expired) in [
+            (Toast::info("No new matches", 10.0), 12.0, 17.0),
+            (
+                Toast::export_success("Exported match.zip", 10.0, dir.join("match.zip")),
+                12.0,
+                19.0,
+            ),
+            (Toast::export_warning("Export failed", 10.0), 12.0, 19.0),
+        ] {
+            let expected = toast.text.clone();
+            app.toast = Some(toast);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.toast(ui.ctx(), now_ok));
+            out.textures_delta.clear();
+            assert!(app.toast.is_some(), "toast {expected} should stay active");
+
+            let input2 = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+                ..Default::default()
+            };
+            let mut out2 = ctx.run_ui(input2, |ui| app.toast(ui.ctx(), now_expired));
+            out2.textures_delta.clear();
+            assert!(app.toast.is_none(), "toast {expected} should expire");
+        }
+
+        // 5. Settings notice, error banner, and slim onboarding banner on Review vs hidden on Settings.
+        app.settings_notice = Some("Recovered settings.json".into());
+        app.error = Some("Disk full".into());
+        app.logger.status = AddonStatus::NotInstalled;
+        app.page = Page::Review;
+        let combined = render_panel(&ctx, size, |ui| {
+            app.onboarding_banner(ui, 1.0);
+            app.settings_notice_banner(ui);
+            app.error_banner(ui);
+        });
+        assert!(combined.contains("Auto-log PvP matches"), "{combined}");
+        assert!(combined.contains("Recovered settings.json"), "{combined}");
+        assert!(combined.contains("Disk full"), "{combined}");
+
+        app.page = Page::Settings;
+        let on_settings = render_panel(&ctx, size, |ui| app.onboarding_banner(ui, 1.0));
+        assert!(
+            on_settings.is_empty(),
+            "onboarding banner must stay hidden on Settings: {on_settings}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

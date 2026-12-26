@@ -148,7 +148,11 @@ fn local_archives_if_present() {
         return;
     }
     let report = import(&base, ":memory:").unwrap();
-    assert!(report.files > 0, "expected at least one combat log in {}", base.display());
+    assert!(
+        report.files > 0,
+        "expected at least one combat log in {}",
+        base.display()
+    );
     for m in &report.matches {
         assert!(!m.rounds.is_empty());
         for r in &m.rounds {
@@ -777,9 +781,8 @@ fn parses_all_six_pvp_modes_and_skirmish() {
 #[test]
 fn wave1_fear_usability_barkskin_dispersion_vs_blur() {
     // Barkskin (Druid 105) is usable during Fear (118699).
-    let druid = arena([(105, ""), (267, ""), (260, ""), (260, "")])
-        + &aura(6, 0, 118699)
-        + &kill(0, 4);
+    let druid =
+        arena([(105, ""), (267, ""), (260, ""), (260, "")]) + &aura(6, 0, 118699) + &kill(0, 4);
     let r_druid = review_log("fear-barkskin", druid);
     assert!(
         r_druid
@@ -791,9 +794,8 @@ fn wave1_fear_usability_barkskin_dispersion_vs_blur() {
     );
 
     // Dispersion (Shadow Priest 258) is usable during Fear (118699).
-    let priest = arena([(258, ""), (267, ""), (260, ""), (260, "")])
-        + &aura(6, 0, 118699)
-        + &kill(0, 4);
+    let priest =
+        arena([(258, ""), (267, ""), (260, ""), (260, "")]) + &aura(6, 0, 118699) + &kill(0, 4);
     let r_priest = review_log("fear-dispersion", priest);
     assert!(
         r_priest
@@ -805,9 +807,8 @@ fn wave1_fear_usability_barkskin_dispersion_vs_blur() {
     );
 
     // Blur (Havoc DH 577) is NOT usable during Fear (118699).
-    let dh = arena([(577, ""), (267, ""), (260, ""), (260, "")])
-        + &aura(6, 0, 118699)
-        + &kill(0, 4);
+    let dh =
+        arena([(577, ""), (267, ""), (260, ""), (260, "")]) + &aura(6, 0, 118699) + &kill(0, 4);
     let r_dh = review_log("fear-blur", dh);
     assert!(
         r_dh.death_findings.iter().all(|d| d.spell_id != 198589),
@@ -817,9 +818,8 @@ fn wave1_fear_usability_barkskin_dispersion_vs_blur() {
 
     // Sleep Walk (360806) and Song of Chi-Ji (198909) are fail-closed for Dispersion (47585).
     for (tag, cc_id) in [("sleep-walk", 360806u32), ("song-chiji", 198909)] {
-        let log = arena([(258, ""), (1468, ""), (260, ""), (260, "")])
-            + &aura(6, 0, cc_id)
-            + &kill(0, 4);
+        let log =
+            arena([(258, ""), (1468, ""), (260, ""), (260, "")]) + &aura(6, 0, cc_id) + &kill(0, 4);
         let r = review_log(&format!("dispersion-{tag}"), log);
         assert!(
             r.death_findings.iter().all(|d| d.spell_id != 47585),
@@ -836,7 +836,9 @@ fn wave1_pvp_reduction_multipliers_gate_overkill() {
     let hit_ok = |t: u32, dmg: u64, ok: i64| {
         line(
             t,
-            &format!("SPELL_DAMAGE,Player-1,nil,0,0,Player-0,nil,0,0,123,\"Hit\",4,{dmg},{dmg},{ok},4"),
+            &format!(
+                "SPELL_DAMAGE,Player-1,nil,0,0,Player-0,nil,0,0,123,\"Hit\",4,{dmg},{dmg},{ok},4"
+            ),
         )
     };
     let hunter = arena([(254, "(1,126488,1)"), (260, ""), (260, ""), (260, "")])
