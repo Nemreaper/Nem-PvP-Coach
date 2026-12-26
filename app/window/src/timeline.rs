@@ -292,7 +292,7 @@ pub fn show(
         items.push((
             Some(Shape_::Flag(Cat::Control)),
             INFO,
-            format!("Finding ({other_flags})"),
+            format!("Mistake ({other_flags})"),
         ));
     }
     // The hint gives way to the legend on a narrow window.
@@ -527,7 +527,10 @@ mod tests {
                     spell: "Fear".into(),
                 })
             } else {
-                Some(engine::KickOutcome::NoInterrupt)
+                Some(engine::KickOutcome::StoppedCast {
+                    spell: "Fear".into(),
+                    after_ms: Some(300),
+                })
             },
         };
         let r = Round {

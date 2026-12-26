@@ -43,12 +43,9 @@ pub fn spell_cast_matcher(spell_id: u32) -> (Vec<u32>, bool) {
 pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retail_\Logs";
-pub const RULE_VERSION: i32 = 6;
+pub const RULE_VERSION: i32 = 7;
 /// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
 /// The window reads the logs it still has again; rounds whose logs are gone stay visible.
-/// Note: typed `Kick.outcome` and `Finding.kind` are additive with missing-field defaults and
-/// preserve finding semantics verbatim, so `DATA_REVISION` stays at 5 and existing stored v6
-/// rows remain eligible for Trends without forcing re-import.
 pub const DATA_REVISION: u32 = 5;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Canonical PvP bracket identity preserving exact legacy wire strings for SQLite compatibility,
@@ -164,6 +161,11 @@ impl Bracket {
     #[inline]
     pub const fn is_rated_arena(&self) -> bool {
         matches!(self, Self::Arena2v2 | Self::Arena3v3)
+    }
+
+    #[inline]
+    pub const fn is_bg(&self) -> bool {
+        matches!(self, Self::Blitz | Self::Rbg | Self::UnratedBg)
     }
 }
 
@@ -671,6 +673,251 @@ pub enum MistakeCategory {
     Pressure,
 }
 
+/// Settings grouping for coachable rules. `Cooldowns` groups `cd.unused` and `cd.shelf`
+/// cleanly regardless of each spell's per-ability `MistakeCategory`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleGroup {
+    Survival,
+    Interrupt,
+    Control,
+    Cooldowns,
+    Trinket,
+    Pressure,
+}
+
+impl RuleGroup {
+    pub const ALL: [Self; 6] = [
+        Self::Survival,
+        Self::Interrupt,
+        Self::Control,
+        Self::Cooldowns,
+        Self::Trinket,
+        Self::Pressure,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Survival => "Survival",
+            Self::Interrupt => "Interrupt",
+            Self::Control => "Control",
+            Self::Cooldowns => "Cooldowns",
+            Self::Trinket => "Trinket",
+            Self::Pressure => "Pressure",
+        }
+    }
+}
+
+/// Descriptor for one user-facing coachable rule in `COACH_RULES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleDescriptor {
+    pub slug: &'static str,
+    pub group: RuleGroup,
+    pub label: &'static str,
+    pub summary: &'static str,
+}
+
+/// Canonical catalog of all 21 coachable rule slugs across 6 `RuleGroup`s, aligned 1-to-1
+/// with `RoundMistake.rule_slug` and `CalibrationEntry.rule`.
+pub const COACH_RULES: &[RuleDescriptor] = &[
+    // Survival (5)
+    RuleDescriptor {
+        slug: "death.d1",
+        group: RuleGroup::Survival,
+        label: "Died with immunity ready",
+        summary: "Major immunity was estimated ready when you died.",
+    },
+    RuleDescriptor {
+        slug: "death.d2",
+        group: RuleGroup::Survival,
+        label: "Died with personal save ready",
+        summary: "Personal defensive was estimated ready when you died.",
+    },
+    RuleDescriptor {
+        slug: "death.d3",
+        group: RuleGroup::Survival,
+        label: "Ally died with external ready",
+        summary: "External save was estimated ready when an ally died.",
+    },
+    RuleDescriptor {
+        slug: "sav.redline",
+        group: RuleGroup::Survival,
+        label: "Stayed low with a save ready",
+        summary: "Stayed under 35% health while free with a save estimated ready.",
+    },
+    RuleDescriptor {
+        slug: "sav.double",
+        group: RuleGroup::Survival,
+        label: "Overlapped two major saves",
+        summary: "Two major defensive cooldowns overlapped while healthy.",
+    },
+    // Interrupt (1)
+    RuleDescriptor {
+        slug: "kick.miss",
+        group: RuleGroup::Interrupt,
+        label: "Missed interrupt",
+        summary: "Kick landed late, gave Precognition, or missed an active/stopped cast.",
+    },
+    // Control (7)
+    RuleDescriptor {
+        slug: "ctl.walled",
+        group: RuleGroup::Control,
+        label: "Control into DR immunity",
+        summary: "Single-target control cast into a DR-immune enemy.",
+    },
+    RuleDescriptor {
+        slug: "ctl.wakeup",
+        group: RuleGroup::Control,
+        label: "Broke teammate control early",
+        summary: "Direct hit ended a teammate's breakable control early.",
+    },
+    RuleDescriptor {
+        slug: "ctl.stacked",
+        group: RuleGroup::Control,
+        label: "Stacked same-DR control",
+        summary: "Control overlapped an active same-DR control too early.",
+    },
+    RuleDescriptor {
+        slug: "ctl.empty",
+        group: RuleGroup::Control,
+        label: "Control found no target aura",
+        summary: "Targeted control logged no aura or miss event (low confidence).",
+    },
+    RuleDescriptor {
+        slug: "clr.slow",
+        group: RuleGroup::Control,
+        label: "Slow cleanse on teammate",
+        summary: "Removable control was dispelled after 2.5 s+ while free.",
+    },
+    RuleDescriptor {
+        slug: "clr.linger",
+        group: RuleGroup::Control,
+        label: "Teammate left in dispelable CC",
+        summary: "Teammate sat in removable control with dispel estimated ready.",
+    },
+    RuleDescriptor {
+        slug: "clr.haven",
+        group: RuleGroup::Control,
+        label: "Blessing of Sanctuary missed or late",
+        summary: "Stunned teammate sat without Blessing of Sanctuary estimated ready.",
+    },
+    // Cooldowns (2)
+    RuleDescriptor {
+        slug: "cd.unused",
+        group: RuleGroup::Cooldowns,
+        label: "Priority cooldown unused",
+        summary: "Priority ability was never cast while estimated ready all round.",
+    },
+    RuleDescriptor {
+        slug: "cd.shelf",
+        group: RuleGroup::Cooldowns,
+        label: "Cooldown left on the shelf",
+        summary: "Used ability sat estimated ready for 60 s+ net of control.",
+    },
+    // Trinket (2)
+    RuleDescriptor {
+        slug: "trk.calm",
+        group: RuleGroup::Trinket,
+        label: "Medallion in a quiet moment",
+        summary: "Medallion spent while team was healthy with no burst active.",
+    },
+    RuleDescriptor {
+        slug: "trk.followup",
+        group: RuleGroup::Trinket,
+        label: "Medallion into follow-up CC",
+        summary: "New crowd control landed within 6 s after Medallion.",
+    },
+    // Pressure (4)
+    RuleDescriptor {
+        slug: "brst.sealed",
+        group: RuleGroup::Pressure,
+        label: "Offensive cooldown into immunity",
+        summary: "Major offensive cast into an active damage immunity.",
+    },
+    RuleDescriptor {
+        slug: "brst.bounce",
+        group: RuleGroup::Pressure,
+        label: "Hard cast reflected",
+        summary: "Hard-cast spell reflected into Spell Reflection or Nether Ward.",
+    },
+    RuleDescriptor {
+        slug: "brst.evade",
+        group: RuleGroup::Pressure,
+        label: "Melee hits into avoidance",
+        summary: "Physical melee attacks dodged or parried into Evasion or Die by the Sword.",
+    },
+    RuleDescriptor {
+        slug: "brst.solo",
+        group: RuleGroup::Pressure,
+        label: "Solo burst into free healer",
+        summary: "3v3 major offensive into a free enemy healer with no follow-up.",
+    },
+];
+
+/// User calibration verdict on a single coaching mistake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationVerdict {
+    #[default]
+    Fair,
+    NotFair,
+}
+
+/// Calibration record shared between engine mistake filtering and UI `CalibrationStore`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalibrationRecord {
+    pub round_id: String,
+    pub at_ms: u32,
+    pub rule: String,
+    /// Always compares against `RoundMistake.text` / `model::Mistake.text`.
+    pub fact: String,
+    pub verdict: CalibrationVerdict,
+}
+
+/// Local coaching filter controlling muted rules and `NotFair` dismissals across Review and Trends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MistakeFilter {
+    pub muted_rules: BTreeSet<String>,
+    /// Full calibration set containing BOTH `Fair` and `NotFair` entries so `stored_triple_count`
+    /// matches `CalibrationStore` identically on both sides.
+    pub calibration: Vec<CalibrationRecord>,
+}
+
+/// Single shared matcher used by both engine filtering and `CalibrationStore` / Review verdict strip.
+///
+/// Rule 1 (Primary): Exact 4-tuple equality `(round_id, at_ms, rule, text)` always matches.
+/// Rule 2 (Fallback): Fires if and only if `stored_triple_count == 1 && current_triple_count == 1`
+/// for `(round_id, at_ms, rule)`, where `current_triple_count` is the owner-only pre-exclusion count.
+pub fn match_calibration_index<T>(
+    entries: &[T],
+    round_id: &str,
+    at_ms: u32,
+    rule: &str,
+    text: &str,
+    current_triple_count: usize,
+    key_of: impl Fn(&T) -> (&str, u32, &str, &str),
+) -> Option<usize> {
+    if let Some(idx) = entries
+        .iter()
+        .position(|e| key_of(e) == (round_id, at_ms, rule, text))
+    {
+        return Some(idx);
+    }
+    if current_triple_count != 1 {
+        return None;
+    }
+    let mut found: Option<usize> = None;
+    for (idx, e) in entries.iter().enumerate() {
+        let (e_round, e_at, e_rule, _) = key_of(e);
+        if e_round == round_id && e_at == at_ms && e_rule == rule {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(idx);
+        }
+    }
+    found
+}
+
 /// Canonical mistake projection produced by `engine::round_mistakes` for both Trends and Review.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundMistake {
@@ -685,12 +932,29 @@ pub struct RoundMistake {
     pub kind_title: String,
     /// One factual sentence for Review cards and timeline tooltips.
     pub text: String,
-    /// Actionable tip for next match (may be empty).
+    /// Actionable tip for next match.
     pub tip: String,
     /// Short uppercase tag for the timeline playhead pill.
     pub short_tag: String,
     /// Concise example line used by Trends I2.
     pub example: String,
+    /// Confidence label (`"High"`, `"Medium"`, or `"Low"`).
+    #[serde(default)]
+    pub confidence: String,
+    /// True when dismissed locally via `CalibrationVerdict::NotFair`.
+    #[serde(default)]
+    pub dismissed: bool,
+    /// Pre-exclusion, pre-grouping owner-only count of unmuted mistakes sharing `(round_id, at_ms, rule_slug)`.
+    /// Always `0` for lobby (`actor.is_some()`) rows.
+    #[serde(default)]
+    pub triple_count: u32,
+    /// Individual unmuted `(rule_slug, fact)` member keys represented by a grouped owner death card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_keys: Vec<(String, String)>,
+    /// Regrouped card text for an all-individually-dismissed death group so flipping `Fair`
+    /// stores the exact text the re-projected active group will carry (`F1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_text: Option<String>,
 }
 
 /// Structured warning emitted when assembling a `Report` (built at load time, additive to `warnings`).

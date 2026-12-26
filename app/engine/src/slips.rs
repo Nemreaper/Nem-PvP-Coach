@@ -57,7 +57,7 @@ pub fn slip_title(rule: &str) -> Option<&'static str> {
         "sav.double" => Some("Two big saves at once"),
         "cd.shelf" => Some("Button left on the shelf"),
         "brst.solo" => Some("Burst without setup or partner"),
-        "shf.again" => Some("Same slip, several rounds"),
+        "shf.again" => Some("Same mistake, several rounds"),
         _ => None,
     }
 }
@@ -195,7 +195,7 @@ pub(crate) fn detect(
     end_ms: u32,
     death_findings: &[DeathFinding],
 ) -> Vec<Slip> {
-    if !is_verified_build(&s.r.replay.build) {
+    if !is_verified_build(&s.r.replay.build) || s.r.bracket.is_bg() {
         return Vec::new();
     }
     let Some(me) = s.players.get(&s.me) else {
@@ -309,7 +309,8 @@ fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
                 meta.dr.plural()
             ),
             tip: format!(
-                "Wait for the 20 s {} reset before using {} on {target_label}.",
+                "{target_label} was DR-immune to {} -> wait for the 20 s {} reset before pressing {}.",
+                meta.dr.plural(),
                 meta.dr.singular(),
                 e.name
             ),
@@ -441,8 +442,8 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
                 f64::from(remaining_ms) / 1000.0
             ),
             tip: format!(
-                "Watch for a teammate's {} on {target_label} before hitting them.",
-                b.cc_spell_name
+                "Direct hit broke teammate's {} on {target_label} -> swap off controlled targets until {} ends.",
+                b.cc_spell_name, b.cc_spell_name
             ),
         });
     }
@@ -492,8 +493,8 @@ fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
                 f64::from(up_ms) / 1000.0
             ),
             tip: format!(
-                "Hold {} until {} ends or swap targets.",
-                spell.name, imm.name
+                "{} was already active on {target_label} -> hold {} until {} ends or swap targets.",
+                imm.name, spell.name, imm.name
             ),
         });
     }
@@ -541,8 +542,8 @@ fn detect_bounce(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
                 e.name
             ),
             tip: format!(
-                "Watch for {} on {target_label} before finishing {}.",
-                refl.name, e.name
+                "{} was already active on {target_label} -> cancel or hold {} until {} fades or is cleared.",
+                refl.name, e.name, refl.name
             ),
         });
     }
@@ -577,6 +578,50 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
                 continue;
             }
         }
+        // Reconcile against actual aura removal when observed (excluding same-DR overwrite
+        // removals within <= 50 ms of `ov.at_ms` from counting as a natural early end).
+        let actual_natural_end = ledger
+            .control_intervals
+            .iter()
+            .find(|iv| {
+                iv.target == ov.target
+                    && iv.caster == ov.existing_caster
+                    && iv.spell_id == ov.existing_spell_id
+                    && iv.start_ms == ov.existing_start_ms
+            })
+            .filter(|iv| !iv.capped && iv.end_ms.abs_diff(ov.at_ms) > 50)
+            .map(|iv| iv.end_ms);
+
+        let remaining_ms = if let Some(natural_end) = actual_natural_end {
+            let rem = natural_end.saturating_sub(ov.at_ms);
+            if rem < 1_500 {
+                continue;
+            }
+            rem
+        } else {
+            // Unconfirmed prior aura: suppress variable combo-point stuns (Kidney Shot 408,
+            // Maim aura 203123) once >= 2,000 ms have elapsed, and apply an 0.80 CC-reduction
+            // safety margin before testing remaining >= 1,500 ms.
+            if matches!(ov.existing_spell_id, 408 | 203123)
+                && ov.at_ms.saturating_sub(ov.existing_start_ms) >= 2_000
+            {
+                continue;
+            }
+            let dr_div = match ov.existing_dr_step {
+                0 => 1u32,
+                1 => 2,
+                _ => 4,
+            };
+            let max_ms = dr_meta(ov.existing_spell_id).map_or(0, |m| m.max_ms);
+            let effective_max = (max_ms / dr_div) * 4 / 5;
+            let effective_end = ov.existing_start_ms.saturating_add(effective_max);
+            let rem = effective_end.saturating_sub(ov.at_ms);
+            if rem < 1_500 {
+                continue;
+            }
+            rem
+        };
+
         if !seen.insert((ov.at_ms / 250, ov.new_spell_id, ov.target)) {
             continue;
         }
@@ -598,11 +643,14 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
                 "{} overlapped {} on {target_label} with {:.1} s left.",
                 ov.new_spell_name,
                 ov.existing_spell_name,
-                f64::from(ov.existing_remaining_ms) / 1000.0
+                f64::from(remaining_ms) / 1000.0
             ),
             tip: format!(
-                "Wait until {} is about to fade before pressing {} on {target_label}.",
-                ov.existing_spell_name, ov.new_spell_name
+                "{} still had {:.1} s left on {target_label} -> wait until {} is about to fade before pressing {}.",
+                ov.existing_spell_name,
+                f64::from(remaining_ms) / 1000.0,
+                ov.existing_spell_name,
+                ov.new_spell_name
             ),
         });
     }
@@ -696,7 +744,7 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
                 "Medallion cleared {} while the team was above 80% health and no enemy burst was active.",
                 removed.spell_name
             ),
-            tip: "Hold Medallion when your team is healthy and no enemy cooldowns are running."
+            tip: "Team was above 80% health with no enemy burst active -> hold Medallion for lethal pressure or enemy cooldowns."
                 .into(),
         });
     }
@@ -854,8 +902,8 @@ fn detect_dispels(
                     f64::from(actionable) / 1000.0
                 ),
                 tip: format!(
-                    "Cleanse {} on {target_label} sooner when you are free and in range.",
-                    iv.spell_name
+                    "{} sat on {target_label} while you were free -> press {} sooner once safe and in range.",
+                    iv.spell_name, disp.dispel_spell_name
                 ),
             });
         } else {
@@ -881,13 +929,30 @@ fn detect_dispels(
             if !seen.insert((iv.start_ms / 250, iv.spell_id, iv.target)) {
                 continue;
             }
+            let enemy_team = 1 - owner_team;
+            let enemy_burst = ledger.team_burst_active(enemy_team, iv.start_ms, OFFENSE_MIN_CD_MS)
+                || ledger.team_burst_active(enemy_team, mid, OFFENSE_MIN_CD_MS)
+                || ledger.team_burst_active(enemy_team, iv.end_ms, OFFENSE_MIN_CD_MS);
+            let ally_under_75 = s.players.iter().any(|(&uid, p)| {
+                p.team == owner_team
+                    && ledger.alive_at(uid, iv.start_ms)
+                    && ledger
+                        .min_health_pct_in(uid, iv.start_ms, iv.end_ms)
+                        .is_some_and(|pct| pct < 75)
+            });
+            let pressured = enemy_burst || ally_under_75;
+            let (linger_impact, linger_conf) = if pressured {
+                (impact, "Medium")
+            } else {
+                (MistakeImpact::Opportunity, "Low")
+            };
             let target = death::who(s, iv.target);
             let target_label = target.spec.label();
             out.push(Slip {
                 rule: "clr.linger".into(),
                 at_ms: iv.start_ms,
-                impact,
-                confidence: "Medium".into(),
+                impact: linger_impact,
+                confidence: linger_conf.into(),
                 spell_id: spell.id,
                 target: Some(target),
                 fact: format!(
@@ -897,7 +962,7 @@ fn detect_dispels(
                     spell.name
                 ),
                 tip: format!(
-                    "Use {} on {target_label} to clear {} when safe and in range.",
+                    "{} was estimated ready while {target_label} sat in {} -> dispel sooner when pressure is active, safe, and in range.",
                     spell.name, iv.spell_name
                 ),
             });
@@ -957,7 +1022,7 @@ fn detect_avoided_melee(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
                 "{count} physical attacks were avoided into {av_name} on {target_label}."
             ),
             tip: format!(
-                "Swap targets or wait out {av_name} on {target_label} before spending melee pressure."
+                "{av_name} was active on {target_label} -> swap targets or wait out {av_name} before spending melee pressure."
             ),
         });
     }
@@ -1210,8 +1275,8 @@ fn detect_low_hp_save_held(
                 save.name
             ),
             tip: format!(
-                "Consider trading {} earlier instead of sitting under 35% health.",
-                save.name
+                "{} was estimated ready while you stayed under 35% health -> trade {} earlier before dropping into lethal range.",
+                save.name, save.name
             ),
         });
         // Guard: at most one low-health slip per round.
@@ -1256,6 +1321,14 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
             continue;
         }
         let start_win = e.at.saturating_sub(250);
+        // Suppress if the same spell failed just prior to success `[e.at - 250, e.at]` (ending at
+        // SPELL_CAST_SUCCESS so post-success button mashing never hides a real finding) or if the
+        // target cast a drop-target / phase-avoid ability inside `[e.at - 250, end_win]`.
+        if ledger.has_failed_cast_matching(|id| id == e.id, start_win, e.at)
+            || ledger.has_avoid_cast(e.dst, start_win, end_win)
+        {
+            continue;
+        }
         let landed_or_missed = s.events.iter().any(|ev| {
             let matching_id = ev.id == e.id || aura_ids.contains(&ev.id);
             if !matching_id || resolve_owner(s, ev.src) != s.me {
@@ -1290,8 +1363,8 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
         out.push(Slip {
             rule: "ctl.empty".into(),
             at_ms: e.at,
-            impact: MistakeImpact::High,
-            confidence: "Medium".into(),
+            impact: MistakeImpact::Opportunity,
+            confidence: "Low".into(),
             spell_id: e.id,
             target: Some(target),
             fact: format!(
@@ -1299,7 +1372,7 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
                 e.name
             ),
             tip: format!(
-                "Check whether {} was lost to travel time, immunity, or a totem.",
+                "{} logged no aura or miss on {target_label} (low confidence) -> check for vanish, phase, blink, or line of sight before casting.",
                 e.name
             ),
         });
@@ -1404,7 +1477,8 @@ fn detect_sanctuary(
                     f64::from(actionable) / 1000.0
                 ),
                 tip: format!(
-                    "Press Blessing of Sanctuary sooner when {target_label} takes a stun."
+                    "Blessing of Sanctuary was estimated ready while {target_label} sat in {} -> press Blessing of Sanctuary immediately on teammate stuns in range.",
+                    iv.spell_name
                 ),
             });
         } else {
@@ -1433,7 +1507,8 @@ fn detect_sanctuary(
                     f64::from(actionable_ms) / 1000.0
                 ),
                 tip: format!(
-                    "Use Blessing of Sanctuary on {target_label} to clear stuns when in range."
+                    "Blessing of Sanctuary was estimated ready while {target_label} sat in {} -> press Blessing of Sanctuary immediately on teammate stuns in range.",
+                    iv.spell_name
                 ),
             });
         }
@@ -1543,8 +1618,8 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
                     f64::from(overlap_ms) / 1000.0
                 ),
                 tip: format!(
-                    "Stagger {} and {} instead of stacking both major saves at once.",
-                    first.name, second.name
+                    "{} was already covering {target_label} above 40% health -> stagger {} and {} instead of overlapping both major saves.",
+                    first.name, first.name, second.name
                 ),
             });
         }
@@ -1628,7 +1703,7 @@ fn detect_shelved_cd(
                 spell.name
             ),
             tip: format!(
-                "Look for an earlier window to press {} again once it comes back.",
+                "{} was estimated ready for {secs} s (dynamic CDR not modeled) -> look for an earlier setup window to press it again.",
                 spell.name
             ),
         });
@@ -1743,7 +1818,7 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
                 spell.name
             ),
             tip: format!(
-                "Pair {} with teammate pressure or control on the enemy healer.",
+                "Enemy healer was free with no partner cooldowns -> pair {} with teammate burst or crowd control on the healer.",
                 spell.name
             ),
         });
@@ -3457,6 +3532,333 @@ mod tests {
             !r_haven.slips.iter().any(|s| s.rule == "clr.haven"),
             "non-English SPELL_CAST_FAILED of Sanctuary spell ID must suppress clr.haven: {:?}",
             r_haven.slips
+        );
+    }
+
+    #[test]
+    fn t02_ctl_empty_failed_cast_window_avoid_casts_grounding_4500_and_low_opportunity() {
+        let base = arena([(70, "", ""), (264, "", ""), (256, "", ""), (71, "", "")]);
+
+        // 1. Plain ctl.empty emits Opportunity + Low confidence + non-empty tip.
+        let plain = base.clone()
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
+            + &end_match(20, 0);
+        let r_plain = run_round(&plain);
+        let sl = r_plain
+            .slips
+            .iter()
+            .find(|s| s.rule == "ctl.empty")
+            .unwrap();
+        assert_eq!(sl.impact, crate::MistakeImpact::Opportunity);
+        assert_eq!(sl.confidence, "Low");
+        assert!(!sl.tip.trim().is_empty());
+
+        // 2. Same-spell SPELL_CAST_FAILED inside [e.at - 250, e.at] suppresses (locale-independent).
+        let prior_fail = base.clone()
+            + &at_ms(
+                4800,
+                "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,853,\"Hammer der Gerechtigkeit\",2,\"Ziel nicht im Sichtfeld\"",
+            )
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&prior_fail)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.empty"),
+            "failed cast inside [e.at - 250, e.at] must suppress ctl.empty"
+        );
+
+        // 3. Post-success SPELL_CAST_FAILED (button mash at e.at + 50) must NOT suppress (MN-N1).
+        let post_fail = base.clone()
+            + &at_ms(
+                5000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
+            + &at_ms(
+                5050,
+                "SPELL_CAST_FAILED,Player-0,nil,0x511,0,0000,nil,0,0,853,\"Hammer of Justice\",2,\"Not yet recovered\"",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&post_fail)
+                .slips
+                .iter()
+                .any(|s| s.rule == "ctl.empty"),
+            "post-success SPELL_CAST_FAILED must NOT suppress ctl.empty"
+        );
+
+        // 4. All 6 drop-target/phase-avoid enemy casts suppress ctl.empty.
+        for (avoid_id, name) in [
+            (1856u32, "Vanish"),
+            (58984, "Shadowmeld"),
+            (5384, "Feign Death"),
+            (586, "Fade"),
+            (1953, "Blink"),
+            (212653, "Shimmer"),
+        ] {
+            let avoid = base.clone()
+                + &at_ms(
+                    5000,
+                    "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+                )
+                + &at_ms(
+                    5100,
+                    &format!(
+                        "SPELL_CAST_SUCCESS,Player-1,nil,0,0,Player-1,nil,0,0,{avoid_id},\"{name}\",1"
+                    ),
+                )
+                + &end_match(20, 0);
+            assert!(
+                run_round(&avoid)
+                    .slips
+                    .iter()
+                    .all(|s| s.rule != "ctl.empty"),
+                "{name} ({avoid_id}) must suppress ctl.empty"
+            );
+        }
+
+        // 5. Grounding Totem 4,500 ms window suppresses at +4,400 ms and fires at +5,000 ms.
+        let grounded_4400 = base.clone()
+            + &at_ms(
+                1000,
+                "SPELL_CAST_SUCCESS,Player-1,nil,0,0,Player-1,nil,0,0,204336,\"Grounding Totem\",8",
+            )
+            + &at_ms(
+                5400,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&grounded_4400)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.empty")
+        );
+        let grounded_6000 = base
+            + &at_ms(
+                1000,
+                "SPELL_CAST_SUCCESS,Player-1,nil,0,0,Player-1,nil,0,0,204336,\"Grounding Totem\",8",
+            )
+            + &at_ms(
+                6000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&grounded_6000)
+                .slips
+                .iter()
+                .any(|s| s.rule == "ctl.empty")
+        );
+    }
+
+    #[test]
+    fn t02_clr_linger_pressure_gate_downgrades_calm_and_missing_hp_holds() {
+        let base = arena([(256, "", ""), (64, "", ""), (71, "", ""), (265, "", "")]);
+
+        // 1. Missing HP and no enemy burst -> Opportunity + Low confidence.
+        let calm_missing_hp = base.clone()
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &end_match(20, 0);
+        let r_calm = run_round(&calm_missing_hp);
+        let s_calm = r_calm
+            .slips
+            .iter()
+            .find(|s| s.rule == "clr.linger")
+            .unwrap();
+        assert_eq!(s_calm.impact, crate::MistakeImpact::Opportunity);
+        assert_eq!(s_calm.confidence, "Low");
+        assert!(s_calm.tip.contains("estimated ready"));
+
+        // 2. All living allies >= 75% HP and no enemy burst -> Opportunity + Low confidence.
+        let calm_high_hp = base.clone()
+            + &hp_sample(5000, 0, 900, 1000)
+            + &hp_sample(5000, 2, 850, 1000)
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &end_match(20, 0);
+        let r_high = run_round(&calm_high_hp);
+        let s_high = r_high
+            .slips
+            .iter()
+            .find(|s| s.rule == "clr.linger")
+            .unwrap();
+        assert_eq!(s_high.impact, crate::MistakeImpact::Opportunity);
+        assert_eq!(s_high.confidence, "Low");
+
+        // 3. Living ally drops below 75% HP during CC -> keeps High + Medium confidence for healer.
+        let low_hp = base
+            + &hp_sample(5500, 2, 600, 1000)
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8000,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-2,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &end_match(20, 0);
+        let r_low = run_round(&low_hp);
+        let s_low = r_low.slips.iter().find(|s| s.rule == "clr.linger").unwrap();
+        assert_eq!(s_low.impact, crate::MistakeImpact::High);
+        assert_eq!(s_low.confidence, "Medium");
+    }
+
+    #[test]
+    fn t02_ctl_stacked_reconciliation_overwrite_exclusion_cc_margin_and_cp_stuns() {
+        let base = arena([(261, "", ""), (257, "", ""), (65, "", ""), (71, "", "")]);
+
+        // 1. Natural early removal (< 1,500 ms after overlap, > 50 ms from overlap) suppresses.
+        let natural_early = base.clone()
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                5500,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                6800,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&natural_early)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.stacked"),
+            "natural removal 1.3s after overlap must suppress"
+        );
+
+        // 2. Overwrite-instant removal (<= 50 ms of ov.at_ms) is excluded from natural early end
+        // so an unconfirmed 5 s HoJ overlapped at +1.5 s (effective 4.0 s -> 2.5 s left) still fires (MN-N2).
+        let overwrite_instant = base.clone()
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                5500,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                5520,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&overwrite_instant)
+                .slips
+                .iter()
+                .any(|s| s.rule == "ctl.stacked"),
+            "overwrite-instant removal (<= 50 ms) must not falsely suppress ctl.stacked"
+        );
+
+        // 3. Unconfirmed 0.80 CC-reduction safety margin: HoJ (max 5000 -> effective 4000 -> end 8000)
+        // overlapped at 6600 (raw 2400 left, effective 1400 < 1500) -> suppressed!
+        let cc_margin = base.clone()
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                6600,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                6610,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,853,\"Hammer of Justice\",2,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&cc_margin)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.stacked"),
+            "0.80 CC-reduction margin must suppress unconfirmed overlap with 1.4 s effective left"
+        );
+
+        // 4. Unconfirmed variable combo-point Kidney Shot (408) overlapped at >= 2,000 ms elapsed -> suppressed.
+        let cp_kidney = base.clone()
+            + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                6000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                6010,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            )
+            + &end_match(20, 0);
+        assert!(
+            run_round(&cp_kidney)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.stacked"),
+            "unconfirmed Kidney Shot overlapped at >= 2s elapsed must be suppressed"
+        );
+
+        // 5. Unconfirmed Maim (203123) overlapped at >= 2,000 ms elapsed -> suppressed.
+        let cp_maim =
+            base + &at_ms(
+                4000,
+                "SPELL_AURA_APPLIED,Player-2,nil,0,0,Player-1,nil,0,0,203123,\"Maim\",1,DEBUFF",
+            ) + &at_ms(
+                6000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            ) + &at_ms(
+                6010,
+                "SPELL_AURA_REMOVED,Player-2,nil,0,0,Player-1,nil,0,0,203123,\"Maim\",1,DEBUFF",
+            ) + &at_ms(
+                9500,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,1833,\"Cheap Shot\",1,DEBUFF",
+            ) + &end_match(20, 0);
+        assert!(
+            run_round(&cp_maim)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.stacked"),
+            "unconfirmed Maim overlapped at >= 2s elapsed must be suppressed"
         );
     }
 }

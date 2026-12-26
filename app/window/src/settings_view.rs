@@ -48,6 +48,8 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
                         companion_logger(app, ui, now);
                         ui.add_space(8.0);
                         data(app, ui);
+                        ui.add_space(8.0);
+                        coaching_rules(app, ui);
                         ui.add_space(20.0);
                     },
                 );
@@ -136,8 +138,9 @@ fn divider(ui: &mut Ui) {
     ui.add_space(6.0);
 }
 
-fn mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
+fn mode_tile(ui: &mut Ui, label: &str, sublabel: Option<&str>, on: &mut bool, width: f32) -> bool {
+    let h = if sublabel.is_some() { 42.0 } else { 34.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
     let (fill, border, fg) = if *on {
@@ -181,13 +184,30 @@ fn mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
         );
     }
 
-    p.text(
-        pos2(rect.left() + 34.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        semi(13.0),
-        fg,
-    );
+    if let Some(sub) = sublabel {
+        p.text(
+            pos2(rect.left() + 34.0, rect.center().y - 7.0),
+            Align2::LEFT_CENTER,
+            label,
+            semi(13.0),
+            fg,
+        );
+        p.text(
+            pos2(rect.left() + 34.0, rect.center().y + 8.5),
+            Align2::LEFT_CENTER,
+            sub,
+            body(11.0),
+            MUTED,
+        );
+    } else {
+        p.text(
+            pos2(rect.left() + 34.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            semi(13.0),
+            fg,
+        );
+    }
 
     if resp.clicked() {
         *on = !*on;
@@ -195,6 +215,71 @@ fn mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
     } else {
         false
     }
+}
+
+fn rule_tile(
+    ui: &mut Ui,
+    label: &str,
+    summary: &str,
+    slug: &str,
+    enabled: bool,
+    width: f32,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{summary} ({slug})"));
+    let p = ui.painter();
+    let (fill, border, fg) = if enabled {
+        (
+            SURFACE2,
+            if resp.hovered() { ORANGE } else { BORDER_HI },
+            INK,
+        )
+    } else {
+        (WELL, if resp.hovered() { BORDER_HI } else { BORDER }, MUTED)
+    };
+    p.rect_filled(rect, 5.0, fill);
+    p.rect_stroke(rect, 5.0, Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let box_rect =
+        egui::Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(13.0, 13.0));
+    if enabled {
+        p.rect_filled(box_rect, 3.0, ORANGE);
+        p.line_segment(
+            [
+                pos2(box_rect.left() + 2.5, box_rect.center().y),
+                pos2(box_rect.center().x - 1.0, box_rect.bottom() - 3.0),
+            ],
+            Stroke::new(1.8, BG),
+        );
+        p.line_segment(
+            [
+                pos2(box_rect.center().x - 1.0, box_rect.bottom() - 3.0),
+                pos2(box_rect.right() - 2.0, box_rect.top() + 3.0),
+            ],
+            Stroke::new(1.8, BG),
+        );
+    } else {
+        p.rect_filled(box_rect, 3.0, BG);
+        p.rect_stroke(
+            box_rect,
+            3.0,
+            Stroke::new(1.0, BORDER_HI),
+            StrokeKind::Inside,
+        );
+    }
+
+    text_fit(
+        p,
+        pos2(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        semi(12.5),
+        fg,
+        (rect.width() - 38.0).max(20.0),
+    );
+    resp.clicked()
 }
 
 fn primary_button(ui: &mut Ui, text: &str, accented: bool) -> bool {
@@ -309,18 +394,37 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         let mut modes = app.logger.log_modes;
         let mut changed = false;
         let col_w = ((ui.available_width() - 10.0) / 2.0).max(160.0);
+        const BG_SUB: &str = "Auto-log only (no coaching)";
         egui::Grid::new("pvp_mode_toggles")
             .num_columns(2)
             .spacing(vec2(10.0, 6.0))
             .show(ui, |ui| {
-                changed |= mode_tile(ui, "2v2 Arena", &mut modes.arena_2v2, col_w);
-                changed |= mode_tile(ui, "Rated Battlegrounds", &mut modes.rated_bg, col_w);
+                changed |= mode_tile(ui, "2v2 Arena", None, &mut modes.arena_2v2, col_w);
+                changed |= mode_tile(
+                    ui,
+                    "Rated Battlegrounds",
+                    Some(BG_SUB),
+                    &mut modes.rated_bg,
+                    col_w,
+                );
                 ui.end_row();
-                changed |= mode_tile(ui, "3v3 Arena", &mut modes.arena_3v3, col_w);
-                changed |= mode_tile(ui, "Battleground Blitz", &mut modes.bg_blitz, col_w);
+                changed |= mode_tile(ui, "3v3 Arena", None, &mut modes.arena_3v3, col_w);
+                changed |= mode_tile(
+                    ui,
+                    "Battleground Blitz",
+                    Some(BG_SUB),
+                    &mut modes.bg_blitz,
+                    col_w,
+                );
                 ui.end_row();
-                changed |= mode_tile(ui, "Solo Shuffle", &mut modes.solo_shuffle, col_w);
-                changed |= mode_tile(ui, "Unrated Battlegrounds", &mut modes.unrated_bg, col_w);
+                changed |= mode_tile(ui, "Solo Shuffle", None, &mut modes.solo_shuffle, col_w);
+                changed |= mode_tile(
+                    ui,
+                    "Unrated Battlegrounds",
+                    Some(BG_SUB),
+                    &mut modes.unrated_bg,
+                    col_w,
+                );
                 ui.end_row();
             });
         if changed {
@@ -330,7 +434,7 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
         ui.add_space(4.0);
         wrapped(
             ui,
-            "No slash commands needed. Toggles filter app imports right away, and WoW applies disk-logging changes on next launch or /reload (Advanced Combat Logging turns on automatically).",
+            "No slash commands needed. Arena and Solo Shuffle run full coaching; Battleground toggles are auto-log only (no coaching). Toggles filter app imports right away, and WoW applies disk-logging changes on next launch or /reload (Advanced Combat Logging turns on automatically).",
             body(12.5),
             MUTED,
         );
@@ -380,6 +484,78 @@ fn companion_logger(app: &mut App, ui: &mut Ui, now: f64) {
     });
 }
 
+fn coaching_rules(app: &mut App, ui: &mut Ui) {
+    let muted_count = engine::COACH_RULES
+        .iter()
+        .filter(|r| app.muted_rules.iter().any(|s| s == r.slug))
+        .count();
+    let mut toggled: Option<&'static str> = None;
+    let mut reset_clicked = false;
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Coaching rules")
+                    .font(display(16.0))
+                    .color(INK),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if muted_count > 0 && chip(ui, "Reset all", false) {
+                    reset_clicked = true;
+                }
+                let count_color = if muted_count > 0 { ORANGE_HI } else { MUTED };
+                ui.label(
+                    RichText::new(format!("{muted_count} muted"))
+                        .font(monob(12.0))
+                        .color(count_color),
+                );
+            });
+        });
+        ui.add_space(2.0);
+        wrapped(
+            ui,
+            "Turn off rules you do not want flagged across Matches, Review, Cooldowns, and Trends.",
+            body(12.5),
+            MUTED,
+        );
+        let col_w = ((ui.available_width() - 10.0) / 2.0).max(160.0);
+        for group in engine::RuleGroup::ALL {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(group.label().to_uppercase())
+                    .font(semi(11.5))
+                    .color(INK2),
+            );
+            ui.add_space(2.0);
+            let group_rules: Vec<&engine::RuleDescriptor> = engine::COACH_RULES
+                .iter()
+                .filter(|r| r.group == group)
+                .collect();
+            egui::Grid::new(("coaching_rules_group", group))
+                .num_columns(2)
+                .spacing(vec2(10.0, 5.0))
+                .show(ui, |ui| {
+                    for (idx, rule) in group_rules.iter().enumerate() {
+                        let enabled = !app.muted_rules.iter().any(|s| s == rule.slug);
+                        if rule_tile(ui, rule.label, rule.summary, rule.slug, enabled, col_w) {
+                            toggled = Some(rule.slug);
+                        }
+                        if idx % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                    if group_rules.len() % 2 == 1 {
+                        ui.end_row();
+                    }
+                });
+        }
+    });
+    if reset_clicked {
+        app.reset_muted_rules();
+    } else if let Some(slug) = toggled {
+        app.toggle_muted_rule(slug);
+    }
+}
+
 fn data(app: &mut App, ui: &mut Ui) {
     let notes = app.notes();
     card(ui, |ui| {
@@ -393,7 +569,7 @@ fn data(app: &mut App, ui: &mut Ui) {
             .font(body(13.5))
             .color(INK2),
         );
-        let busy = matches!(app.updater.status, UpdateStatus::Checking { .. });
+        let busy = app.updater.is_busy();
         let mut check_clicked = false;
         let mut open_drawer = false;
         ui.horizontal_wrapped(|ui| {
@@ -449,6 +625,46 @@ fn data(app: &mut App, ui: &mut Ui) {
                     {
                         open_drawer = true;
                     }
+                }
+                UpdateStatus::Downloading { info, progress } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Downloading v{} ({})…",
+                            info.version,
+                            progress.format_label()
+                        ))
+                        .font(body(13.0))
+                        .color(INK2),
+                    );
+                }
+                UpdateStatus::Verifying { .. } => {
+                    ui.label(
+                        RichText::new(updater::STATUS_VERIFYING)
+                            .font(body(13.0))
+                            .color(INK2),
+                    );
+                }
+                UpdateStatus::ReadyToInstall { info, .. } => {
+                    let link = egui::Button::new(
+                        RichText::new(format!("Ready to install v{}", info.version))
+                            .font(semi(13.0))
+                            .color(ORANGE_HI),
+                    )
+                    .frame(false);
+                    if ui
+                        .add(link)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_drawer = true;
+                    }
+                }
+                UpdateStatus::Installing { .. } => {
+                    ui.label(
+                        RichText::new(updater::STATUS_INSTALLING)
+                            .font(body(13.0))
+                            .color(ORANGE_HI),
+                    );
                 }
                 UpdateStatus::Idle | UpdateStatus::Error { .. } => {
                     ui.label(
@@ -631,6 +847,7 @@ mod tests {
             tag: "v1.2.0".into(),
             release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v1.2.0".into(),
             summary: "New release.".into(),
+            assets: Vec::new(),
         });
         render_settings(&mut app, &ctx, size, 1.0);
         let txt = render_settings(&mut app, &ctx, size, 1.1);
@@ -667,6 +884,8 @@ mod tests {
         app.updater.status = UpdateStatus::Error {
             message: updater::ERR_OFFLINE_CHECK.into(),
             release_url: updater::RELEASES_PAGE_URL.into(),
+            retry_info: None,
+            can_retry: true,
         };
         let txt = render_settings(&mut app, &ctx, size, 1.3);
         assert!(txt.contains("Skipped"), "{txt}");
@@ -683,6 +902,86 @@ mod tests {
             txt.contains("missing in your latest round"),
             "missing ACL text expected: {txt}"
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t04_settings_coaching_rules_six_groups_bg_autolog_labels_and_mute_reset() {
+        let dir = std::env::temp_dir().join(format!("mc-t04-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs_dir = dir.join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            logs: Some(logs_dir),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.page = Page::Settings;
+
+        let size = egui::vec2(1440.0, 2200.0);
+        render_settings(&mut app, &ctx, size, 0.0);
+        let txt = render_settings(&mut app, &ctx, size, 0.1);
+
+        // BG toggles explicitly carry "Auto-log only (no coaching)" labels.
+        assert!(txt.contains("Rated Battlegrounds"));
+        assert!(txt.contains("Battleground Blitz"));
+        assert!(txt.contains("Unrated Battlegrounds"));
+        assert!(txt.contains("Auto-log only (no coaching)"));
+
+        // Coaching rules card renders all 6 groups and all 21 rule labels, with cd.unused & cd.shelf under Cooldowns.
+        assert!(txt.contains("Coaching rules"));
+        assert!(txt.contains("0 muted"));
+        for group in engine::RuleGroup::ALL {
+            assert!(
+                txt.contains(&group.label().to_uppercase()),
+                "missing group header {} in:\n{txt}",
+                group.label()
+            );
+        }
+        assert!(
+            engine::COACH_RULES
+                .iter()
+                .any(|r| r.slug == "cd.unused" && r.group == engine::RuleGroup::Cooldowns)
+        );
+        assert!(
+            engine::COACH_RULES
+                .iter()
+                .any(|r| r.slug == "cd.shelf" && r.group == engine::RuleGroup::Cooldowns)
+        );
+        for desc in engine::COACH_RULES {
+            assert!(
+                txt.contains(desc.label),
+                "missing rule label {} ({}) in:\n{txt}",
+                desc.label,
+                desc.slug
+            );
+        }
+
+        // Mute two rules, verify persistence, muted count, Reset all button, and reset round-trip.
+        let gen0 = app.filter_gen;
+        app.toggle_muted_rule("cd.unused");
+        app.toggle_muted_rule("ctl.empty");
+        assert!(app.filter_gen > gen0);
+        let persisted = crate::paths::Settings::load(&dir).unwrap();
+        assert_eq!(
+            persisted.muted_rules,
+            vec!["cd.unused".to_string(), "ctl.empty".to_string()]
+        );
+        let txt_muted = render_settings(&mut app, &ctx, size, 0.2);
+        assert!(txt_muted.contains("2 muted"));
+        assert!(txt_muted.contains("Reset all"));
+
+        let gen1 = app.filter_gen;
+        app.reset_muted_rules();
+        assert!(app.filter_gen > gen1);
+        assert!(app.muted_rules.is_empty());
+        let persisted_after = crate::paths::Settings::load(&dir).unwrap();
+        assert!(persisted_after.muted_rules.is_empty());
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

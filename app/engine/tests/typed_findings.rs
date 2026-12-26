@@ -213,12 +213,13 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
 
     let report = engine::load(&db).unwrap();
     assert_eq!(report.matches.len(), 2);
-    assert_eq!(report.older_shown_rounds, 1);
+    // Under RULE_VERSION = 7, both v5 and v6 fallback rows are shown as older rules.
+    assert_eq!(report.older_shown_rounds, 2);
     assert_eq!(report.older_hidden_rounds, 1);
     assert!(
         report
             .typed_warnings
-            .contains(&ReportWarning::OlderRulesShown { count: 1 })
+            .contains(&ReportWarning::OlderRulesShown { count: 2 })
     );
     assert!(
         report
@@ -230,7 +231,7 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
         report
             .warnings
             .iter()
-            .any(|w| w.contains("1 older rounds are shown with older rules"))
+            .any(|w| w.contains("2 older rounds are shown with older rules"))
     );
     assert!(
         report
@@ -276,7 +277,8 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
     assert_eq!(m_v5[1].short_tag, "SCATTER SHOT UNUSED");
     assert_eq!(m_v5.len(), actionable_mistakes(r_v5).len());
 
-    // Legacy v6 round (version=6, rules=[6,5], missing `outcome` and `kind`) ALSO falls back cleanly!
+    // Legacy v6 round (version=6, rules=[6,5], missing `outcome` and `kind`) falls back cleanly
+    // and automatically drops Immune/TeammateFirst cards under v7 projection.
     let r_v6 = &report.matches[1].rounds[0];
     assert_eq!(r_v6.rules, (6, 5));
     assert_eq!(r_v6.kicks[0].outcome, None);
@@ -285,13 +287,11 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
     let m_v6 = round_mistakes(r_v6, false);
     assert_eq!(
         m_v6.len(),
-        3,
-        "trinket follow-up + 2 missed kicks (0/2 accuracy); kick summary excluded"
+        1,
+        "v7 projection keeps trinket follow-up and drops Immune + TeammateFirst cards"
     );
     assert_eq!(m_v6[0].category, MistakeCategory::Trinket);
     assert_eq!(m_v6[0].rule_slug, "trk.followup");
-    assert_eq!(m_v6[1].short_tag, "IMMUNE");
-    assert_eq!(m_v6[2].short_tag, "TEAMMATE FIRST");
     assert_eq!(m_v6.len(), actionable_mistakes(r_v6).len());
 
     let _ = fs::remove_dir_all(&dir);

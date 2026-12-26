@@ -7,7 +7,7 @@ use crate::{
     },
     matches_view::{ROW_H, SHUFFLE_ROW_H},
     model,
-    paths::{self, CalibrationStore, LogModes, Settings},
+    paths::{self, CalibrationStore, CalibrationVerdict, ImpactFilter, LogModes, Settings},
     theme::install,
     updater::Updater,
     util::{
@@ -97,6 +97,9 @@ pub struct Focus {
     pub at_ms: u32,
     /// The finding clicked, when it was one. Several can share a second.
     pub pick: Option<String>,
+    /// Stable `(at_ms, rule, text)` identity for anchored verdict-strip resolution across
+    /// local dismissals and legacy death-group re-projection (MN-N4, G1-D2).
+    pub pick_identity: Option<(u32, String, String)>,
     pub since: f64,
 }
 
@@ -170,6 +173,7 @@ pub struct Filters {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct MatchesCacheKey {
     pub report_gen: u64,
+    pub filter_gen: u64,
     pub matches_len: usize,
     pub first_id: Option<String>,
     pub last_id: Option<String>,
@@ -232,6 +236,7 @@ pub(crate) struct MatchesCache {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TrendsCacheKey {
     pub report_gen: u64,
+    pub filter_gen: u64,
     pub matches_len: usize,
     pub first_id: Option<String>,
     pub last_id: Option<String>,
@@ -255,6 +260,7 @@ pub(crate) struct TrendsCache {
 
 pub struct App {
     pub data: PathBuf,
+    pub(crate) cli_data_dir: Option<PathBuf>,
     pub report: UiReport,
     pub sel: Option<usize>,
     pub round: usize,
@@ -273,6 +279,14 @@ pub struct App {
     pub filters: Filters,
     pub starred: Vec<String>,
     pub calibration: CalibrationStore,
+    /// Rule slugs muted locally by the player (persisted in `Settings.muted_rules`).
+    pub muted_rules: Vec<String>,
+    /// Persisted Review impact filter (`All` or `CriticalHigh`).
+    pub review_impact_filter: ImpactFilter,
+    /// Local toggle showing dismissed (`NotFair`) owner mistakes dimmed in Review.
+    pub show_dismissed: bool,
+    /// Monotonic generation counter bumped on every `muted_rules` or `calibration` mutation.
+    pub filter_gen: u64,
     pub rec_spec: Option<String>,
     pub rec_bracket: Option<String>,
     pub rec_window: engine::TimeWindow,
@@ -408,6 +422,7 @@ impl App {
         };
         let mut app = Self {
             data,
+            cli_data_dir: args.data_dir.clone(),
             sel: None,
             round: 0,
             page: Page::Matches,
@@ -428,6 +443,15 @@ impl App {
             },
             starred: settings.starred,
             calibration,
+            muted_rules: {
+                let mut m = settings.muted_rules;
+                m.sort();
+                m.dedup();
+                m
+            },
+            review_impact_filter: settings.review_impact_filter,
+            show_dismissed: false,
+            filter_gen: 0,
             rec_spec: None,
             rec_bracket: None,
             rec_window: engine::TimeWindow::All,
@@ -556,6 +580,7 @@ impl App {
             round,
             at_ms,
             pick: None,
+            pick_identity: None,
             since: now,
         });
     }
@@ -609,7 +634,92 @@ impl App {
         self.set_focus(round, m.at_ms, now);
         if let Some(f) = &mut self.focus {
             f.pick = Some(m.key());
+            f.pick_identity = Some(m.identity());
         }
+    }
+
+    /// Build the active engine `MistakeFilter` from local `muted_rules` and full `calibration`.
+    pub fn mistake_filter(&self) -> engine::MistakeFilter {
+        self.calibration.to_mistake_filter(&self.muted_rules)
+    }
+
+    /// Bump `filter_gen` and clear the active round mistake cache on any rule-mute or calibration change.
+    pub fn bump_filter_gen(&mut self) {
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        self.caches.clear_mistakes();
+    }
+
+    /// Toggle a calibration verdict on a Review `Mistake`, anchoring selection and invalidating caches.
+    pub fn toggle_calibration(
+        &mut self,
+        round_id: &str,
+        m: &crate::model::Mistake,
+        verdict: CalibrationVerdict,
+        now: f64,
+    ) {
+        self.pick_finding(self.round, m, now);
+        match self
+            .calibration
+            .toggle_mistake(&self.data, round_id, m, verdict)
+        {
+            Ok(_) => {
+                if m.dismissed
+                    && let Some(grouped) = &m.grouped_text
+                    && let Some(f) = &mut self.focus
+                {
+                    let rule = m.rule.clone().unwrap_or_else(|| "other".into());
+                    f.pick = Some(format!(
+                        "{}|{}|{}",
+                        m.at_ms,
+                        m.who.as_deref().unwrap_or(""),
+                        grouped
+                    ));
+                    f.pick_identity = Some((m.at_ms, rule, grouped.clone()));
+                }
+                self.bump_filter_gen();
+            }
+            Err(e) => self.settings_notice = Some(e),
+        }
+    }
+
+    /// Update and persist the Review impact filter (`All` vs `Critical + High`).
+    pub fn set_review_impact_filter(&mut self, filter: ImpactFilter) {
+        if self.review_impact_filter == filter {
+            return;
+        }
+        self.review_impact_filter = filter;
+        let _ = self.update_settings(|s| {
+            s.review_impact_filter = filter;
+        });
+    }
+
+    /// Toggle one rule slug in `muted_rules`, persisting sorted/deduped and invalidating caches.
+    pub fn toggle_muted_rule(&mut self, slug: &str) {
+        let slug_owned = slug.to_string();
+        if let Some(i) = self.muted_rules.iter().position(|x| x == &slug_owned) {
+            self.muted_rules.remove(i);
+        } else {
+            self.muted_rules.push(slug_owned);
+            self.muted_rules.sort();
+            self.muted_rules.dedup();
+        }
+        let saved = self.muted_rules.clone();
+        self.bump_filter_gen();
+        let _ = self.update_settings(|s| {
+            s.muted_rules = saved;
+        });
+    }
+
+    /// Clear all muted rules, persisting and invalidating caches.
+    pub fn reset_muted_rules(&mut self) {
+        if self.muted_rules.is_empty() {
+            return;
+        }
+        self.muted_rules.clear();
+        self.bump_filter_gen();
+        let _ = self.update_settings(|s| {
+            s.muted_rules.clear();
+        });
     }
 
     /// Whether a match passes the global 6-mode filter, rail, and filter row.
@@ -628,7 +738,7 @@ impl App {
             && result
             && f.spec.as_ref().is_none_or(|s| &m.own.label() == s)
             && f.map.as_ref().is_none_or(|x| &m.map == x)
-            && (!f.mistakes_only || crate::model::count(m) > 0)
+            && (!f.mistakes_only || crate::model::count_filtered(m, &self.mistake_filter()) > 0)
     }
 
     /// Indexes of the listed matches, in the order shown.
@@ -648,6 +758,7 @@ impl App {
         };
         let k = &cache.key;
         k.report_gen == self.caches.report_gen()
+            && k.filter_gen == self.filter_gen
             && k.matches_len == self.report.matches.len()
             && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
             && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
@@ -668,6 +779,7 @@ impl App {
         let recomputes = self.caches.matches.as_ref().map_or(0, |c| c.recomputes) + 1;
         let key = MatchesCacheKey {
             report_gen: self.caches.report_gen(),
+            filter_gen: self.filter_gen,
             matches_len: self.report.matches.len(),
             first_id: self.report.matches.first().map(|m| m.id.clone()),
             last_id: self.report.matches.last().map(|m| m.id.clone()),
@@ -738,6 +850,7 @@ impl App {
             _ => "RECORD".into(),
         };
 
+        let filter = self.mistake_filter();
         let f = &self.filters;
         let mut shown_with_counts: Vec<(usize, usize)> = Vec::new();
         for (i, m) in self.report.matches.iter().enumerate() {
@@ -756,7 +869,7 @@ impl App {
             {
                 continue;
             }
-            let n = model::count(m);
+            let n = model::count_filtered(m, &filter);
             if f.mistakes_only && n == 0 {
                 continue;
             }
@@ -844,6 +957,7 @@ impl App {
         };
         let k = &cache.key;
         k.report_gen == self.caches.report_gen()
+            && k.filter_gen == self.filter_gen
             && k.matches_len == self.report.matches.len()
             && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
             && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
@@ -865,6 +979,7 @@ impl App {
         let recomputes = self.caches.trends.as_ref().map_or(0, |c| c.recomputes) + 1;
         let key = TrendsCacheKey {
             report_gen: self.caches.report_gen(),
+            filter_gen: self.filter_gen,
             matches_len: self.report.matches.len(),
             first_id: self.report.matches.first().map(|m| m.id.clone()),
             last_id: self.report.matches.last().map(|m| m.id.clone()),
@@ -882,7 +997,7 @@ impl App {
             .report
             .matches
             .iter()
-            .filter(|m| self.logger.log_modes.allows_bracket(&m.bracket))
+            .filter(|m| !m.bracket.is_bg() && self.logger.log_modes.allows_bracket(&m.bracket))
             .map(|m| m.as_ref())
             .collect();
         let filtered: Vec<(usize, &Match)> = engine::filter_matches(
@@ -893,17 +1008,19 @@ impl App {
             now_ms,
         )
         .into_iter()
-        .filter(|(_, m)| self.logger.log_modes.allows_bracket(&m.bracket))
+        .filter(|(_, m)| !m.bracket.is_bg() && self.logger.log_modes.allows_bracket(&m.bracket))
         .collect();
         let filtered_indices: Vec<usize> = filtered.iter().map(|(i, _)| *i).collect();
         let filtered_refs: Vec<&Match> = filtered.iter().map(|(_, m)| *m).collect();
         let records = engine::records(&filtered_refs);
-        let insights = engine::insights(
+        let filter = self.mistake_filter();
+        let insights = engine::insights_filtered(
             &allowed_refs,
             self.rec_spec.as_deref(),
             self.rec_bracket.as_deref(),
             self.rec_window,
             now_ms,
+            &filter,
         );
 
         let mut unused_points = Vec::with_capacity(filtered.len());
@@ -979,9 +1096,19 @@ impl App {
         self.timelines.poll(&mut self.exports);
     }
 
-    /// Cached mistakes list for the active round and lobby toggle.
+    /// Cached unmuted mistakes list (including dismissed owner rows) for the active round, lobby toggle, and filter.
+    pub(crate) fn cached_mistakes_with_dismissed(
+        &mut self,
+        r: &engine::Round,
+    ) -> Rc<Vec<model::Mistake>> {
+        let filter = self.mistake_filter();
+        self.caches
+            .cached_mistakes_with_dismissed(r, self.lobby, self.filter_gen, &filter)
+    }
+
+    #[cfg(test)]
     pub(crate) fn cached_mistakes(&mut self, r: &engine::Round) -> Rc<Vec<model::Mistake>> {
-        self.caches.cached_mistakes(r, self.lobby)
+        self.cached_mistakes_with_dismissed(r)
     }
 
     /// Engine warnings in plain words, driven by typed `engine::ReportWarning`.
@@ -1021,6 +1148,9 @@ impl App {
     }
 
     pub fn choose_folder(&mut self) {
+        if self.updater.install_in_progress() {
+            return;
+        }
         if let Some(p) = rfd::FileDialog::new()
             .set_title("Choose your World of Warcraft folder")
             .pick_folder()
@@ -1037,28 +1167,126 @@ impl App {
             self.worker_seen = false;
             self.exports.invalidate_source_cache();
             self.timelines.clear_failed();
-            let _ = self.worker.tx.send(Cmd::SetLogs(logs));
+            let _ = self.worker.send(Cmd::SetLogs(logs));
         }
     }
 
     pub fn refresh(&mut self) {
+        if self.updater.install_in_progress() {
+            return;
+        }
         self.status = "Checking for new matches…".into();
         self.manual_refresh = true;
         self.pending_reset = false;
         self.reset_failed = false;
         self.exports.invalidate_source_cache();
         self.clear_failed_snapshot();
-        let _ = self.worker.tx.send(Cmd::Refresh);
+        let _ = self.worker.send(Cmd::Refresh);
     }
 
     /// Forget the saved results and build them again from the logs that still exist.
     /// Keeps existing saved results visible until the worker confirms deletion succeeded.
     pub fn reset_database(&mut self) {
+        if self.updater.install_in_progress() {
+            return;
+        }
         self.status = "Resetting saved results…".into();
         self.error = None;
         self.pending_reset = true;
         self.reset_failed = false;
-        let _ = self.worker.tx.send(Cmd::Reset);
+        let _ = self.worker.send(Cmd::Reset);
+    }
+
+    pub fn self_update_config(&self) -> crate::self_update::SelfUpdateConfig {
+        crate::updater::pvp_coach_self_update_config(
+            self.data.clone(),
+            self.cli_data_dir.as_deref(),
+        )
+    }
+
+    /// Returns a plain reason when in-place self-update installation must wait (D3 safety guard).
+    pub fn install_block_reason(&self) -> Option<&'static str> {
+        if self.updater.install_in_progress() {
+            return Some("Update install is already in progress.");
+        }
+        if self.importing.is_some() || self.pending_reset || self.worker.is_busy() {
+            return Some("Wait for combat log import to finish before installing.");
+        }
+        if self.exports.has_active() {
+            return Some("Wait for match export to finish before installing.");
+        }
+        None
+    }
+
+    pub(crate) fn release_background_workers(&mut self) {
+        self.worker.shutdown();
+        self.timelines.shutdown();
+        self.updater.shutdown_check_worker();
+    }
+
+    pub(crate) fn restart_background_workers(&mut self, ctx: &egui::Context) {
+        // Previous workers were joined in `release_background_workers`, guaranteeing zero
+        // concurrent `coach.sqlite` writers if swap or relaunch fails and recovers.
+        self.worker = worker::spawn(
+            ctx.clone(),
+            &self.data,
+            self.logs.clone(),
+            self.shot.is_none(),
+        );
+        self.timelines = TimelineLoader::spawn(ctx.clone());
+        self.updater.restart_check_worker();
+    }
+
+    /// Executes Close & Install Now synchronously on the UI thread in locked order:
+    /// guard + latch -> release & join import/timeline/updater workers -> re-hash + swap + spawn -> close.
+    pub fn apply_update_now(&mut self, ctx: &egui::Context) -> bool {
+        let config = self.self_update_config();
+        let platform = crate::self_update::TargetPlatform::current();
+        let pid = std::process::id();
+        let cwd = std::env::current_dir().ok();
+        self.apply_update_with(ctx, |_app, staged| {
+            let files = crate::self_update::RealFileOps;
+            let extractor = crate::self_update::RealExtractor;
+            let launcher = crate::self_update::RealLauncher;
+            crate::self_update::apply_staged_update_with(
+                &config,
+                platform,
+                staged,
+                pid,
+                cwd.as_deref(),
+                crate::self_update::RetryPolicy::production_swap(),
+                &files,
+                &extractor,
+                &launcher,
+            )
+        })
+    }
+
+    pub(crate) fn apply_update_with<F>(&mut self, ctx: &egui::Context, apply_fn: F) -> bool
+    where
+        F: FnOnce(
+            &Self,
+            &crate::self_update::StagedUpdate,
+        ) -> Result<(), crate::self_update::SelfUpdateError>,
+    {
+        if self.install_block_reason().is_some() {
+            return false;
+        }
+        let Some((info, staged)) = self.updater.begin_install() else {
+            return false;
+        };
+        self.release_background_workers();
+        match apply_fn(self, &staged) {
+            Ok(()) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                true
+            }
+            Err(err) => {
+                self.restart_background_workers(ctx);
+                self.updater.finish_install_error(info, err);
+                false
+            }
+        }
     }
 
     /// Tell the owner about a match or round that was finished or changed, whether or not
@@ -1105,6 +1333,9 @@ impl App {
 
     pub(crate) fn poll(&mut self, now: f64) {
         self.updater.poll();
+        if self.updater.install_in_progress() {
+            return;
+        }
         if let Some(toast) = self.exports.poll(&self.report.matches, now) {
             self.toast = Some(toast);
         }
@@ -1373,6 +1604,9 @@ impl App {
 
     /// Launch a non-blocking single-match `.zip` export on a background thread.
     pub fn export_match(&mut self, m: Arc<Match>, ctx: egui::Context) {
+        if self.updater.install_in_progress() {
+            return;
+        }
         self.exports.start_export(m, self.data.clone(), ctx);
     }
 }
@@ -1469,12 +1703,15 @@ impl App {
                 _ => engine::TimeWindow::All,
             };
         }
-        if let Some(n) = args.focus
-            && let Some(r) = self.current().and_then(|m| m.rounds.get(self.round))
-            && let Some(x) = crate::model::mistakes(r, self.lobby).get(n.saturating_sub(1))
-        {
-            let x = x.clone();
-            self.pick_finding(self.round, &x, 0.0);
+        if let Some(n) = args.focus {
+            let filter = self.mistake_filter();
+            if let Some(r) = self.current().and_then(|m| m.rounds.get(self.round))
+                && let Some(x) =
+                    crate::model::mistakes_filtered(r, self.lobby, &filter).get(n.saturating_sub(1))
+            {
+                let x = x.clone();
+                self.pick_finding(self.round, &x, 0.0);
+            }
         }
         self.pending_args = None;
     }

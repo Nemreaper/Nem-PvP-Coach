@@ -18,7 +18,11 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 const TIMELINE_CACHE_CAP: usize = 8;
@@ -90,18 +94,24 @@ pub(crate) struct TimelineLoader {
     failed: HashMap<RoundSliceKey, String>,
     inflight: Option<RoundSliceKey>,
     probe_inflight: Option<(String, Vec<RoundSliceKey>)>,
-    req_tx: mpsc::Sender<TimelineReq>,
+    req_tx: Option<mpsc::Sender<TimelineReq>>,
     res_rx: mpsc::Receiver<TimelineRes>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TimelineLoader {
     pub(crate) fn spawn(ctx: egui::Context) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<TimelineReq>();
         let (res_tx, res_rx) = mpsc::channel::<TimelineRes>();
-        let _ = std::thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
             .name("timeline".into())
             .spawn(move || {
-                while let Ok(first) = req_rx.recv() {
+                while !stop_worker.load(Ordering::Acquire)
+                    && let Ok(first) = req_rx.recv()
+                {
                     // Coalesce rapid scrubbing snapshots while never dropping source probes.
                     let mut latest_snap: Option<(RoundSliceKey, String)> = None;
                     let mut latest_probe: Option<(String, Vec<RoundSliceKey>, Arc<Match>)> = None;
@@ -121,6 +131,9 @@ impl TimelineLoader {
                     while let Ok(newer) = req_rx.try_recv() {
                         ingest(newer);
                     }
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Some((key, date)) = latest_snap {
                         let result =
                             RoundSnapshot::open_slice(&key.file, key.start, key.end, &date)
@@ -130,6 +143,9 @@ impl TimelineLoader {
                             break;
                         }
                         ctx.request_repaint();
+                    }
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
                     }
                     if let Some((match_id, keys, match_ref)) = latest_probe {
                         let available = engine::replay::quick_check_match_slice(&match_ref);
@@ -146,16 +162,32 @@ impl TimelineLoader {
                         ctx.request_repaint();
                     }
                 }
-            });
+            })
+            .ok();
         Self {
             cache: HashMap::new(),
             order: VecDeque::new(),
             failed: HashMap::new(),
             inflight: None,
             probe_inflight: None,
-            req_tx,
+            req_tx: Some(req_tx),
             res_rx,
+            stop,
+            handle,
         }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.req_tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.req_tx.is_some()
     }
 
     /// Request or read a round's snapshot without blocking the UI thread.
@@ -168,10 +200,12 @@ impl TimelineLoader {
             return TimelineState::Ready(Err(e.clone()));
         }
         if self.inflight.as_ref() != Some(&key) {
-            let _ = self.req_tx.send(TimelineReq::Snapshot {
-                key: key.clone(),
-                date: r.date.clone(),
-            });
+            if let Some(tx) = &self.req_tx {
+                let _ = tx.send(TimelineReq::Snapshot {
+                    key: key.clone(),
+                    date: r.date.clone(),
+                });
+            }
             self.inflight = Some(key);
         }
         TimelineState::Loading
@@ -184,11 +218,13 @@ impl TimelineLoader {
             return;
         }
         let (match_id, keys) = probe_key.clone();
-        let _ = self.req_tx.send(TimelineReq::ProbeSource {
-            match_id,
-            keys,
-            match_ref: Arc::clone(m),
-        });
+        if let Some(tx) = &self.req_tx {
+            let _ = tx.send(TimelineReq::ProbeSource {
+                match_id,
+                keys,
+                match_ref: Arc::clone(m),
+            });
+        }
         self.probe_inflight = Some(probe_key);
     }
 
@@ -283,6 +319,20 @@ impl ExportCoordinator {
         self.source_cache = None;
     }
 
+    pub(crate) fn has_active(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_active(&mut self, match_id: &str) {
+        self.active.insert(match_id.to_string());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_active(&mut self) {
+        self.active.clear();
+    }
+
     pub(crate) fn cached_source_available(
         &self,
         match_id: &str,
@@ -336,7 +386,9 @@ impl ExportCoordinator {
                     }
                     let kb = export::format_kb(size_bytes);
                     latest_toast = Some(Toast::export_success(
-                        format!("Exported {file_name} ({kb} KB)"),
+                        format!(
+                            "Exported {file_name} ({kb} KB) — contains raw combat logs (character/realm names & player IDs); share only in private tickets."
+                        ),
                         now,
                         path,
                     ));
@@ -458,7 +510,7 @@ impl LoggerState {
     }
 }
 
-pub(crate) type MistakesCacheEntry = ((u64, RoundSliceKey, bool), Rc<Vec<model::Mistake>>);
+pub(crate) type MistakesCacheEntry = ((u64, u64, RoundSliceKey, bool), Rc<Vec<model::Mistake>>);
 
 /// Coordinator owning `report_gen` and cached view projections behind one `bump_report()` invariant.
 #[derive(Default)]
@@ -486,20 +538,36 @@ impl ViewCaches {
         self.mistakes = None;
     }
 
-    pub(crate) fn cached_mistakes(
+    pub(crate) fn cached_mistakes_with_dismissed(
         &mut self,
         r: &engine::Round,
         lobby: bool,
+        filter_gen: u64,
+        filter: &engine::MistakeFilter,
     ) -> Rc<Vec<model::Mistake>> {
-        let key = (self.report_gen, RoundSliceKey::from_round(r), lobby);
+        let key = (
+            self.report_gen,
+            filter_gen,
+            RoundSliceKey::from_round(r),
+            lobby,
+        );
         if let Some((k, v)) = &self.mistakes
             && *k == key
         {
             return Rc::clone(v);
         }
-        let v = Rc::new(model::mistakes(r, lobby));
+        let v = Rc::new(model::mistakes_with_dismissed(r, lobby, filter));
         self.mistakes = Some((key, Rc::clone(&v)));
         v
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_mistakes(
+        &mut self,
+        r: &engine::Round,
+        lobby: bool,
+    ) -> Rc<Vec<model::Mistake>> {
+        self.cached_mistakes_with_dismissed(r, lobby, 0, &engine::MistakeFilter::default())
     }
 }
 

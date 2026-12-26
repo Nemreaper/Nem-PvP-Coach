@@ -2,6 +2,21 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.0.0] - 2026-12-26
+
+### In-App Self-Updater & Windows Installer
+- Added in-app self-updates with SHA-256 verified release downloads, prompt-to-close installation guarded against active log imports, match exports, and `coach.sqlite` writes, plus automatic rollback and startup cleanup of staged binaries.
+- Added a per-user Windows `Setup.exe` installer (Inno Setup 6, no admin/UAC prompt) with Start Menu and optional Desktop shortcuts and a clean uninstall flow that preserves local settings and match history by default.
+
+### Mistake Notification Tuning (`RULE_VERSION = 7`)
+- Added a Battleground gate so Rated Battlegrounds, Battleground Blitz, and Unrated Battlegrounds stay auto-log only without arena coaching noise.
+- Consolidated per-death defensive mistakes into grouped summaries and tightened conservative slip detection with non-empty coaching tips across the rule catalog.
+- Added impact-based mistake sorting, confidence badges, and local **Not fair** dismissal/restoration controls in Match Review.
+- Added a **Coaching rules** card in **Settings** for per-rule muting alongside updated coaching and export privacy notices.
+
+### NemPvPLogger Addon
+- Switched the bundled `NemPvPLogger` AddOn List emblem to the hex-only `Media/addon-icon.tga` icon.
+
 ## [0.9.5] - 2026-12-25
 
 - Added a `64x64` flagship `.tga` emblem (`## IconTexture:`) to the bundled `NemPvPLogger` companion addon and embedded installer.

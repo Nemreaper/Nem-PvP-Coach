@@ -63,6 +63,13 @@ impl From<MistakeImpact> for Impact {
 }
 
 impl Impact {
+    pub fn rank(self) -> u8 {
+        match self {
+            Impact::Critical => 0,
+            Impact::High => 1,
+            Impact::Opportunity => 2,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Impact::Critical => "CRITICAL",
@@ -86,7 +93,7 @@ pub struct Mistake {
     pub impact: Impact,
     /// One factual sentence.
     pub text: String,
-    /// What to do next match. May be empty.
+    /// What to do next match.
     pub tip: String,
     /// Short words for the timeline tag.
     pub tag: String,
@@ -96,6 +103,16 @@ pub struct Mistake {
     pub who: Option<String>,
     /// Canonical Nem rule slug for calibration and grouping.
     pub rule: Option<String>,
+    /// Confidence label (`"High"`, `"Medium"`, or `"Low"`).
+    pub confidence: String,
+    /// True when dismissed locally via `CalibrationVerdict::NotFair`.
+    pub dismissed: bool,
+    /// Owner-only pre-exclusion count sharing `(round_id, at_ms, rule)`.
+    pub triple_count: u32,
+    /// Individual unmuted `(rule_slug, fact)` member keys represented by a grouped owner death card.
+    pub member_keys: Vec<(String, String)>,
+    /// Regrouped card text for an all-individually-dismissed death group (`F1`).
+    pub grouped_text: Option<String>,
 }
 
 impl Mistake {
@@ -118,6 +135,11 @@ impl Mistake {
             spell: m.spell,
             who,
             rule: Some(m.rule_slug),
+            confidence: m.confidence,
+            dismissed: m.dismissed,
+            triple_count: m.triple_count,
+            member_keys: m.member_keys,
+            grouped_text: m.grouped_text,
         }
     }
 
@@ -130,28 +152,129 @@ impl Mistake {
             self.text
         )
     }
+
+    /// Stable identity `(at_ms, rule, text)` for anchored verdict-strip resolution.
+    pub fn identity(&self) -> (u32, String, String) {
+        (
+            self.at_ms,
+            self.rule.clone().unwrap_or_else(|| "other".into()),
+            self.text.clone(),
+        )
+    }
 }
 
 /// The finding being looked at: the picked one, else the first at that moment.
+#[cfg(test)]
 pub fn selected<'a>(list: &'a [Mistake], pick: Option<&str>, at_ms: u32) -> Option<&'a Mistake> {
     list.iter()
         .find(|m| pick == Some(m.key().as_str()))
         .or_else(|| list.iter().find(|m| m.at_ms == at_ms))
 }
 
-/// One round's mistake feed projected directly from `engine::round_mistakes`.
-pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
-    engine::round_mistakes(r, lobby)
-        .into_iter()
-        .map(Mistake::from_engine)
-        .collect()
+/// Resolve the anchored Review verdict-strip selection from the full unmuted list (`all_unmuted`)
+/// by stable identity `(at_ms, rule, text)` so clicking `Not fair` keeps the strip anchored on
+/// that exact row (never jumping to a sibling).
+///
+/// G1-D2: When dismissing the last active lower-ranked save in a partially dismissed legacy death
+/// group causes the group to project the top-ranked save instead, fall back to matching the
+/// dismissed row with matching `at_ms` whose `member_keys` contains `(selected.rule, selected.text)`.
+pub fn resolve_anchored_selection<'a>(
+    all_unmuted: &'a [Mistake],
+    active_visible: &'a [Mistake],
+    pick: Option<&str>,
+    pick_identity: Option<&(u32, String, String)>,
+    at_ms: u32,
+) -> Option<&'a Mistake> {
+    if let Some((id_at, id_rule, id_text)) = pick_identity {
+        // 1. Direct exact identity `(at_ms, rule, text)` (prefer matching `pick` key if owner+lobby tie).
+        let exact_matches = || {
+            all_unmuted.iter().filter(|m| {
+                m.at_ms == *id_at
+                    && m.rule.as_deref().unwrap_or("other") == id_rule.as_str()
+                    && m.text == *id_text
+            })
+        };
+        if let Some(m) = exact_matches()
+            .find(|m| pick == Some(m.key().as_str()))
+            .or_else(|| exact_matches().next())
+        {
+            return Some(m);
+        }
+        // 2. G1-D2 fallback: dismissed row with matching `at_ms` whose `member_keys` contains `(rule, text)`.
+        if let Some(m) = all_unmuted.iter().find(|m| {
+            m.dismissed
+                && m.at_ms == *id_at
+                && m.member_keys
+                    .iter()
+                    .any(|(mr, mf)| mr == id_rule && mf == id_text)
+        }) {
+            return Some(m);
+        }
+        // 3. Post-restore continuity: re-grouped active row whose `member_keys` contains `(rule, text)`.
+        if let Some(m) = all_unmuted.iter().find(|m| {
+            m.at_ms == *id_at
+                && m.member_keys
+                    .iter()
+                    .any(|(mr, mf)| mr == id_rule && mf == id_text)
+        }) {
+            return Some(m);
+        }
+    }
+    if let Some(k) = pick
+        && let Some(m) = all_unmuted.iter().find(|m| m.key() == k)
+    {
+        return Some(m);
+    }
+    active_visible
+        .iter()
+        .find(|m| m.at_ms == at_ms)
+        .or_else(|| {
+            all_unmuted
+                .iter()
+                .find(|m| !m.dismissed && m.at_ms == at_ms)
+        })
 }
 
-/// The owner's mistakes over a whole match.
-pub fn count(m: &Match) -> usize {
+fn sort_mistakes(list: &mut [Mistake]) {
+    list.sort_by_key(|m| (m.impact.rank(), m.at_ms));
+}
+
+/// One round's unmuted mistake feed including locally dismissed owner rows (`dismissed = true`),
+/// sorted deterministically by `(impact DESC [Critical -> High -> Opportunity], at_ms ASC)`.
+pub fn mistakes_with_dismissed(
+    r: &Round,
+    lobby: bool,
+    filter: &engine::MistakeFilter,
+) -> Vec<Mistake> {
+    let mut out: Vec<Mistake> = engine::round_mistakes_with_dismissed(r, lobby, filter)
+        .into_iter()
+        .map(Mistake::from_engine)
+        .collect();
+    sort_mistakes(&mut out);
+    out
+}
+
+/// Active (unmuted, undismissed) mistake feed sorted by Impact then timestamp.
+pub fn mistakes_filtered(r: &Round, lobby: bool, filter: &engine::MistakeFilter) -> Vec<Mistake> {
+    let mut out: Vec<Mistake> = engine::round_mistakes_filtered(r, lobby, filter)
+        .into_iter()
+        .map(Mistake::from_engine)
+        .collect();
+    sort_mistakes(&mut out);
+    out
+}
+
+/// One round's mistake feed projected directly from `engine::round_mistakes`.
+#[cfg(test)]
+pub fn mistakes(r: &Round, lobby: bool) -> Vec<Mistake> {
+    mistakes_filtered(r, lobby, &engine::MistakeFilter::default())
+}
+
+/// Active owner mistake count over a whole match with `filter` applied.
+pub fn count_filtered(m: &Match, filter: &engine::MistakeFilter) -> usize {
     m.rounds
         .iter()
-        .map(|r| engine::round_mistakes(r, false).len())
+        .map(|r| engine::round_mistakes_filtered(r, false, filter).len())
         .sum()
 }
 

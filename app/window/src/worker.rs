@@ -9,7 +9,12 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -46,8 +51,62 @@ pub enum Msg {
 }
 
 pub struct Worker {
-    pub tx: Sender<Cmd>,
+    pub tx: Option<Sender<Cmd>>,
     pub rx: Receiver<Msg>,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub fn send(&self, cmd: Cmd) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn is_running(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn from_channels(tx: Sender<Cmd>, rx: Receiver<Msg>) -> Self {
+        Self {
+            tx: Some(tx),
+            rx,
+            busy: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Signals stop, drops the command sender so `recv_timeout` wakes immediately, and joins the
+    /// `"import"` thread so `coach.sqlite` is guaranteed closed before binary swap or restart.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl BusyGuard {
+    fn enter(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(Arc::clone(flag))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 const PREFIX_HASH_LEN: usize = 4096;
@@ -182,31 +241,49 @@ pub fn spawn(ctx: egui::Context, data: &Path, logs: Option<PathBuf>, watch: bool
         #[cfg(test)]
         db_loads: 0,
     };
-    std::thread::Builder::new()
+    let busy = Arc::new(AtomicBool::new(true));
+    let busy_worker = Arc::clone(&busy);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
         .name("import".into())
         .spawn(move || {
-            // Load saved DB off the UI thread first so saved matches appear immediately.
-            st.load_initial_db();
-            // Watch first, then import, so nothing written during an import is missed.
-            st.reset_watch();
-            st.sync(false);
+            {
+                let _guard = BusyGuard::enter(&busy_worker);
+                // Load saved DB off the UI thread first so saved matches appear immediately.
+                st.load_initial_db();
+                if !stop_worker.load(Ordering::Acquire) {
+                    // Watch first, then import, so nothing written during an import is missed.
+                    st.reset_watch();
+                    st.sync(false);
+                }
+            }
             loop {
+                if stop_worker.load(Ordering::Acquire) {
+                    break;
+                }
                 match cmd_rx.recv_timeout(POLL) {
                     Ok(Cmd::Refresh) => {
+                        let _guard = BusyGuard::enter(&busy_worker);
                         st.file_retries.clear();
                         st.reset_watch();
                         st.sync(false);
                     }
                     Ok(Cmd::SetLogs(p)) => {
+                        let _guard = BusyGuard::enter(&busy_worker);
                         st.logs = Some(p);
                         st.file_retries.clear();
                         st.reset_watch();
                         st.sync(false);
                     }
-                    Ok(Cmd::Reset) => st.reset(),
+                    Ok(Cmd::Reset) => {
+                        let _guard = BusyGuard::enter(&busy_worker);
+                        st.reset();
+                    }
                     Err(RecvTimeoutError::Timeout) => {
-                        if watch {
-                            st.tick()
+                        if watch && !stop_worker.load(Ordering::Acquire) {
+                            let _guard = BusyGuard::enter(&busy_worker);
+                            st.tick();
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -214,7 +291,13 @@ pub fn spawn(ctx: egui::Context, data: &Path, logs: Option<PathBuf>, watch: bool
             }
         })
         .expect("start import thread");
-    Worker { tx, rx }
+    Worker {
+        tx: Some(tx),
+        rx,
+        busy,
+        stop,
+        handle: Some(handle),
+    }
 }
 
 fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {

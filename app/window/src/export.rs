@@ -1036,7 +1036,8 @@ mod tests {
         assert_eq!(toast.duration, 8.0);
         assert!(toast.text.starts_with("Exported "));
         assert!(toast.text.contains(".zip ("));
-        assert!(toast.text.ends_with(" KB)"));
+        assert!(toast.text.contains(" KB)"));
+        assert!(toast.text.contains("raw combat logs"));
         assert!(toast.reveal_path.as_ref().is_some_and(|p| p.is_file()));
         assert!(
             items

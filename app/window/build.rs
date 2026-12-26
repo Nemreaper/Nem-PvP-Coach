@@ -6,6 +6,7 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/AppIcon.ico");
+        res.set("CompanyName", "Nemreaper");
         res.set("ProductName", "Nem PvP Coach");
         res.set("FileDescription", "Nem PvP Coach");
         res.compile()

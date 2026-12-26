@@ -235,6 +235,7 @@ fn a_finished_listed_match_is_shown() {
 }
 
 #[test]
+#[ignore = "requires local host logs; run manually with --ignored"]
 fn real_17_matches_trends_and_round_strip_render_cleanly() {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
         return;
@@ -799,6 +800,1557 @@ fn r27_review_verdict_strip_renders_fair_and_not_fair_controls() {
     assert!(
         txt.contains("Not fair"),
         "Review verdict strip must show Not fair control: {txt}"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_trends_and_round_strip_render_cleanly() {
+    let dir = std::env::temp_dir().join(format!("mc-syn-trends-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs_dir),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    let own = engine::Spec {
+        id: 254,
+        class: "Hunter".into(),
+        name: "Marksmanship".into(),
+    };
+    let mage = engine::Spec {
+        id: 64,
+        class: "Mage".into(),
+        name: "Frost".into(),
+    };
+    let mk_round = |idx: usize, res: Outcome| engine::Round {
+        id: format!("syn-shuf-r{idx}"),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "Shuffle".into(),
+        map: "Mugambala".into(),
+        duration_ms: 95_000,
+        active_ms: 90_000,
+        complete: true,
+        has_end: idx == 5,
+        result: res,
+        own: own.clone(),
+        enemies: vec![mage.clone()],
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        kicks: vec![engine::Kick {
+            at_ms: 15_000,
+            spell: "Counter Shot".into(),
+            landed: true,
+            reason: "Interrupted Polymorph.".into(),
+            outcome: Some(engine::KickOutcome::Interrupted {
+                spell: "Polymorph".into(),
+            }),
+            ..Default::default()
+        }],
+        cooldowns: vec![engine::Cooldown {
+            id: 213691,
+            spell: "Scatter Shot".into(),
+            category: "control".into(),
+            ready_unused_ms: Some(45_000),
+            cd_ms: 30_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rounds = vec![
+        mk_round(0, Outcome::Loss),
+        mk_round(1, Outcome::Loss),
+        mk_round(2, Outcome::Win),
+        mk_round(3, Outcome::Win),
+        mk_round(4, Outcome::Win),
+        mk_round(5, Outcome::Win),
+    ];
+    app.report.matches = vec![
+        Match {
+            id: "syn-shuf-1".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "Shuffle".into(),
+            map: "Mugambala".into(),
+            own: own.clone(),
+            complete: true,
+            result: Outcome::Win,
+            rounds,
+            ..Default::default()
+        }
+        .into(),
+    ];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+
+    let size = egui::vec2(1440.0, 900.0);
+    app.page = Page::Matches;
+    frame(&mut app, &ctx, size);
+    let matches_txt = frame(&mut app, &ctx, size);
+    for seg in ["R1 L", "R2 L", "R3 W", "R4 W", "R5 W", "R6 W"] {
+        assert!(matches_txt.contains(seg), "missing {seg}: {matches_txt}");
+    }
+
+    app.page = Page::Trends;
+    frame(&mut app, &ctx, size);
+    let trends_txt = frame(&mut app, &ctx, size);
+    for expected in [
+        "TOUGHEST MATCHUP",
+        "Frost Mage",
+        "FIX ONE THING",
+        "MISTAKE TREND",
+        "PREVENTABLE & FIRST DEATHS",
+        "COUNTER SHOT DISCIPLINE",
+        "CONTROL & TRINKET TEMPO",
+    ] {
+        assert!(
+            trends_txt.contains(expected),
+            "missing {expected}: {trends_txt}"
+        );
+    }
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t03_g1_d2_dismissing_last_active_lower_ranked_save_keeps_verdict_strip_anchored() {
+    let dir = std::env::temp_dir().join(format!("mc-t03-g1d2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs_dir),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+    let owner = engine::Participant {
+        side: engine::Side::Owner,
+        slot: 1,
+        spec: engine::Spec {
+            id: 70,
+            class: "Paladin".into(),
+            name: "Retribution".into(),
+        },
+    };
+    let fact_top = "Divine Shield was estimated ready for you when you died after Chaos Bolt.";
+    let fact_low =
+        "Shield of Vengeance was estimated ready for you when you died after Chaos Bolt.";
+    let round = engine::Round {
+        id: "r-g1d2".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        duration_ms: 90_000,
+        active_ms: 85_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Loss,
+        own: owner.spec.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        death_findings: vec![
+            engine::DeathFinding {
+                rule: engine::DeathRule::D1,
+                actor: owner.clone(),
+                victim: owner.clone(),
+                spell_id: 642,
+                spell: "Divine Shield".into(),
+                lethal_source: "Chaos Bolt".into(),
+                distance_yd: None,
+                finding: engine::Finding {
+                    round: 1,
+                    at_ms: 50_000,
+                    fact: fact_top.into(),
+                    confidence: "Medium".into(),
+                    tip: "Divine Shield was estimated ready before Chaos Bolt -> press earlier."
+                        .into(),
+                    ..Default::default()
+                },
+            },
+            engine::DeathFinding {
+                rule: engine::DeathRule::D2,
+                actor: owner.clone(),
+                victim: owner.clone(),
+                spell_id: 184662,
+                spell: "Shield of Vengeance".into(),
+                lethal_source: "Chaos Bolt".into(),
+                distance_yd: None,
+                finding: engine::Finding {
+                    round: 1,
+                    at_ms: 50_000,
+                    fact: fact_low.into(),
+                    confidence: "Low".into(),
+                    tip: "Shield of Vengeance was estimated ready before Chaos Bolt -> press earlier."
+                        .into(),
+                    ..Default::default()
+                },
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Legacy partial dismissal: top-ranked Divine Shield was ALREADY individually dismissed in v6.
+    app.calibration
+        .toggle(
+            &dir,
+            &round.id,
+            50_000,
+            "death.d1",
+            fact_top,
+            crate::paths::CalibrationVerdict::NotFair,
+        )
+        .unwrap();
+    app.bump_filter_gen();
+
+    app.report.matches = vec![
+        Match {
+            id: "m-g1d2".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            own: owner.spec,
+            complete: true,
+            result: Outcome::Loss,
+            rounds: vec![round.clone()],
+            ..Default::default()
+        }
+        .into(),
+    ];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+    app.open(0);
+
+    // Before dismissing B: active list shows only lower-ranked Shield of Vengeance.
+    let before = app.cached_mistakes_with_dismissed(&round);
+    assert_eq!(before.len(), 1);
+    assert!(!before[0].dismissed);
+    assert_eq!(before[0].text, fact_low);
+
+    // Dismiss the last active lower-ranked save B via `toggle_calibration`.
+    let b = before[0].clone();
+    app.toggle_calibration(
+        &round.id,
+        &b,
+        crate::paths::CalibrationVerdict::NotFair,
+        1.0,
+    );
+
+    // After dismissing B: group re-projects top-ranked Divine Shield as dismissed (`member_keys` holds both).
+    let after = app.cached_mistakes_with_dismissed(&round);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].dismissed);
+    assert_eq!(after[0].text, fact_top);
+    assert!(
+        after[0]
+            .member_keys
+            .iter()
+            .any(|(r, f)| r == "death.d2" && f == fact_low)
+    );
+
+    // G1-D2: Review renders the anchored verdict strip attached to projected dismissed row A!
+    let txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        txt.contains("Dismissed locally — click Not fair again to restore"),
+        "G1-D2: anchored verdict strip must stay attached after group re-projects top-ranked save: {txt}"
+    );
+    assert!(
+        txt.contains(fact_top),
+        "G1-D2: anchored strip must display projected top-ranked save text: {txt}"
+    );
+    assert!(
+        !txt.contains("No mistake at this second."),
+        "G1-D2: verdict strip must not detach: {txt}"
+    );
+
+    // Clicking Not fair again on the projected dismissed row restores BOTH saves in one click (G1-D1 + G1-D2).
+    let projected_a = after[0].clone();
+    app.toggle_calibration(
+        &round.id,
+        &projected_a,
+        crate::paths::CalibrationVerdict::NotFair,
+        2.0,
+    );
+    assert!(app.calibration.entries.is_empty());
+    let restored_txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(restored_txt.contains("also estimated ready: Shield of Vengeance"));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t03_review_sorting_filtering_confidence_dismissal_cooldowns_and_caches() {
+    let dir = std::env::temp_dir().join(format!("mc-t03-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs_dir),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+
+    let own = engine::Spec {
+        id: 254,
+        class: "Hunter".into(),
+        name: "Marksmanship".into(),
+    };
+    let owner = engine::Participant {
+        side: engine::Side::Owner,
+        slot: 1,
+        spec: own.clone(),
+    };
+    let r = engine::Round {
+        id: "r-t03-main".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        duration_ms: 95_000,
+        active_ms: 90_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Loss,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        cooldowns: vec![
+            engine::Cooldown {
+                id: 109248,
+                spell: "Binding Shot".into(),
+                category: "control".into(),
+                uses: 1,
+                cd_ms: 45_000,
+                longest_unused_ms: 90_000,
+                ready_unused_ms: Some(90_000),
+                ..Default::default()
+            },
+            engine::Cooldown {
+                id: 213691,
+                spell: "Scatter Shot".into(),
+                category: "control".into(),
+                uses: 0,
+                cd_ms: 30_000,
+                longest_unused_ms: 70_000,
+                ready_unused_ms: Some(70_000),
+                ..Default::default()
+            },
+        ],
+        all_findings: vec![engine::Finding {
+            round: 1,
+            at_ms: 10_000,
+            fact: "No Scatter Shot cast was logged in 90 s of combat.".into(),
+            confidence: "High".into(),
+            tip: "Scatter Shot was estimated ready -> press earlier.".into(),
+            kind: Some(engine::FindingKind::UnusedCooldown {
+                spell_id: 213691,
+                spell: "Scatter Shot".into(),
+                seconds: 90,
+            }),
+        }],
+        slips: vec![
+            engine::Slip {
+                rule: "ctl.empty".into(),
+                at_ms: 15_000,
+                impact: engine::MistakeImpact::Opportunity,
+                confidence: "Low".into(),
+                spell_id: 213691,
+                target: None,
+                fact: "Scatter Shot on Frost Mage logged no control aura or miss event.".into(),
+                tip: "Check for blink or line of sight.".into(),
+            },
+            engine::Slip {
+                rule: "ctl.walled".into(),
+                at_ms: 30_000,
+                impact: engine::MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 19577,
+                target: None,
+                fact: "Intimidation did nothing. Frost Mage had already taken two stuns.".into(),
+                tip: "Wait for stun reset.".into(),
+            },
+        ],
+        death_findings: vec![engine::DeathFinding {
+            rule: engine::DeathRule::D1,
+            actor: owner.clone(),
+            victim: owner,
+            spell_id: 186265,
+            spell: "Aspect of the Turtle".into(),
+            lethal_source: "Chaos Bolt".into(),
+            distance_yd: None,
+            finding: engine::Finding {
+                round: 1,
+                at_ms: 85_000,
+                fact: "Aspect of the Turtle was estimated ready for you when you died after Chaos Bolt."
+                    .into(),
+                confidence: "Medium".into(),
+                tip: "Aspect of the Turtle was estimated ready -> press earlier.".into(),
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    };
+    app.report.matches = vec![
+        Match {
+            id: "m-t03-main".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            own,
+            complete: true,
+            result: Outcome::Loss,
+            rounds: vec![r.clone()],
+            ..Default::default()
+        }
+        .into(),
+    ];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+    app.open(0);
+
+    // 1. Impact-first sorting: Critical (85s) -> High (30s) -> Opportunity (10s) -> Opportunity (15s).
+    let sorted = app.cached_mistakes_with_dismissed(&r);
+    assert_eq!(sorted.len(), 4);
+    assert_eq!(sorted[0].impact, crate::model::Impact::Critical);
+    assert_eq!(sorted[1].impact, crate::model::Impact::High);
+    assert_eq!(sorted[2].impact, crate::model::Impact::Opportunity);
+    assert_eq!(sorted[2].at_ms, 10_000);
+    assert_eq!(sorted[3].impact, crate::model::Impact::Opportunity);
+    assert_eq!(sorted[3].at_ms, 15_000);
+
+    // 2. Render Review with `All`: LOW CONFIDENCE badge renders for ctl.empty.
+    let txt_all = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        txt_all.contains("LOW CONFIDENCE"),
+        "missing LOW CONFIDENCE: {txt_all}"
+    );
+
+    // 3. Switch to `Critical + High`: hides 2 Opportunity mistakes with Show all reset cue.
+    app.set_review_impact_filter(crate::paths::ImpactFilter::CriticalHigh);
+    let txt_hi = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        txt_hi.contains("Showing Critical + High (2 Opportunity hidden"),
+        "expected hidden Opportunity notice: {txt_hi}"
+    );
+    assert!(txt_hi.contains("Show all"));
+    app.set_review_impact_filter(crate::paths::ImpactFilter::All);
+
+    // 4. Cache invalidation (`filter_gen`) across Matches, Review, and Trends on dismissal + muting.
+    let m_cache_1 = app.ensure_matches_cache();
+    let t_cache_1 = app.ensure_trends_cache(1_800_000_000_000);
+    assert_eq!(t_cache_1.insights.trend.total_mistakes, 4);
+
+    // Dismiss the High-impact ctl.walled mistake.
+    let walled = sorted[1].clone();
+    app.toggle_calibration(
+        &r.id,
+        &walled,
+        crate::paths::CalibrationVerdict::NotFair,
+        1.0,
+    );
+    let m_cache_2 = app.ensure_matches_cache();
+    let t_cache_2 = app.ensure_trends_cache(1_800_000_000_000);
+    assert!(m_cache_2.recomputes > m_cache_1.recomputes);
+    assert!(t_cache_2.recomputes > t_cache_1.recomputes);
+    assert_eq!(t_cache_2.insights.trend.total_mistakes, 3);
+
+    // Show dismissed (1) chip renders; turning show_dismissed ON renders card's DISMISSED badge
+    // distinctly from the verdict strip (F4d: focus an active card so strip has no DISMISSED text).
+    let txt_dis_off = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(txt_dis_off.contains("Show dismissed (1)"));
+    assert!(txt_dis_off.contains("Dismissed locally — click Not fair again to restore"));
+    app.pick_finding(0, &sorted[0], 1.5);
+    app.show_dismissed = true;
+    let txt_dis_on = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        !txt_dis_on.contains("Dismissed locally"),
+        "verdict strip must show active card, not dismissed banner: {txt_dis_on}"
+    );
+    assert!(
+        txt_dis_on.lines().any(|l| l.trim() == "DISMISSED"),
+        "card DISMISSED pill must render distinctly from verdict strip: {txt_dis_on}"
+    );
+    app.show_dismissed = false;
+
+    // 5. F4(e): Cooldowns tab UI-level check: when `cd.unused` is active, flagged Scatter Shot
+    // (70s unused) sorts ABOVE unflagged Binding Shot (90s unused); muting `cd.unused` clears
+    // the highlight and re-sorts Binding Shot above Scatter Shot on screen!
+    app.tab = crate::app::ReviewTab::Cooldowns;
+    let cd_before = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    let pos_scatter_before = cd_before
+        .find("Scatter Shot")
+        .expect("Scatter Shot visible in Cooldowns tab");
+    let pos_binding_before = cd_before
+        .find("Binding Shot")
+        .expect("Binding Shot visible in Cooldowns tab");
+    assert!(
+        pos_scatter_before < pos_binding_before,
+        "flagged cd.unused Scatter Shot must sort before higher-unused Binding Shot:\n{cd_before}"
+    );
+    app.toggle_muted_rule("cd.unused");
+    let cd_after = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    let pos_scatter_after = cd_after
+        .find("Scatter Shot")
+        .expect("Scatter Shot visible in Cooldowns tab after mute");
+    let pos_binding_after = cd_after
+        .find("Binding Shot")
+        .expect("Binding Shot visible in Cooldowns tab after mute");
+    assert!(
+        pos_binding_after < pos_scatter_after,
+        "muting cd.unused must clear Cooldowns highlight so Binding Shot (90s) sorts above Scatter Shot (70s):\n{cd_after}"
+    );
+
+    // 6. F4(f): `--finding N` (`args.focus`) indexes into the Impact-sorted active list.
+    // Raw unsorted order has [Critical 85s, Opportunity 10s, Opportunity 15s, High 30s];
+    // Impact-sorted order has [Critical 85s, High 30s, Opportunity 10s, Opportunity 15s].
+    // Index 2 distinguishes sorted (30s High) from unsorted (10s Opportunity)!
+    app.reset_muted_rules();
+    // Restore walled so all 4 mistakes are active.
+    app.toggle_calibration(
+        &r.id,
+        &walled,
+        crate::paths::CalibrationVerdict::NotFair,
+        2.0,
+    );
+    app.pending_args = Some(crate::Args {
+        focus: Some(2),
+        ..Default::default()
+    });
+    app.apply_args();
+    assert_eq!(
+        app.focus.as_ref().map(|f| f.at_ms),
+        Some(30_000),
+        "--focus 2 must select the 2nd Impact-sorted mistake (High at 30s, not raw index 2 at 10s)"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t03_review_six_empty_states_mixed_precedence_and_matches_bg_badge() {
+    let dir = std::env::temp_dir().join(format!("mc-t03-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs_dir),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    let own = engine::Spec {
+        id: 254,
+        class: "Hunter".into(),
+        name: "Marksmanship".into(),
+    };
+    let mk_m = |id: &str, r: engine::Round| {
+        Match {
+            id: id.into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: r.bracket.clone(),
+            map: "Nagrand Arena".into(),
+            own: own.clone(),
+            complete: true,
+            result: Outcome::Win,
+            rounds: vec![r],
+            ..Default::default()
+        }
+        .into()
+    };
+    let base_round = |id: &str, bracket: &str, build: &str| engine::Round {
+        id: id.into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: bracket.into(),
+        map: "Nagrand Arena".into(),
+        duration_ms: 90_000,
+        active_ms: 85_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Win,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: build.into(),
+            ..Default::default()
+        },
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        ..Default::default()
+    };
+
+    // Match 0: BG Blitz round (Priority 1 + Matches "Auto-log only" badge)
+    let r_bg = base_round("r-bg", "Blitz", engine::VERIFIED_BUILDS[0]);
+    // Match 1: Unverified build (Priority 2)
+    let r_unv = base_round("r-unv", "3v3", "12.9.9");
+    // Match 2: Mixed state (1 dismissed High + 1 Opportunity filtered by Critical+High -> Priority 3 + Show dismissed (1), A2!)
+    let mut r_mix = base_round("r-mix", "3v3", engine::VERIFIED_BUILDS[0]);
+    let walled_fact = "Intimidation did nothing. Frost Mage had already taken two stuns.";
+    r_mix.slips = vec![
+        engine::Slip {
+            rule: "ctl.walled".into(),
+            at_ms: 20_000,
+            impact: engine::MistakeImpact::High,
+            confidence: "High".into(),
+            spell_id: 19577,
+            target: None,
+            fact: walled_fact.into(),
+            tip: "Wait for stun reset.".into(),
+        },
+        engine::Slip {
+            rule: "ctl.empty".into(),
+            at_ms: 35_000,
+            impact: engine::MistakeImpact::Opportunity,
+            confidence: "Low".into(),
+            spell_id: 213691,
+            target: None,
+            fact: "Scatter Shot logged no aura.".into(),
+            tip: "Check blink or LoS.".into(),
+        },
+    ];
+    // Match 3: Clean verified Arena round (Priority 6)
+    let r_clean = base_round("r-clean", "3v3", engine::VERIFIED_BUILDS[0]);
+
+    app.report.matches = vec![
+        mk_m("m-bg", r_bg),
+        mk_m("m-unv", r_unv),
+        mk_m("m-mix", r_mix.clone()),
+        mk_m("m-clean", r_clean),
+    ];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+
+    // Matches view shows "Auto-log only" for BG match.
+    app.page = Page::Matches;
+    let m_txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        m_txt.contains("Auto-log only"),
+        "BG row must say Auto-log only: {m_txt}"
+    );
+
+    // Priority 1: BG round empty state.
+    app.open(0);
+    let t1 = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(t1.contains(
+        "Battleground auto-log only. Arena coaching rules do not run on Battleground rounds."
+    ));
+
+    // Priority 2: Unverified build empty state.
+    app.open(1);
+    let t2 = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        t2.contains(
+            "Analysis unavailable for build 12.9.9. Coaching pauses until this patch's spell tables are verified"
+        ),
+        "unexpected unverified build text: {t2}"
+    );
+
+    // Priority 3 (A2 mixed precedence): 1 dismissed + 1 Opportunity filtered under Critical+High.
+    app.open(2);
+    app.calibration
+        .toggle(
+            &dir,
+            &r_mix.id,
+            20_000,
+            "ctl.walled",
+            walled_fact,
+            crate::paths::CalibrationVerdict::NotFair,
+        )
+        .unwrap();
+    app.bump_filter_gen();
+    app.set_review_impact_filter(crate::paths::ImpactFilter::CriticalHigh);
+    let t3 = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        t3.contains("No Critical or High mistakes (1 Opportunity hidden"),
+        "A2: mixed state must render Priority 3 impact-filter notice: {t3}"
+    );
+    assert!(
+        t3.contains("Show dismissed (1)"),
+        "A2: Show dismissed (1) chip must stay visible in header: {t3}"
+    );
+    assert!(!t3.contains("Clean round"));
+
+    // Priority 4: All unmuted mistakes dismissed (mute ctl.empty so only dismissed ctl.walled remains, filter = All).
+    app.set_review_impact_filter(crate::paths::ImpactFilter::All);
+    app.toggle_muted_rule("ctl.empty");
+    let t4 = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(t4.contains("All mistakes in this round are dismissed (1 dismissed"));
+
+    // Priority 5: Muted-only (mute ctl.walled too so 0 unmuted while raw > 0).
+    app.toggle_muted_rule("ctl.walled");
+    let t5 = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(t5.contains("No mistakes shown with your current Coaching rules settings."));
+
+    // Priority 6: Clean verified Arena round.
+    app.reset_muted_rules();
+    app.open(3);
+    let t6 = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(t6.contains("Clean round. No mistakes flagged."));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t04_locked_a3_copy_mistakes_vocabulary_dynamic_verified_builds_and_export_privacy() {
+    let dir = std::env::temp_dir().join(format!("mc-t04-a3-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs_dir = dir.join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs_dir),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    let own = engine::Spec {
+        id: 254,
+        class: "Hunter".into(),
+        name: "Marksmanship".into(),
+    };
+    let mk_slip = |at_ms, rule: &str, fact: &str| engine::Slip {
+        rule: rule.into(),
+        at_ms,
+        impact: engine::MistakeImpact::High,
+        confidence: "High".into(),
+        spell_id: 19577,
+        target: None,
+        fact: fact.into(),
+        tip: "Wait for stun DR reset -> track enemy stuns.".into(),
+    };
+
+    // 1. Matches badges: "No mistakes" (partial clean shuffle), "1 mistake", "2 mistakes".
+    let partial_shuffle = Match {
+        id: "m-partial".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "Shuffle".into(),
+        map: "Mugambala".into(),
+        own: own.clone(),
+        complete: false,
+        result: Outcome::Win,
+        rounds: vec![engine::Round {
+            id: "r-partial".into(),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: "Shuffle".into(),
+            map: "Mugambala".into(),
+            duration_ms: 60_000,
+            complete: true,
+            result: Outcome::Win,
+            own: own.clone(),
+            replay: engine::Replay {
+                build: engine::VERIFIED_BUILDS[0].into(),
+                ..Default::default()
+            },
+            rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let one_mistake = Match {
+        id: "m-one".into(),
+        date: "12/14/2026 12:10:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        own: own.clone(),
+        complete: true,
+        result: Outcome::Loss,
+        rounds: vec![engine::Round {
+            id: "r-one".into(),
+            date: "12/14/2026 12:10:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            duration_ms: 80_000,
+            complete: true,
+            result: Outcome::Loss,
+            own: own.clone(),
+            replay: engine::Replay {
+                build: engine::VERIFIED_BUILDS[0].into(),
+                ..Default::default()
+            },
+            rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+            slips: vec![mk_slip(20_000, "ctl.walled", "Intimidation walled.")],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let two_mistakes = Match {
+        id: "m-two".into(),
+        date: "12/14/2026 12:20:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Dalaran Sewers".into(),
+        own: own.clone(),
+        complete: true,
+        result: Outcome::Loss,
+        rounds: vec![engine::Round {
+            id: "r-two".into(),
+            date: "12/14/2026 12:20:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Dalaran Sewers".into(),
+            duration_ms: 80_000,
+            complete: true,
+            result: Outcome::Loss,
+            own: own.clone(),
+            replay: engine::Replay {
+                build: engine::VERIFIED_BUILDS[0].into(),
+                ..Default::default()
+            },
+            rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+            slips: vec![
+                mk_slip(20_000, "ctl.walled", "Intimidation walled 1."),
+                mk_slip(40_000, "ctl.walled", "Intimidation walled 2."),
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // Unverified build round for Trends dynamic VERIFIED_BUILDS copy check.
+    let unverified = Match {
+        id: "m-unv".into(),
+        date: "12/14/2026 12:30:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        own,
+        complete: true,
+        result: Outcome::Loss,
+        rounds: vec![engine::Round {
+            id: "r-unv".into(),
+            date: "12/14/2026 12:30:00.000-8".into(),
+            bracket: "3v3".into(),
+            map: "Nagrand Arena".into(),
+            duration_ms: 80_000,
+            complete: true,
+            result: Outcome::Loss,
+            replay: engine::Replay {
+                build: "12.9.9".into(),
+                ..Default::default()
+            },
+            rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    app.report.matches = vec![
+        partial_shuffle.into(),
+        one_mistake.into(),
+        two_mistakes.into(),
+        unverified.into(),
+    ];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+
+    app.page = Page::Matches;
+    let m_txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(
+        m_txt.contains("No mistakes"),
+        "expected No mistakes: {m_txt}"
+    );
+    assert!(m_txt.contains("1 mistake"), "expected 1 mistake: {m_txt}");
+    assert!(m_txt.contains("2 mistakes"), "expected 2 mistakes: {m_txt}");
+    assert!(!m_txt.contains("No findings"));
+    assert!(!m_txt.contains("1 finding"));
+    assert!(!m_txt.contains("2 findings"));
+
+    // 2. Review footer uses "Click a mistake or marker" (no stray "finding").
+    app.open(1);
+    let r_txt = frame(&mut app, &ctx, egui::vec2(1440.0, 900.0));
+    assert!(r_txt.contains("Click a mistake or marker"));
+    assert!(!r_txt.contains("Click a finding or marker"));
+
+    // 3. Trends dynamic VERIFIED_BUILDS copy & zero hardcoded "12.1.7" in trends_view.rs source.
+    let trends_src = include_str!("../trends_view.rs");
+    assert!(
+        !trends_src.contains("12.1.7"),
+        "trends_view.rs must not hardcode 12.1.7 anywhere"
+    );
+    assert!(
+        !trends_src.contains("SAME SLIP"),
+        "trends_view.rs must use SAME MISTAKE, not SAME SLIP"
+    );
+
+    // 4. Export success toast carries raw-log privacy warning.
+    app.exports
+        .tx
+        .send(crate::export::ExportOutcome::Exported {
+            match_id: "m-one".into(),
+            path: dir.join("match.zip"),
+            file_name: "match.zip".into(),
+            size_bytes: 2048,
+        })
+        .unwrap();
+    let toast = app
+        .exports
+        .poll(&app.report.matches, 1.0)
+        .expect("export toast expected");
+    assert!(
+        toast.text.contains("raw combat logs") && toast.text.contains("private tickets"),
+        "export success toast must warn about raw combat logs & private tickets: {}",
+        toast.text
+    );
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Render one frame and return both flattened text and `(text, bounding_rect)` for every text shape.
+fn frame_with_text_rects(
+    app: &mut App,
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+) -> (String, Vec<(String, egui::Rect)>) {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+        events,
+        ..Default::default()
+    };
+    let mut host = eframe::Frame::_new_kittest();
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut host));
+    out.textures_delta.clear();
+    fn walk(shape: &egui::Shape, text: &mut String, rects: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let s = t.galley.text().to_string();
+                let r = t
+                    .galley
+                    .rows
+                    .iter()
+                    .find(|row| !row.glyphs.is_empty())
+                    .map(|row| row.rect().translate(t.pos.to_vec2()))
+                    .unwrap_or_else(|| egui::Rect::from_min_size(t.pos, t.galley.size()));
+                text.push_str(&s);
+                text.push('\n');
+                rects.push((s, r));
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, rects)),
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    let mut rects = Vec::new();
+    out.shapes
+        .iter()
+        .for_each(|s| walk(&s.shape, &mut text, &mut rects));
+    (text, rects)
+}
+
+/// Simulate a primary mouse click at `pos` over egui frames (hover, press, release) and return final text.
+fn click_at(app: &mut App, ctx: &egui::Context, size: egui::Vec2, pos: egui::Pos2) -> String {
+    let _ = frame_with_text_rects(app, ctx, size, vec![egui::Event::PointerMoved(pos)]);
+    let _ = frame_with_text_rects(
+        app,
+        ctx,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = frame_with_text_rects(
+        app,
+        ctx,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    frame(app, ctx, size)
+}
+
+#[test]
+fn f2_show_dismissed_under_critical_high_reveals_dismissed_opportunity_row() {
+    use crate::paths::{CalibrationVerdict, ImpactFilter};
+    use engine::{Match, MistakeImpact, Outcome, Slip, Spec};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nem-f2-show-dismissed-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    wait_db(&mut app);
+
+    let own = Spec {
+        id: 70,
+        class: "Paladin".into(),
+        name: "Retribution".into(),
+    };
+    let opp_fact = "Empty CC landed on an off-target without follow-up.";
+    let r = engine::Round {
+        id: "r-f2".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        duration_ms: 90_000,
+        active_ms: 90_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Loss,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        slips: vec![Slip {
+            at_ms: 25_000,
+            rule: "ctl.empty".into(),
+            impact: MistakeImpact::Opportunity,
+            confidence: "Medium".into(),
+            spell_id: 853,
+            target: None,
+            fact: opp_fact.into(),
+            tip: "Hold crowd control for a go.".into(),
+        }],
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        ..Default::default()
+    };
+    let m = Match {
+        id: "m-f2".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        own,
+        complete: true,
+        result: Outcome::Loss,
+        rounds: vec![r.clone()],
+        ..Default::default()
+    };
+    app.report.matches = vec![m.into()];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+    app.open(0);
+
+    // Dismiss the single Opportunity mistake, clear focus, and enable Critical + High filter.
+    let initial = app.cached_mistakes_with_dismissed(&r);
+    assert_eq!(initial.len(), 1);
+    app.toggle_calibration("r-f2", &initial[0], CalibrationVerdict::NotFair, 1.0);
+    app.focus = None;
+    app.show_dismissed = false;
+    app.set_review_impact_filter(ImpactFilter::CriticalHigh);
+
+    let size = egui::vec2(1440.0, 900.0);
+    // Warm up one frame so egui's ScrollArea and horizontal_wrapped layout settle before clicking.
+    let _ = frame(&mut app, &ctx, size);
+    let (txt_before, rects_before) = frame_with_text_rects(&mut app, &ctx, size, Vec::new());
+    assert!(
+        txt_before.contains("All mistakes in this round are dismissed (1 dismissed"),
+        "expected dismissed empty state before clicking Show dismissed: {txt_before}"
+    );
+    assert!(
+        !txt_before.contains(opp_fact),
+        "dismissed Opportunity card must be hidden before clicking Show dismissed"
+    );
+
+    // Click the inline "Show dismissed" link — must turn show_dismissed ON AND reset impact filter to All.
+    let link_rect = rects_before
+        .iter()
+        .find(|(s, _)| s.trim() == "Show dismissed")
+        .map(|(_, r)| *r)
+        .expect("inline 'Show dismissed' link must be rendered");
+    let txt_after = click_at(&mut app, &ctx, size, link_rect.center());
+    assert!(
+        app.show_dismissed,
+        "show_dismissed must be true after click at {:?} (link_rect={:?}, all_show={:?})",
+        link_rect.center(),
+        link_rect,
+        rects_before
+            .iter()
+            .filter(|(s, _)| s.contains("Show"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        app.review_impact_filter,
+        ImpactFilter::All,
+        "impact filter must reset to All so dismissed Opportunity row becomes visible"
+    );
+    assert!(
+        txt_after.contains(opp_fact),
+        "dismissed Opportunity card text must now be visible: {txt_after}"
+    );
+    assert!(
+        txt_after.lines().any(|l| l.trim() == "DISMISSED"),
+        "DISMISSED card badge must be visible: {txt_after}"
+    );
+
+    // Secondary path: if user switches back to Critical + High while Show dismissed is ON,
+    // surface the dedicated dismissed-Opportunity hidden message + clickable Show all link.
+    app.set_review_impact_filter(ImpactFilter::CriticalHigh);
+    let _ = frame(&mut app, &ctx, size);
+    let (txt_hidden, rects_hidden) = frame_with_text_rects(&mut app, &ctx, size, Vec::new());
+    assert!(
+        txt_hidden.contains("No Critical or High mistakes (1 dismissed Opportunity hidden"),
+        "expected dismissed Opportunity hidden empty state: {txt_hidden}"
+    );
+    assert!(
+        !txt_hidden.contains("All mistakes in this round are dismissed"),
+        "must not show dead Show dismissed empty state when show_dismissed is already ON"
+    );
+    let show_all_rect = rects_hidden
+        .iter()
+        .find(|(s, _)| s.trim() == "Show all")
+        .map(|(_, r)| *r)
+        .expect("'Show all' link must be rendered");
+    let txt_restored = click_at(&mut app, &ctx, size, show_all_rect.center());
+    assert_eq!(app.review_impact_filter, ImpactFilter::All);
+    assert!(txt_restored.contains(opp_fact));
+
+    // Also verify clicking the header "Show dismissed (1)" chip while Critical + High is active.
+    app.show_dismissed = false;
+    app.set_review_impact_filter(ImpactFilter::CriticalHigh);
+    let _ = frame(&mut app, &ctx, size);
+    let (_, rects_chip) = frame_with_text_rects(&mut app, &ctx, size, Vec::new());
+    let chip_rect = rects_chip
+        .iter()
+        .find(|(s, _)| s.trim() == "Show dismissed (1)")
+        .map(|(_, r)| *r)
+        .expect("header 'Show dismissed (1)' chip must be rendered");
+    let txt_chip = click_at(&mut app, &ctx, size, chip_rect.center());
+    assert!(app.show_dismissed);
+    assert_eq!(app.review_impact_filter, ImpactFilter::All);
+    assert!(txt_chip.contains(opp_fact));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f3_trends_cache_excludes_battleground_matches_from_records_and_charts() {
+    use engine::{Cooldown, Match, Outcome, Spec, TimeWindow};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nem-f3-trends-bg-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    wait_db(&mut app);
+
+    let own = Spec {
+        id: 70,
+        class: "Paladin".into(),
+        name: "Retribution".into(),
+    };
+    let make_match = |id: &str, bracket: &str, map: &str, result: Outcome, control_ms: u32| Match {
+        id: id.into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: bracket.into(),
+        map: map.into(),
+        own: own.clone(),
+        complete: true,
+        result,
+        rounds: vec![engine::Round {
+            id: format!("r-{id}"),
+            date: "12/14/2026 12:00:00.000-8".into(),
+            bracket: bracket.into(),
+            map: map.into(),
+            duration_ms: 90_000,
+            active_ms: 90_000,
+            control_ms,
+            complete: true,
+            has_end: true,
+            result,
+            own: own.clone(),
+            replay: engine::Replay {
+                build: engine::VERIFIED_BUILDS[0].into(),
+                ..Default::default()
+            },
+            cooldowns: vec![Cooldown {
+                id: 31884,
+                spell: "Avenging Wrath".into(),
+                category: "offense".into(),
+                cd_ms: 120_000,
+                uses: 0,
+                longest_unused_ms: 60_000,
+                ready_unused_ms: Some(60_000),
+                ..Default::default()
+            }],
+            rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    app.report.matches = vec![
+        make_match("m-arena", "3v3", "Nagrand Arena", Outcome::Win, 15_000).into(),
+        make_match(
+            "m-blitz",
+            "Battleground Blitz",
+            "Warsong Gulch",
+            Outcome::Loss,
+            40_000,
+        )
+        .into(),
+        make_match(
+            "m-rbg",
+            "Rated Battleground",
+            "Arathi Basin",
+            Outcome::Loss,
+            30_000,
+        )
+        .into(),
+    ];
+    app.report.records = engine::records(&app.report.matches);
+    // Explicitly enable all BG log modes to confirm Trends cache excludes BGs regardless of toggle.
+    app.logger.log_modes.bg_blitz = true;
+    app.logger.log_modes.rated_bg = true;
+    app.logger.log_modes.unrated_bg = true;
+    app.rec_spec = None;
+    app.rec_bracket = None;
+    app.rec_window = TimeWindow::All;
+    app.caches.bump_report();
+
+    let cache = app.ensure_trends_cache(0);
+    assert_eq!(
+        cache.filtered_indices,
+        vec![0],
+        "Trends cache must exclude BG matches from filtered_indices"
+    );
+    assert_eq!(
+        cache.records.overall.n, 1,
+        "BG matches must not count toward Trends records.overall.n"
+    );
+    assert_eq!(
+        cache.records.overall.wins, 1,
+        "BG losses must not dilute Trends records.overall.wins"
+    );
+    assert_eq!(
+        cache.unused_points.len(),
+        1,
+        "BG rounds must not enter Trends unused_points"
+    );
+    assert_eq!(cache.unused_points[0].0, 0);
+    assert_eq!(
+        cache.cc_points.len(),
+        1,
+        "BG rounds must not enter Trends cc_points"
+    );
+    assert_eq!(cache.cc_points[0].0, 0);
+    assert_eq!(
+        cache.insights.matches_count, 1,
+        "BG matches must not enter Trends insights.matches_count"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f4_t03_two_sibling_ui_dismiss_and_restore_safety() {
+    use crate::paths::CalibrationVerdict;
+    use engine::{Match, MistakeImpact, Outcome, Slip, Spec};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nem-f4-two-sibling-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    wait_db(&mut app);
+
+    let own = Spec {
+        id: 65,
+        class: "Paladin".into(),
+        name: "Holy".into(),
+    };
+    let fact_a = "Root sat on Ally Priest for 5.0 s while Cleanse was ready.";
+    let fact_b = "Root sat on Ally Warrior for 5.0 s while Cleanse was ready.";
+    let r = engine::Round {
+        id: "r-sib".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        duration_ms: 90_000,
+        active_ms: 90_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Loss,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        slips: vec![
+            Slip {
+                at_ms: 20_000,
+                rule: "clr.linger".into(),
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 4987,
+                target: None,
+                fact: fact_a.into(),
+                tip: "Cleanse roots off your healer.".into(),
+            },
+            Slip {
+                at_ms: 20_000,
+                rule: "clr.linger".into(),
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: 4987,
+                target: None,
+                fact: fact_b.into(),
+                tip: "Cleanse roots off your warrior.".into(),
+            },
+        ],
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        ..Default::default()
+    };
+    let m = Match {
+        id: "m-sib".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        own,
+        complete: true,
+        result: Outcome::Loss,
+        rounds: vec![r.clone()],
+        ..Default::default()
+    };
+    app.report.matches = vec![m.into()];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+    app.open(0);
+
+    let size = egui::vec2(1440.0, 900.0);
+    let txt_initial = frame(&mut app, &ctx, size);
+    assert!(txt_initial.contains(fact_a));
+    assert!(txt_initial.contains(fact_b));
+
+    let before = app.cached_mistakes_with_dismissed(&r);
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].triple_count, 2);
+    assert_eq!(before[1].triple_count, 2);
+    let sib_a = before
+        .iter()
+        .find(|x| x.text == fact_a)
+        .expect("sibling A")
+        .clone();
+
+    // Dismiss ONLY sibling A. Sibling B must stay active, and verdict strip must stay anchored to A.
+    app.toggle_calibration("r-sib", &sib_a, CalibrationVerdict::NotFair, 1.0);
+    let txt_dismissed = frame(&mut app, &ctx, size);
+    assert!(
+        txt_dismissed.contains(fact_b),
+        "undismissed sibling B must remain visible in active feed: {txt_dismissed}"
+    );
+    assert!(
+        txt_dismissed.contains("Show dismissed (1)"),
+        "expected Show dismissed (1) chip: {txt_dismissed}"
+    );
+    assert!(
+        txt_dismissed.contains("Dismissed locally"),
+        "anchored verdict strip must stay attached to dismissed sibling A: {txt_dismissed}"
+    );
+    let after_dismiss = app.cached_mistakes_with_dismissed(&r);
+    assert_eq!(after_dismiss.len(), 2);
+    let a_after = after_dismiss.iter().find(|x| x.text == fact_a).unwrap();
+    let b_after = after_dismiss.iter().find(|x| x.text == fact_b).unwrap();
+    assert!(a_after.dismissed, "sibling A must be dismissed");
+    assert!(!b_after.dismissed, "sibling B must remain undismissed");
+
+    // Second click on NotFair restores sibling A without touching sibling B.
+    app.toggle_calibration("r-sib", a_after, CalibrationVerdict::NotFair, 2.0);
+    assert!(
+        app.calibration.entries.is_empty(),
+        "restoring sibling A must clear its calibration entry"
+    );
+    let txt_restored = frame(&mut app, &ctx, size);
+    assert!(txt_restored.contains(fact_a));
+    assert!(txt_restored.contains(fact_b));
+    assert!(!txt_restored.contains("Show dismissed"));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f5_deaths_tab_excludes_defensive_cd_rules_when_no_death() {
+    use crate::app::ReviewTab;
+    use engine::{Cooldown, Finding, FindingKind, Match, Outcome, Spec};
+
+    let dir = std::env::temp_dir().join(format!(
+        "nem-f5-deaths-tab-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        logs: Some(logs),
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    wait_db(&mut app);
+
+    let own = Spec {
+        id: 70,
+        class: "Paladin".into(),
+        name: "Retribution".into(),
+    };
+    let r = engine::Round {
+        id: "r-f5".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        duration_ms: 90_000,
+        active_ms: 90_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Win,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        death: None,
+        cooldowns: vec![Cooldown {
+            id: 642,
+            spell: "Divine Shield".into(),
+            category: "defense".into(),
+            cd_ms: 210_000,
+            uses: 0,
+            longest_unused_ms: 85_000,
+            ready_unused_ms: Some(85_000),
+            ..Default::default()
+        }],
+        all_findings: vec![Finding {
+            round: 1,
+            at_ms: 10_000,
+            fact: "No Divine Shield cast was logged in 85 s of combat.".into(),
+            confidence: "High".into(),
+            tip: "Divine Shield was estimated ready -> press earlier.".into(),
+            kind: Some(FindingKind::UnusedCooldown {
+                spell_id: 642,
+                spell: "Divine Shield".into(),
+                seconds: 85,
+            }),
+        }],
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        ..Default::default()
+    };
+    let m = Match {
+        id: "m-f5".into(),
+        date: "12/14/2026 12:00:00.000-8".into(),
+        bracket: "3v3".into(),
+        map: "Nagrand Arena".into(),
+        own,
+        complete: true,
+        result: Outcome::Win,
+        rounds: vec![r],
+        ..Default::default()
+    };
+    app.report.matches = vec![m.into()];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+    app.open(0);
+
+    let size = egui::vec2(1440.0, 900.0);
+    fn feed_slice(full: &str) -> &str {
+        full.split("ROUND 1 TIMELINE")
+            .next()
+            .expect("review timeline header must render")
+    }
+    // Confirm the defensive cd.unused Survival mistake card appears in the Mistakes tab feed.
+    app.tab = ReviewTab::Mistakes;
+    let mistakes_txt = frame(&mut app, &ctx, size);
+    let mistakes_feed = feed_slice(&mistakes_txt);
+    assert!(
+        mistakes_feed.contains("Divine Shield"),
+        "expected defensive cd.unused Survival mistake card in Mistakes tab feed: {mistakes_feed}"
+    );
+
+    // Switch to Deaths tab: no death occurred, and cd.unused must NOT appear in the Deaths tab feed.
+    app.tab = ReviewTab::Deaths;
+    let deaths_txt = frame(&mut app, &ctx, size);
+    let deaths_feed = feed_slice(&deaths_txt);
+    assert!(
+        deaths_feed.contains("You did not die in this round."),
+        "expected no-death message in Deaths tab feed: {deaths_feed}"
+    );
+    assert!(
+        !deaths_feed.contains("Divine Shield"),
+        "defensive cd.unused must not appear in Deaths tab feed when player did not die: {deaths_feed}"
     );
 
     drop(app);

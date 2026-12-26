@@ -376,11 +376,82 @@ jobs:
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath
 
+      - name: Build Windows installer (Inno Setup)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          PLIST_VERSION: ${{ needs.meta.outputs.plist_version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          if (-not ($version -cmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$')) {
+            [Console]::Error.WriteLine("Invalid VERSION for installer: '$version'")
+            exit 1
+          }
+          $appVersion = $version -creplace '\Av', ''
+          $plistInput = if ($env:PLIST_VERSION) { $env:PLIST_VERSION } else { $version }
+          if (-not ($plistInput -cmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z._-]+)?$')) {
+            [Console]::Error.WriteLine("Invalid PLIST_VERSION input: '$plistInput'")
+            exit 1
+          }
+          $plistVersion = ($plistInput -creplace '\Av', '') -creplace '[-+].*$', ''
+          if (-not ($plistVersion -cmatch '^[0-9]+\.[0-9]+\.[0-9]+$')) {
+            [Console]::Error.WriteLine("Invalid PLIST_VERSION: '$plistVersion'")
+            exit 1
+          }
+          $appVerNumeric = "$plistVersion.0"
+
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $candidates = @(
+              (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            foreach ($candidate in $candidates) {
+              if ($candidate -and (Test-Path $candidate)) { return $candidate }
+            }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found; installing Inno Setup 6.7.1 via Chocolatey..."
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after lookup and Chocolatey install."
+          }
+
+          $absSourceDir = [System.IO.Path]::GetFullPath("dist/windows-stage")
+          $absOutputDir = [System.IO.Path]::GetFullPath("dist")
+          if (-not (Test-Path (Join-Path $absSourceDir "NemPvPCoach.exe"))) {
+            throw "Missing staged binary at $absSourceDir\NemPvPCoach.exe"
+          }
+
+          & $iscc "/DAppVersion=$appVersion" "/DAppVerNumeric=$appVerNumeric" "/DSourceDir=$absSourceDir" "/DOutputDir=$absOutputDir" "Installer/Nem-PvP-Coach.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $setupPath = "dist/Nem-PvP-Coach-$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setupPath) -or ((Get-Item $setupPath).Length -le 0)) {
+            throw "Expected installer output missing or empty: $setupPath"
+          }
+          Write-Host "Built Windows installer: $setupPath ($((Get-Item $setupPath).Length) bytes)"
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nem-pvp-coach-windows-x64
-          path: dist/Nem-PvP-Coach-*-windows-x64.zip
+          path: |
+            dist/Nem-PvP-Coach-*-windows-x64.zip
+            dist/Nem-PvP-Coach-*-windows-x64-setup.exe
           if-no-files-found: error
 
   release:
@@ -412,9 +483,10 @@ jobs:
           ls -la dist/
           MAC_ZIP="Nem-PvP-Coach-${TAG}-macos-universal.zip"
           WIN_ZIP="Nem-PvP-Coach-${TAG}-windows-x64.zip"
-          for asset in "${MAC_ZIP}" "${WIN_ZIP}"; do
+          WIN_EXE="Nem-PvP-Coach-${TAG}-windows-x64-setup.exe"
+          for asset in "${MAC_ZIP}" "${WIN_ZIP}" "${WIN_EXE}"; do
             if [[ ! -s "dist/${asset}" ]]; then
-              echo "Missing or empty release archive: dist/${asset}" >&2
+              echo "Missing or empty release asset: dist/${asset}" >&2
               exit 1
             fi
           done
@@ -422,18 +494,18 @@ jobs:
             cd dist
             rm -f SHA256SUMS.txt
             shopt -s nullglob
-            zips=( *.zip )
-            if [[ ${#zips[@]} -eq 0 ]]; then
-              echo "No release ZIPs found in dist/" >&2
+            assets=( *.zip *.exe )
+            if [[ ${#assets[@]} -ne 3 ]]; then
+              echo "Expected 3 release assets (.zip/.exe) in dist/, found ${#assets[@]}" >&2
               exit 1
             fi
-            mapfile -t sorted_zips < <(printf '%s\n' "${zips[@]}" | LC_ALL=C sort)
-            sha256sum "${sorted_zips[@]}" > SHA256SUMS.txt
+            mapfile -t sorted_assets < <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)
+            sha256sum "${sorted_assets[@]}" > SHA256SUMS.txt
             if [[ ! -s SHA256SUMS.txt ]]; then
               echo "Generated SHA256SUMS.txt is missing or empty" >&2
               exit 1
             fi
-            SUM_RE='^[0-9a-f]{64}  [^/]+\.zip$'
+            SUM_RE='^[0-9a-f]{64}  [^/]+\.(zip|exe)$'
             while IFS= read -r line; do
               if [[ ! "${line}" =~ ${SUM_RE} ]]; then
                 echo "Unexpected SHA256SUMS.txt line format: '${line}'" >&2
@@ -444,9 +516,9 @@ jobs:
           )
           cat dist/SHA256SUMS.txt
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.zip dist/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release upload "${TAG}" dist/*.zip dist/*.exe dist/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${TAG}" dist/*.zip dist/SHA256SUMS.txt \
+            gh release create "${TAG}" dist/*.zip dist/*.exe dist/SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nem PvP Coach ${TAG}" \
               --generate-notes

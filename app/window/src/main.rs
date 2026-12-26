@@ -12,6 +12,7 @@ mod matches_view;
 mod model;
 mod paths;
 mod review_view;
+mod self_update;
 mod settings_view;
 mod shell;
 mod storage;
@@ -116,6 +117,12 @@ fn main() -> eframe::Result {
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::write(&crash, format!("{info}\n"));
     }));
+    if !cfg!(test) && args.shot.is_none() {
+        self_update::spawn_startup_cleanup(updater::pvp_coach_self_update_config(
+            data.clone(),
+            args.data_dir.as_deref(),
+        ));
+    }
     let size = args.size.unwrap_or((1440.0, 900.0));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

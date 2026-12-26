@@ -27,8 +27,11 @@ Grab the latest release for your OS from [GitHub Releases](https://github.com/Ne
 
 | Platform | Download File | Install & Run |
 |---|---|---|
-| **Windows** (`x64`) | `Nem-PvP-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemPvPCoach.exe` (portable, no installer; fonts and spell catalogs are bundled) |
+| **Windows** (`x64` — Installer, recommended) | `Nem-PvP-Coach-vX.Y.Z-windows-x64-setup.exe` | Run the per-user installer (no admin prompt; adds a Start Menu shortcut and optional Desktop shortcut; works seamlessly with in-app updates) |
+| **Windows** (`x64` — Portable) | `Nem-PvP-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemPvPCoach.exe` (portable, no installer; fonts and spell catalogs are bundled) |
 | **macOS** (`Universal` — Apple Silicon & Intel) | `Nem-PvP-Coach-vX.Y.Z-macos-universal.zip` | Unzip and drag `Nem PvP Coach.app` into **Applications** |
+
+- **Uninstall (Windows installer):** Close Nem PvP Coach first, then remove it from Windows **Installed apps / Add or Remove Programs**. Your saved settings and match history in `%LOCALAPPDATA%\NemPvPCoach` are kept by default unless you opt in to delete them during uninstall. In-app updates swap `NemPvPCoach.exe` in place without changing the version number shown in Add or Remove Programs until `Setup.exe` is re-run (the app always displays its live version).
 
 > [!NOTE]
 > **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.
@@ -54,16 +57,17 @@ Everything runs locally with SQLite storage and zero external uploads. Keep your
 
 1. Launch Nem PvP Coach. It auto-detects your World of Warcraft folder (or click **Choose folder…** in **Settings → World of Warcraft logs**).
 2. On the **Auto-log PvP matches** card (or anytime in **Settings**), click **Install NemPvPLogger** to install the bundled combat-logging addon in one click — or choose **Skip, I already log PvP** if you already use your own combat logger.
-   - Pick which modes to log and import with the 6 toggles: **2v2 Arena**, **3v3 Arena**, **Solo Shuffle**, **Rated Battlegrounds**, **Battleground Blitz**, and **Unrated Battlegrounds**.
+   - Pick which modes to log and import with the 6 toggles: **2v2 Arena**, **3v3 Arena**, and **Solo Shuffle** (full coaching), plus **Rated Battlegrounds**, **Battleground Blitz**, and **Unrated Battlegrounds** (**Auto-log only (no coaching)**).
    - No slash commands are needed. Advanced Combat Logging turns on automatically, toggles filter app imports right away, and WoW applies disk-logging changes on next launch or `/reload`.
-3. After a match, open **Matches** and click a match to open **Review** to inspect findings, death recaps, and the round timeline.
+3. After a match, open **Matches** and click a match to open **Review** to inspect mistakes, death recaps, and the round timeline. You can dismiss individual mistakes locally with **Not fair** or mute specific rules in **Settings → Coaching rules**.
 
 ### What it covers
 
-- **Automatic log import:** Watches your WoW `Logs` folder without modifying or locking files, importing 2v2 Arena, 3v3 Arena, Solo Shuffle, Rated Battlegrounds, Battleground Blitz, and Unrated Battlegrounds matches.
-- **Match review & Mistakes engine (13 classes / 40 specs):** Covers all 13 Retail Midnight classes and 40 specs (including Demon Hunter Devourer) with prioritized coaching findings, spec compositions, interactive timelines, interrupt logs, crowd-control received, cooldown usage, and death recaps.
-- **Trends:** Win/loss breakdowns by bracket, map, spec, and matchup alongside interrupt discipline, cooldown uptime, and recurring mistake patterns.
-- **1-click match export (`.zip`):** Click **Export .zip** in Match Review (or right-click **Export match (.zip)** on the Matches list) to package only that match slice plus `match_meta.json` into `<data_dir>/exports/<YYYY-MM-DD>_<bracket>_<class>_<spec>.zip`, with a **Show in folder** toast. Share a single match in [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P) (`#log-submissions` private ticket) without uploading huge raw WoW logs.
+- **Automatic log import:** Watches your WoW `Logs` folder without modifying or locking files. Coaching rules run on Arena (2v2, 3v3, Skirmish) and Solo Shuffle; Battlegrounds (Rated Battlegrounds, Battleground Blitz, Unrated Battlegrounds) are **Auto-log only (no coaching)**.
+- **Match review & Mistakes engine (13 classes / 40 specs):** Covers all 13 Retail Midnight classes and 40 specs (including Demon Hunter Devourer) with impact-sorted coaching mistakes, spec compositions, interactive timelines, interrupt logs, crowd-control received, cooldown usage, and death recaps.
+- **Patch-day verification pause:** On unverified WoW patch builds, coaching pauses automatically until the new patch's spell tables are verified (recaps and timelines still load). Check for an app update in **Settings** or export a match `.zip` for review.
+- **Trends:** Arena and Solo Shuffle win/loss breakdowns by bracket, map, spec, and matchup alongside interrupt discipline, cooldown uptime, and recurring mistake patterns.
+- **1-click match export (`.zip`):** Click **Export .zip** in Match Review (or right-click **Export match (.zip)** on the Matches list) to package only that match slice plus `match_meta.json` into `<data_dir>/exports/<YYYY-MM-DD>_<bracket>_<class>_<spec>.zip`, with a **Show in folder** toast. **Privacy notice:** exported `.zip` archives contain raw combat logs with real character names, realm names, and player IDs — share them only in private tickets such as [Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P) (`#log-submissions`), not in public channels.
 
 ## More Nem projects
 

@@ -314,11 +314,21 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
                                         .frame(false),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Contains raw combat logs with real character names, realm names, and player IDs — intended for private tickets only.",
+                                    )
                                     .clicked()
                                 {
                                     export_idx = Some(i);
                                     ui.close();
                                 }
+                                ui.label(
+                                    RichText::new(
+                                        "Raw logs include real character/realm names & IDs (private tickets only).",
+                                    )
+                                    .font(body(11.0))
+                                    .color(MUTED),
+                                );
                             });
                             if star_resp
                                 .on_hover_text(if starred { "Unstar" } else { "Star this match" })
@@ -595,37 +605,50 @@ fn row(
     }
 
     let n = mistake_count;
+    let is_bg = m.bracket.is_bg();
     let unverified_match_build =
-        if !m.rounds.is_empty() && m.rounds.iter().all(|r| unverified_build(r).is_some()) {
+        if !is_bg && !m.rounds.is_empty() && m.rounds.iter().all(|r| unverified_build(r).is_some())
+        {
             unverified_build(&m.rounds[0])
         } else {
             None
         };
-    let partial_clean = n == 0 && shuffle && !m.complete;
-    let (text, fg, bg, bd) = match n {
-        0 if unverified_match_build.is_some() => {
-            ("Unverified build".to_string(), GOLD, NEUTRAL_BG, BORDER_HI)
+    let partial_clean = !is_bg && n == 0 && shuffle && !m.complete;
+    let (text, fg, bg, bd) = if is_bg {
+        ("Auto-log only".to_string(), INK2, NEUTRAL_BG, BORDER_HI)
+    } else {
+        match n {
+            0 if unverified_match_build.is_some() => {
+                ("Unverified build".to_string(), GOLD, NEUTRAL_BG, BORDER_HI)
+            }
+            0 if partial_clean => ("No mistakes".to_string(), INK2, NEUTRAL_BG, BORDER_HI),
+            0 => ("Clean match".to_string(), WIN, WIN_BG, WIN_BORDER),
+            1 => (
+                "1 mistake".to_string(),
+                ORANGE_HI,
+                ORANGE_BG,
+                ORANGE.gamma_multiply(0.45),
+            ),
+            _ => (
+                format!("{n} mistakes"),
+                ORANGE_HI,
+                ORANGE_BG,
+                ORANGE.gamma_multiply(0.45),
+            ),
         }
-        0 if partial_clean => ("No findings".to_string(), INK2, NEUTRAL_BG, BORDER_HI),
-        0 => ("Clean match".to_string(), WIN, WIN_BG, WIN_BORDER),
-        1 => (
-            "1 finding".to_string(),
-            ORANGE_HI,
-            ORANGE_BG,
-            ORANGE.gamma_multiply(0.45),
-        ),
-        _ => (
-            format!("{n} findings"),
-            ORANGE_HI,
-            ORANGE_BG,
-            ORANGE.gamma_multiply(0.45),
-        ),
     };
     let pill_r = Rect::from_min_size(pos2(coach_x, y - 13.0), vec2(coach_w, 26.0));
     pill(&p, pill_r, &text, semi(12.0), fg, bg, bd);
-    if let Some(build) = unverified_match_build {
+    if is_bg {
+        ui.interact(pill_r, row_id.with("bg-autolog"), Sense::hover())
+            .on_hover_text(
+                "Battleground auto-log only. Arena coaching rules do not run on Battleground rounds.",
+            );
+    } else if let Some(build) = unverified_match_build {
         ui.interact(pill_r, row_id.with("unverified-build"), Sense::hover())
-            .on_hover_text(format!("Analysis unavailable for build {build}."));
+            .on_hover_text(format!(
+                "Analysis unavailable for build {build}. Coaching pauses until this patch's spell tables are verified — check for an app update or export a match .zip for review."
+            ));
     } else if partial_clean {
         ui.interact(pill_r, row_id.with("partial-clean"), Sense::hover())
             .on_hover_text(format!(

@@ -634,6 +634,7 @@ pub(crate) struct OverlapRecord {
     pub existing_spell_name: String,
     pub existing_start_ms: u32,
     pub existing_remaining_ms: u32,
+    pub existing_dr_step: u8,
     pub category: DrCategory,
 }
 
@@ -682,8 +683,10 @@ pub(crate) struct Ledger {
     pub player_deaths: HashMap<UnitId, u32>,
     pub grounding_windows: Vec<(u32, u32, u32)>,
     pub los_failures: Vec<u32>,
-    /// Owner `SPELL_CAST_FAILED` `(at_ms, spell_id)` for dispel/Sanctuary spells (locale-independent).
+    /// All owner `SPELL_CAST_FAILED` `(at_ms, spell_id)` events (locale-independent).
     pub failed_casts: Vec<(u32, u32)>,
+    /// Player drop-target / phase-avoid casts `(caster, at_ms, spell_id)` for `ctl.empty` suppression.
+    pub avoid_casts: Vec<(UnitId, u32, u32)>,
     dr_final: BTreeMap<(UnitId, DrCategory), DrTracker>,
 }
 
@@ -786,17 +789,25 @@ pub(crate) fn build(s: &Segment) -> Ledger {
 
         let kind = e.kind;
 
-        // Owner line-of-sight failures and locale-independent dispel/Sanctuary cast failures (R8/R15 suppression).
-        if kind == EventKind::SpellCastFailed && e.src == s.me {
+        // All owner `SPELL_CAST_FAILED` `(at_ms, spell_id)` events (locale-independent)
+        // plus English LoS failure timestamps for dispel/Sanctuary suppression.
+        if kind == EventKind::SpellCastFailed && resolve_owner(s, e.src) == s.me {
             if contains_ascii_icase(&e.extra, b"line of sight") {
                 ledger.los_failures.push(e.at);
             }
-            if find_dispel_spell(e.id).is_some() || e.id == 210256 {
-                ledger.failed_casts.push((e.at, e.id));
-            }
+            ledger.failed_casts.push((e.at, e.id));
         }
 
-        // Grounding Totem window (3 s duration from cast or aura 8178).
+        // Drop-target / phase-avoid casts (Vanish 1856, Shadowmeld 58984, Feign Death 5384,
+        // Fade 586, Blink 1953, Shimmer 212653) for conservative `ctl.empty` suppression.
+        if kind == EventKind::SpellCastSuccess
+            && matches!(e.id, 1856 | 58984 | 5384 | 586 | 1953 | 212653)
+            && s.players.contains_key(&e.src)
+        {
+            ledger.avoid_casts.push((e.src, e.at, e.id));
+        }
+
+        // Grounding Totem window (4.5 s suppression covering totem + Blink/Shimmer timing).
         if (kind == EventKind::SpellCastSuccess && e.id == 204336)
             || (kind == EventKind::SpellAuraApplied && e.id == 8178)
         {
@@ -804,7 +815,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             if let Some(p) = s.players.get(&owner) {
                 ledger
                     .grounding_windows
-                    .push((p.team, e.at, e.at.saturating_add(3_500)));
+                    .push((p.team, e.at, e.at.saturating_add(4_500)));
             }
         }
 
@@ -1036,6 +1047,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                             existing_spell_name: existing.spell_name.clone(),
                             existing_start_ms: existing.start_ms,
                             existing_remaining_ms: existing.expected_end_ms.saturating_sub(e.at),
+                            existing_dr_step: existing.dr_step_applied,
                             category: meta.dr,
                         });
                     }
@@ -1492,6 +1504,12 @@ impl Ledger {
         self.failed_casts
             .iter()
             .any(|&(t, id)| t >= start_ms && t <= end_ms && pred(id))
+    }
+
+    pub(crate) fn has_avoid_cast(&self, target: UnitId, start_ms: u32, end_ms: u32) -> bool {
+        self.avoid_casts
+            .iter()
+            .any(|&(u, t, _)| u == target && t >= start_ms && t <= end_ms)
     }
 
     #[cfg(test)]
@@ -2056,10 +2074,10 @@ mod tests {
         assert!(l.has_any_save_aura(p1, 13_000, 20_000));
         assert!(!l.has_any_save_aura(p1, 0, 12_999));
 
-        // Grounding team 1 window [10_000, 13_500].
+        // Grounding team 1 window [10_000, 14_500].
         assert!(l.has_grounding(1, 10_000));
-        assert!(l.has_grounding(1, 13_500));
-        assert!(!l.has_grounding(1, 13_501));
+        assert!(l.has_grounding(1, 14_500));
+        assert!(!l.has_grounding(1, 14_501));
         assert!(!l.has_grounding(0, 11_000));
     }
 

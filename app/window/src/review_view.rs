@@ -53,16 +53,87 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         pos2(left.right() + 22.0, top + 16.0),
         pos2(full.right() - 22.0, full.bottom() - 16.0),
     );
-    let mistakes = app.cached_mistakes(r);
-    let at_ms = moment(app, r, &mistakes);
+    let all_unmuted = app.cached_mistakes_with_dismissed(r);
+    let active_unfiltered: Vec<Mistake> = all_unmuted
+        .iter()
+        .filter(|m| !m.dismissed)
+        .cloned()
+        .collect();
+    let dismissed_count = all_unmuted
+        .iter()
+        .filter(|m| m.dismissed && m.who.is_none())
+        .count();
+    let hidden_by_impact = if app.review_impact_filter == crate::paths::ImpactFilter::CriticalHigh {
+        active_unfiltered
+            .iter()
+            .filter(|m| m.impact == model::Impact::Opportunity)
+            .count()
+    } else {
+        0
+    };
+    let dismissed_hidden_by_impact = if app.review_impact_filter
+        == crate::paths::ImpactFilter::CriticalHigh
+    {
+        all_unmuted
+            .iter()
+            .filter(|m| m.dismissed && m.who.is_none() && m.impact == model::Impact::Opportunity)
+            .count()
+    } else {
+        0
+    };
+    let visible_feed: Vec<Mistake> = all_unmuted
+        .iter()
+        .filter(|m| {
+            (app.show_dismissed || !m.dismissed)
+                && (app.review_impact_filter == crate::paths::ImpactFilter::All
+                    || m.impact != model::Impact::Opportunity)
+        })
+        .cloned()
+        .collect();
+    let default_list = if !visible_feed.is_empty() {
+        &visible_feed
+    } else {
+        &active_unfiltered
+    };
+    let at_ms = moment(app, r, default_list);
     let pick = app
         .focus
         .as_ref()
         .filter(|f| f.round == app.round)
         .and_then(|f| f.pick.as_deref());
-    let on = model::selected(&mistakes, pick, at_ms).map(Mistake::key);
-    feed(app, ui, left, r, &mistakes, on.as_deref(), now);
-    stage(app, ui, main, r, &mistakes, on.as_deref(), at_ms, now);
+    let pick_identity = app
+        .focus
+        .as_ref()
+        .filter(|f| f.round == app.round)
+        .and_then(|f| f.pick_identity.as_ref());
+    let selected =
+        model::resolve_anchored_selection(&all_unmuted, &visible_feed, pick, pick_identity, at_ms)
+            .cloned();
+    let on = selected.as_ref().map(Mistake::key);
+    feed(
+        app,
+        ui,
+        left,
+        r,
+        &active_unfiltered,
+        &visible_feed,
+        dismissed_count,
+        hidden_by_impact,
+        dismissed_hidden_by_impact,
+        on.as_deref(),
+        now,
+    );
+    stage(
+        app,
+        ui,
+        main,
+        r,
+        &active_unfiltered,
+        selected.as_ref(),
+        on.as_deref(),
+        at_ms,
+        now,
+    );
 }
 
 fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Round) {
@@ -160,7 +231,7 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Rou
     );
     let export_tip = match source_avail {
         SourceAvailability::Available => {
-            "Export this match's combat log as a small .zip for Discord"
+            "Export this match as a .zip (contains raw combat logs with real character names, realm names, and player IDs — intended for private tickets only)"
         }
         SourceAvailability::Checking => {
             "Checking whether the original combat log is still in your WoW Logs folder…"
@@ -344,19 +415,24 @@ fn partial_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Match) {
 
 // ---------------------------------------------------------------- left feed
 
+#[allow(clippy::too_many_arguments)]
 fn feed(
     app: &mut App,
     ui: &mut Ui,
     rect: Rect,
     r: &Round,
-    mistakes: &[Mistake],
+    active_mistakes: &[Mistake],
+    visible_feed: &[Mistake],
+    dismissed_count: usize,
+    hidden_by_impact: usize,
+    dismissed_hidden_by_impact: usize,
     on: Option<&str>,
     now: f64,
 ) {
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, RAIL);
     p.vline(rect.right(), rect.y_range(), Stroke::new(1.0, BORDER));
-    let own = mistakes.iter().filter(|m| m.who.is_none()).count();
+    let own = active_mistakes.iter().filter(|m| m.who.is_none()).count();
     let deaths = usize::from(r.death.is_some());
     let tabs = [
         (ReviewTab::Mistakes, "Mistakes", Some(own)),
@@ -410,7 +486,7 @@ fn feed(
     at(ui, foot.shrink2(vec2(16.0, 9.0)), |ui| {
         wrapped(
             ui,
-            "From your local combat log. Click a finding or marker to inspect that second. Cooldown times are estimates.",
+            "From your local combat log. Click a mistake or marker to inspect that second. Cooldown times are estimates.",
             body(12.0),
             MUTED,
         );
@@ -429,24 +505,162 @@ fn feed(
                 ui.spacing_mut().item_spacing.y = 10.0;
                 match app.tab {
                     ReviewTab::Mistakes => {
-                        lobby_toggle(app, ui, r);
-                        if mistakes.is_empty() {
-                            if let Some(build) = unverified_build(r) {
+                        use crate::paths::ImpactFilter;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            if chip(ui, "All", app.review_impact_filter == ImpactFilter::All) {
+                                app.set_review_impact_filter(ImpactFilter::All);
+                            }
+                            if chip(
+                                ui,
+                                "Critical + High",
+                                app.review_impact_filter == ImpactFilter::CriticalHigh,
+                            ) {
+                                app.set_review_impact_filter(ImpactFilter::CriticalHigh);
+                            }
+                            lobby_toggle(app, ui, r);
+                            if dismissed_count > 0
+                                && chip(
+                                    ui,
+                                    &format!("Show dismissed ({dismissed_count})"),
+                                    app.show_dismissed,
+                                )
+                            {
+                                app.show_dismissed = !app.show_dismissed;
+                                if app.show_dismissed && dismissed_hidden_by_impact > 0 {
+                                    app.set_review_impact_filter(ImpactFilter::All);
+                                }
+                            }
+                        });
+                        if app.review_impact_filter == ImpactFilter::CriticalHigh
+                            && hidden_by_impact > 0
+                            && !visible_feed.is_empty()
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Showing Critical + High ({hidden_by_impact} Opportunity hidden ·"
+                                    ))
+                                    .font(body(12.0))
+                                    .color(MUTED),
+                                );
+                                if ui
+                                    .link(RichText::new("Show all").font(semi(12.0)).color(ORANGE_HI))
+                                    .clicked()
+                                {
+                                    app.set_review_impact_filter(ImpactFilter::All);
+                                }
+                                ui.label(RichText::new(")").font(body(12.0)).color(MUTED));
+                            });
+                        }
+                        if visible_feed.is_empty() {
+                            if r.bracket.is_bg() {
                                 wrapped(
                                     ui,
-                                    &format!("Analysis unavailable for build {build}."),
-                                    body(14.0),
+                                    "Battleground auto-log only. Arena coaching rules do not run on Battleground rounds.",
+                                    body(13.5),
+                                    INK2,
+                                );
+                            } else if let Some(build) = unverified_build(r) {
+                                wrapped(
+                                    ui,
+                                    &format!(
+                                        "Analysis unavailable for build {build}. Coaching pauses until this patch's spell tables are verified — check for an app update or export a match .zip for review."
+                                    ),
+                                    body(13.5),
                                     GOLD,
+                                );
+                            } else if hidden_by_impact > 0 {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "No Critical or High mistakes ({hidden_by_impact} Opportunity hidden ·"
+                                        ))
+                                        .font(body(13.5))
+                                        .color(INK2),
+                                    );
+                                    if ui
+                                        .link(
+                                            RichText::new("Show all")
+                                                .font(semi(13.5))
+                                                .color(ORANGE_HI),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.set_review_impact_filter(ImpactFilter::All);
+                                    }
+                                    ui.label(RichText::new(").").font(body(13.5)).color(INK2));
+                                });
+                            } else if dismissed_count > 0 {
+                                if app.show_dismissed && dismissed_hidden_by_impact > 0 {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "No Critical or High mistakes ({dismissed_hidden_by_impact} dismissed Opportunity hidden ·"
+                                            ))
+                                            .font(body(13.5))
+                                            .color(INK2),
+                                        );
+                                        if ui
+                                            .link(
+                                                RichText::new("Show all")
+                                                    .font(semi(13.5))
+                                                    .color(ORANGE_HI),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.set_review_impact_filter(ImpactFilter::All);
+                                        }
+                                        ui.label(RichText::new(").").font(body(13.5)).color(INK2));
+                                    });
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "All mistakes in this round are dismissed ({dismissed_count} dismissed ·"
+                                            ))
+                                            .font(body(13.5))
+                                            .color(INK2),
+                                        );
+                                        if ui
+                                            .link(
+                                                RichText::new("Show dismissed")
+                                                    .font(semi(13.5))
+                                                    .color(ORANGE_HI),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.show_dismissed = true;
+                                            if dismissed_hidden_by_impact > 0 {
+                                                app.set_review_impact_filter(ImpactFilter::All);
+                                            }
+                                        }
+                                        ui.label(RichText::new(").").font(body(13.5)).color(INK2));
+                                    });
+                                }
+                            } else if !app.muted_rules.is_empty()
+                                && !engine::round_mistakes(r, false).is_empty()
+                            {
+                                wrapped(
+                                    ui,
+                                    "No mistakes shown with your current Coaching rules settings.",
+                                    body(13.5),
+                                    INK2,
                                 );
                             } else {
                                 wrapped(ui, "Clean round. No mistakes flagged.", body(14.0), WIN);
                             }
                         }
-                        for m in mistakes {
+                        for m in visible_feed {
                             card_for(app, ui, m, on, now);
                         }
                     }
-                    ReviewTab::Deaths => deaths_tab(app, ui, r, mistakes, on, now),
+                    ReviewTab::Deaths => deaths_tab(app, ui, r, active_mistakes, on, now),
                     ReviewTab::Cooldowns => cooldowns_tab(app, ui, r),
                     ReviewTab::Events => events_tab(app, ui, r, now),
                 }
@@ -454,12 +668,12 @@ fn feed(
     });
 }
 
-/// Only offered when someone else in the lobby has a death finding.
+/// Only offered when someone else in the lobby has an unmuted death finding.
 fn lobby_toggle(app: &mut App, ui: &mut Ui, r: &Round) {
-    let others = r
-        .death_findings
-        .iter()
-        .filter(|d| d.actor.side != engine::Side::Owner)
+    let filter = app.mistake_filter();
+    let others = engine::round_mistakes_filtered(r, true, &filter)
+        .into_iter()
+        .filter(|m| m.actor.is_some())
         .count();
     if others > 0 && chip(ui, &format!("Whole lobby ({others} more)"), app.lobby) {
         app.lobby = !app.lobby;
@@ -468,8 +682,16 @@ fn lobby_toggle(app: &mut App, ui: &mut Ui, r: &Round) {
 
 fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: f64) {
     let on = on_key == Some(m.key().as_str());
+    let fill = if on {
+        SURFACE2
+    } else if m.dismissed {
+        WELL
+    } else {
+        SURFACE
+    };
+    let text_color = if m.dismissed { MUTED } else { INK };
     let resp = egui::Frame::new()
-        .fill(if on { SURFACE2 } else { SURFACE })
+        .fill(fill)
         .stroke(Stroke::new(1.0, if on { ORANGE } else { BORDER }))
         .corner_radius(7)
         .inner_margin(Margin::symmetric(14, 11))
@@ -477,29 +699,44 @@ fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: 
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal(|ui| {
+                let cat_color = if m.dismissed { MUTED } else { m.cat.color() };
                 ui.label(
                     RichText::new(m.cat.label())
                         .font(semi(12.0))
-                        .color(m.cat.color()),
+                        .color(cat_color),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(clock(m.at_ms)).font(monob(12.0)).color(INK2));
+                    ui.label(
+                        RichText::new(clock(m.at_ms))
+                            .font(monob(12.0))
+                            .color(if m.dismissed { MUTED } else { INK2 }),
+                    );
                 });
             });
             ui.vertical(|ui| {
                 if let Some(who) = &m.who {
                     ui.label(RichText::new(who).font(body(12.0)).color(MUTED));
                 }
-                wrapped(ui, &m.text, semi(13.5), INK);
+                wrapped(ui, &m.text, semi(13.5), text_color);
             });
-            let c = m.impact.color();
-            label_pill(
-                ui,
-                m.impact.label(),
-                c,
-                c.gamma_multiply(0.14),
-                c.gamma_multiply(0.14),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let c = if m.dismissed { MUTED } else { m.impact.color() };
+                label_pill(
+                    ui,
+                    m.impact.label(),
+                    c,
+                    c.gamma_multiply(0.14),
+                    c.gamma_multiply(0.14),
+                );
+                if m.confidence.eq_ignore_ascii_case("low") {
+                    label_pill(ui, "LOW CONFIDENCE", GOLD, NEUTRAL_BG, BORDER_HI);
+                }
+                if m.dismissed {
+                    label_pill(ui, "DISMISSED", MUTED, NEUTRAL_BG, BORDER);
+                }
+            });
         })
         .response;
     let bar = Rect::from_min_size(
@@ -511,6 +748,8 @@ fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: 
         1.5,
         if on {
             ORANGE
+        } else if m.dismissed {
+            BORDER_HI
         } else {
             m.cat.color().gamma_multiply(0.5)
         },
@@ -549,7 +788,9 @@ fn deaths_tab(
     now: f64,
 ) {
     lobby_toggle(app, ui, r);
-    for m in mistakes.iter().filter(|m| m.cat == model::Cat::Survival) {
+    for m in mistakes.iter().filter(|m| {
+        m.cat == model::Cat::Survival && !m.rule.as_deref().is_some_and(|r| r.starts_with("cd."))
+    }) {
         card_for(app, ui, m, on, now);
     }
     let Some(d) = &r.death else {
@@ -642,11 +883,13 @@ fn cooldowns_tab(app: &mut App, ui: &mut Ui, r: &Round) {
             }
         }
     });
-    let unused_spells: std::collections::BTreeSet<String> = engine::round_mistakes(r, false)
-        .into_iter()
-        .filter(|m| m.rule_slug == "cd.unused")
-        .filter_map(|m| m.spell)
-        .collect();
+    let filter = app.mistake_filter();
+    let unused_spells: std::collections::BTreeSet<String> =
+        engine::round_mistakes_filtered(r, false, &filter)
+            .into_iter()
+            .filter(|m| m.rule_slug == "cd.unused")
+            .filter_map(|m| m.spell)
+            .collect();
     let flagged = |spell: &str| unused_spells.contains(spell);
     let mut rows: Vec<_> = r
         .cooldowns
@@ -839,7 +1082,8 @@ fn stage(
     ui: &mut Ui,
     main: Rect,
     r: &Round,
-    mistakes: &[Mistake],
+    active_mistakes: &[Mistake],
+    selected: Option<&Mistake>,
     on: Option<&str>,
     at_ms: u32,
     now: f64,
@@ -850,15 +1094,14 @@ fn stage(
     let timeline = Rect::from_min_size(main.min, vec2(main.width(), timeline_h));
     let ri = app.round;
     card_in(ui, timeline, true, |ui| {
-        crate::timeline::show(app, ui, r, ri, mistakes, on, at_ms, now);
+        crate::timeline::show(app, ui, r, ri, active_mistakes, on, at_ms, now);
     });
-    let selected = mistakes.iter().find(|m| on == Some(m.key().as_str()));
     let verdict_h = if compact { 64.0 } else { 80.0 };
     let verdict = Rect::from_min_size(
         pos2(main.left(), timeline.bottom() + gap),
         vec2(main.width(), verdict_h),
     );
-    verdict_strip(app, ui, verdict, &r.id, selected, at_ms);
+    verdict_strip(app, ui, verdict, &r.id, selected, at_ms, now);
     let top = verdict.bottom() + gap;
     let half = (main.width() - 16.0) / 2.0;
     let left = Rect::from_min_max(
@@ -880,6 +1123,7 @@ fn verdict_strip(
     round_id: &str,
     selected: Option<&Mistake>,
     at_ms: u32,
+    now: f64,
 ) {
     let p = ui.painter().clone();
     p.rect_filled(rect, 7.0, SURFACE);
@@ -918,10 +1162,7 @@ fn verdict_strip(
         && rect.width() >= 480.0
     {
         use crate::paths::CalibrationVerdict;
-        let rule = m.rule.as_deref().unwrap_or("other");
-        let current = app
-            .calibration
-            .verdict_for(round_id, m.at_ms, rule, &m.text);
+        let current = app.calibration.verdict_for_mistake(round_id, m);
         let btn_h = 24.0;
         let not_fair_w = 66.0;
         let fair_w = 46.0;
@@ -955,7 +1196,7 @@ fn verdict_strip(
             let resp = ui
                 .interact(
                     r,
-                    ui.scope_id().with((id_salt, round_id, m.at_ms)),
+                    ui.scope_id().with((id_salt, round_id, m.at_ms, &m.text)),
                     Sense::click(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -990,16 +1231,9 @@ fn verdict_strip(
             WIN,
             WIN_BG,
             WIN_BORDER,
-            "Mark this finding as fair for local rule calibration",
-        ) && let Err(e) = app.calibration.toggle(
-            &app.data,
-            round_id,
-            m.at_ms,
-            rule,
-            &m.text,
-            CalibrationVerdict::Fair,
+            "Mark this mistake as fair for local rule calibration",
         ) {
-            app.settings_notice = Some(e);
+            app.toggle_calibration(round_id, m, CalibrationVerdict::Fair, now);
         }
         if draw_btn(
             ui,
@@ -1010,16 +1244,9 @@ fn verdict_strip(
             LOSS,
             LOSS_BG,
             LOSS_BORDER,
-            "Mark this finding as not fair for local rule calibration",
-        ) && let Err(e) = app.calibration.toggle(
-            &app.data,
-            round_id,
-            m.at_ms,
-            rule,
-            &m.text,
-            CalibrationVerdict::NotFair,
+            "Mark this mistake as not fair to dismiss it locally",
         ) {
-            app.settings_notice = Some(e);
+            app.toggle_calibration(round_id, m, CalibrationVerdict::NotFair, now);
         }
     }
 
@@ -1029,21 +1256,39 @@ fn verdict_strip(
     );
     let text = selected.map_or("No mistake at this second.".to_string(), |m| m.text.clone());
     let tip = selected.map(|m| m.tip.clone()).filter(|t| !t.is_empty());
+    let is_dismissed = selected.is_some_and(|m| m.dismissed);
     let mut head = egui::text::LayoutJob::simple(text.clone(), display(16.0), INK, inner.width());
     head.wrap.max_rows = 2;
     let head = p.layout_job(head);
-    let next = tip.as_ref().map(|t| {
+    let next = if is_dismissed {
         let mut j = egui::text::LayoutJob::default();
         j.append(
-            "NEXT MATCH  ",
+            "DISMISSED  ",
             0.0,
-            egui::TextFormat::simple(semi(12.5), ORANGE_HI),
+            egui::TextFormat::simple(semi(12.5), GOLD),
         );
-        j.append(t, 0.0, egui::TextFormat::simple(body(13.0), INK2));
+        j.append(
+            "Dismissed locally — click Not fair again to restore",
+            0.0,
+            egui::TextFormat::simple(body(13.0), INK2),
+        );
         j.wrap.max_width = inner.width();
         j.wrap.max_rows = 2;
-        p.layout_job(j)
-    });
+        Some(p.layout_job(j))
+    } else {
+        tip.as_ref().map(|t| {
+            let mut j = egui::text::LayoutJob::default();
+            j.append(
+                "NEXT MATCH  ",
+                0.0,
+                egui::TextFormat::simple(semi(12.5), ORANGE_HI),
+            );
+            j.append(t, 0.0, egui::TextFormat::simple(body(13.0), INK2));
+            j.wrap.max_width = inner.width();
+            j.wrap.max_rows = 2;
+            p.layout_job(j)
+        })
+    };
     let h = head.size().y + next.as_ref().map_or(0.0, |n| n.size().y + 5.0);
     let y = (rect.center().y - h / 2.0).max(rect.top() + 2.0);
     let clip = p.with_clip_rect(rect);
@@ -1668,6 +1913,11 @@ mod tests {
             spell: Some("Stun".into()),
             who: None,
             rule: Some("ctl.stacked".into()),
+            confidence: "High".into(),
+            dismissed: false,
+            triple_count: 1,
+            member_keys: Vec::new(),
+            grouped_text: None,
         };
         assert_eq!(moment(&app, &round, std::slice::from_ref(&m)), 32_000);
         // Focus on a different round is ignored; focus on current round wins.
@@ -1676,6 +1926,7 @@ mod tests {
             round: 0,
             at_ms: 12_000,
             pick: None,
+            pick_identity: None,
             since: 0.0,
         });
         assert_eq!(moment(&app, &round, std::slice::from_ref(&m)), 32_000);

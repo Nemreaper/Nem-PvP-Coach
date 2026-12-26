@@ -273,7 +273,119 @@ pub fn filter_matches<'a, M: Borrow<Match>>(
         .collect()
 }
 
-fn missed_kick_round_mistake(k: &Kick, tip: String) -> RoundMistake {
+fn norm_confidence(c: &str) -> String {
+    if c.trim().is_empty() {
+        "Medium".into()
+    } else {
+        c.to_string()
+    }
+}
+
+fn death_rule_slug(rule: DeathRule) -> &'static str {
+    match rule {
+        DeathRule::D1 => "death.d1",
+        DeathRule::D2 => "death.d2",
+        DeathRule::D3 => "death.d3",
+    }
+}
+
+fn resolve_cooldown_category(
+    r: &Round,
+    spell_id: u32,
+    spell_name: Option<&str>,
+) -> MistakeCategory {
+    if let Some(cd) = r.cooldowns.iter().find(|c| {
+        (spell_id != 0 && c.id == spell_id) || spell_name.is_some_and(|name| c.spell == name)
+    }) {
+        return match cd.category.as_str() {
+            "offense" => MistakeCategory::Pressure,
+            "defense" => MistakeCategory::Survival,
+            "trinket" => MistakeCategory::Trinket,
+            "kick" => MistakeCategory::Interrupt,
+            _ => MistakeCategory::Control,
+        };
+    }
+    let def = if spell_id != 0 {
+        classes::find_spell_by_cast(spell_id)
+    } else {
+        None
+    }
+    .or_else(|| spell_name.and_then(|name| classes::all_spells().iter().find(|d| d.name == name)));
+    if let Some(def) = def {
+        return match def.category {
+            classes::SpellCategory::Offense => MistakeCategory::Pressure,
+            classes::SpellCategory::Defense => MistakeCategory::Survival,
+            classes::SpellCategory::Trinket => MistakeCategory::Trinket,
+            classes::SpellCategory::Kick => MistakeCategory::Interrupt,
+            classes::SpellCategory::Control | classes::SpellCategory::Mobility => {
+                MistakeCategory::Control
+            }
+        };
+    }
+    MistakeCategory::Control
+}
+
+fn death_save_rank_key(
+    d: &DeathFinding,
+) -> (
+    bool,
+    DeathRule,
+    std::cmp::Reverse<u64>,
+    std::cmp::Reverse<u32>,
+    u32,
+) {
+    let is_low = d.finding.confidence.eq_ignore_ascii_case("low");
+    let (reduction, cd_ms) = classes::all_death_saves()
+        .iter()
+        .find(|s| s.id == d.spell_id && s.rule == d.rule)
+        .map_or((0, 0), |s| (s.reduction, s.cd_ms));
+    (
+        is_low,
+        d.rule,
+        std::cmp::Reverse(reduction),
+        std::cmp::Reverse(cd_ms),
+        d.spell_id,
+    )
+}
+
+fn calibration_key(rec: &CalibrationRecord) -> (&str, u32, &str, &str) {
+    (&rec.round_id, rec.at_ms, &rec.rule, &rec.fact)
+}
+
+fn is_exact_not_fair(
+    filter: &MistakeFilter,
+    round_id: &str,
+    at_ms: u32,
+    rule: &str,
+    fact: &str,
+) -> bool {
+    filter.calibration.iter().any(|rec| {
+        rec.verdict == CalibrationVerdict::NotFair
+            && calibration_key(rec) == (round_id, at_ms, rule, fact)
+    })
+}
+
+fn is_dismissed_by_matcher(
+    filter: &MistakeFilter,
+    round_id: &str,
+    at_ms: u32,
+    rule: &str,
+    text: &str,
+    triple_count: usize,
+) -> bool {
+    match_calibration_index(
+        &filter.calibration,
+        round_id,
+        at_ms,
+        rule,
+        text,
+        triple_count,
+        calibration_key,
+    )
+    .is_some_and(|idx| filter.calibration[idx].verdict == CalibrationVerdict::NotFair)
+}
+
+fn missed_kick_round_mistake(k: &Kick, tip: String, confidence: &str) -> RoundMistake {
     let outcome = k.resolved_outcome();
     let (mut tag, short) = outcome.short_parts();
     if k.precognition {
@@ -316,6 +428,11 @@ fn missed_kick_round_mistake(k: &Kick, tip: String) -> RoundMistake {
             format!("{}: {}", k.spell, k.reason),
         ),
     };
+    let tip = if tip.trim().is_empty() {
+        crate::analyze::kick_tip(k)
+    } else {
+        tip
+    };
     RoundMistake {
         at_ms: k.at_ms,
         category: MistakeCategory::Interrupt,
@@ -328,6 +445,11 @@ fn missed_kick_round_mistake(k: &Kick, tip: String) -> RoundMistake {
         tip,
         short_tag: tag,
         example,
+        confidence: norm_confidence(confidence),
+        dismissed: false,
+        triple_count: 0,
+        member_keys: Vec::new(),
+        grouped_text: None,
     }
 }
 
@@ -337,38 +459,63 @@ fn death_round_mistake(d: &DeathFinding, include_actor: bool) -> RoundMistake {
     } else {
         format!("Ally died with {} ready", d.spell)
     };
-    let rule_slug = match d.rule {
-        DeathRule::D1 => "death.d1",
-        DeathRule::D2 => "death.d2",
-        DeathRule::D3 => "death.d3",
+    let tip = if d.finding.tip.trim().is_empty() {
+        format!(
+            "{} was estimated ready before {} -> trade {} earlier when enemy burst starts.",
+            d.spell, d.lethal_source, d.spell
+        )
+    } else {
+        d.finding.tip.clone()
     };
     RoundMistake {
         at_ms: d.finding.at_ms,
         category: MistakeCategory::Survival,
         impact: MistakeImpact::Critical,
-        rule_slug: rule_slug.into(),
+        rule_slug: death_rule_slug(d.rule).into(),
         spell: Some(d.spell.clone()),
         actor: include_actor.then(|| d.actor.clone()),
         kind_title,
         text: d.finding.fact.clone(),
-        tip: d.finding.tip.clone(),
+        tip,
         short_tag: format!("{} READY", d.spell.to_uppercase()),
         example: d.finding.fact.clone(),
+        confidence: norm_confidence(&d.finding.confidence),
+        dismissed: false,
+        triple_count: 0,
+        member_keys: Vec::new(),
+        grouped_text: None,
     }
 }
 
-fn slip_round_mistake(sl: &Slip) -> RoundMistake {
-    let category =
-        if sl.rule.starts_with("ctl.") || sl.rule.starts_with("clr.") || sl.rule.starts_with("cd.")
-        {
-            MistakeCategory::Control
-        } else if sl.rule.starts_with("trk.") {
-            MistakeCategory::Trinket
-        } else if sl.rule.starts_with("sav.") {
-            MistakeCategory::Survival
-        } else {
-            MistakeCategory::Pressure
-        };
+fn append_extra_ready_saves(m: &mut RoundMistake, primary: &DeathFinding, saves: &[&DeathFinding]) {
+    if saves.len() < 2 {
+        return;
+    }
+    let mut extra_names: Vec<&str> = Vec::new();
+    for df in &saves[1..] {
+        if df.spell != primary.spell && !extra_names.contains(&df.spell.as_str()) {
+            extra_names.push(df.spell.as_str());
+        }
+    }
+    if !extra_names.is_empty() {
+        let suffix = format!(" (also estimated ready: {})", extra_names.join(", "));
+        m.text.push_str(&suffix);
+        m.example.push_str(&suffix);
+    }
+}
+
+fn slip_round_mistake(r: &Round, sl: &Slip) -> RoundMistake {
+    let category = if sl.rule == "cd.shelf" {
+        resolve_cooldown_category(r, sl.spell_id, None)
+    } else if sl.rule.starts_with("ctl.") || sl.rule.starts_with("clr.") {
+        MistakeCategory::Control
+    } else if sl.rule.starts_with("trk.") {
+        MistakeCategory::Trinket
+    } else if sl.rule.starts_with("sav.") {
+        MistakeCategory::Survival
+    } else {
+        MistakeCategory::Pressure
+    };
     let short_tag = match sl.rule.as_str() {
         "ctl.walled" => "WALLED",
         "ctl.wakeup" => "WOKE CC",
@@ -390,6 +537,11 @@ fn slip_round_mistake(sl: &Slip) -> RoundMistake {
     let kind_title = slip_title(&sl.rule)
         .map(str::to_string)
         .unwrap_or_else(|| sl.rule.clone());
+    let tip = if sl.tip.trim().is_empty() {
+        format!("{kind_title} -> review this exchange and adjust your next trade.")
+    } else {
+        sl.tip.clone()
+    };
     RoundMistake {
         at_ms: sl.at_ms,
         category,
@@ -399,22 +551,43 @@ fn slip_round_mistake(sl: &Slip) -> RoundMistake {
         actor: None,
         kind_title,
         text: sl.fact.clone(),
-        tip: sl.tip.clone(),
+        tip,
         short_tag: short_tag.into(),
         example: sl.fact.clone(),
+        confidence: norm_confidence(&sl.confidence),
+        dismissed: false,
+        triple_count: 0,
+        member_keys: Vec::new(),
+        grouped_text: None,
     }
 }
 
-/// Canonical mistake projection for one round, used identically by both Trends and Review.
-/// Owner death findings come first, followed by other owner findings, missed kicks, and
-/// execution slips. When `include_lobby` is true, teammate and enemy death findings are appended.
-pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
-    let mut out: Vec<RoundMistake> = r
+type DeathGroupKey = (Side, usize, Side, usize, u32);
+
+/// Project unmuted owner death groups (with active saves per group) and non-death owner mistakes
+/// using pre-exclusion, pre-grouping owner-only `triple_count` and post-filter `trk.calm`/`trk.followup` merge.
+fn project_owner_mistakes<'a>(
+    r: &'a Round,
+    filter: &MistakeFilter,
+) -> (
+    Vec<(RoundMistake, Vec<&'a DeathFinding>)>,
+    Vec<RoundMistake>,
+) {
+    if r.bracket.is_bg() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // 1. Collect unmuted owner death findings (pre-exclusion, pre-grouping).
+    let unmuted_owner_deaths: Vec<&'a DeathFinding> = r
         .death_findings
         .iter()
-        .filter(|d| d.actor.side == Side::Owner)
-        .map(|d| death_round_mistake(d, false))
+        .filter(|d| {
+            d.actor.side == Side::Owner && !filter.muted_rules.contains(death_rule_slug(d.rule))
+        })
         .collect();
+
+    // 2. Collect unmuted non-death owner mistake candidates (pre-dismissal, pre-merge).
+    let mut non_death: Vec<RoundMistake> = Vec::new();
     let mut emitted_kicks = vec![false; r.kicks.len()];
     let findings_src = if !r.all_findings.is_empty() {
         &r.all_findings
@@ -428,16 +601,27 @@ pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
             | FindingKind::KickSummary { .. }
             | FindingKind::DeathRecap { .. } => continue,
             FindingKind::TrinketUse { followup_cc } => {
-                if !followup_cc {
+                if !followup_cc || filter.muted_rules.contains("trk.followup") {
                     continue;
                 }
                 let example = f
                     .tip
-                    .strip_prefix("Before pressing Medallion, check for their next control. ")
+                    .strip_prefix(crate::analyze::TRK_FOLLOWUP_TIP_PREFIX_V7)
+                    .or_else(|| {
+                        f.tip.strip_prefix(
+                            "Before pressing Medallion, check for their next control. ",
+                        )
+                    })
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| f.fact.clone());
-                out.push(RoundMistake {
+                let tip = if f.tip.trim().is_empty() {
+                    "Enemy follow-up CC landed right after Medallion -> track their next control before pressing Medallion."
+                        .into()
+                } else {
+                    f.tip.clone()
+                };
+                non_death.push(RoundMistake {
                     at_ms: f.at_ms,
                     category: MistakeCategory::Trinket,
                     impact: MistakeImpact::Opportunity,
@@ -446,25 +630,50 @@ pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
                     actor: None,
                     kind_title: "Medallion, then new control".into(),
                     text: f.fact.clone(),
-                    tip: f.tip.clone(),
+                    tip,
                     short_tag: "TRINKET".into(),
                     example,
+                    confidence: norm_confidence(&f.confidence),
+                    dismissed: false,
+                    triple_count: 0,
+                    member_keys: Vec::new(),
+                    grouped_text: None,
                 });
             }
-            FindingKind::UnusedCooldown { spell, seconds, .. } => {
+            FindingKind::UnusedCooldown {
+                spell_id,
+                spell,
+                seconds,
+            } => {
+                if filter.muted_rules.contains("cd.unused") {
+                    continue;
+                }
                 let text = format!("{spell} was never cast in {seconds} s of combat.");
-                out.push(RoundMistake {
+                let category = resolve_cooldown_category(r, spell_id, Some(&spell));
+                let tip = if f.tip.trim().is_empty() {
+                    format!(
+                        "{spell} was estimated ready with no casts in {seconds} s (dynamic CDR not modeled) -> look for an earlier opening to spend it."
+                    )
+                } else {
+                    f.tip.clone()
+                };
+                non_death.push(RoundMistake {
                     at_ms: f.at_ms,
-                    category: MistakeCategory::Control,
+                    category,
                     impact: MistakeImpact::Opportunity,
                     rule_slug: "cd.unused".into(),
                     spell: Some(spell.clone()),
                     actor: None,
                     kind_title: format!("{spell} unused"),
                     text: text.clone(),
-                    tip: f.tip.clone(),
+                    tip,
                     short_tag: format!("{} UNUSED", spell.to_uppercase()),
                     example: text,
+                    confidence: norm_confidence(&f.confidence),
+                    dismissed: false,
+                    triple_count: 0,
+                    member_keys: Vec::new(),
+                    grouped_text: None,
                 });
             }
             FindingKind::KickMiss { spell } => {
@@ -472,11 +681,29 @@ pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
                     !emitted_kicks[*ki] && !k.landed && k.at_ms == f.at_ms && k.spell == spell
                 }) {
                     emitted_kicks[ki] = true;
-                    out.push(missed_kick_round_mistake(k, f.tip.clone()));
+                    if filter.muted_rules.contains("kick.miss") {
+                        continue;
+                    }
+                    if matches!(
+                        k.resolved_outcome(),
+                        KickOutcome::Immune | KickOutcome::TeammateFirst
+                    ) {
+                        continue;
+                    }
+                    non_death.push(missed_kick_round_mistake(k, f.tip.clone(), &f.confidence));
                 }
             }
             FindingKind::Other => {
-                out.push(RoundMistake {
+                if filter.muted_rules.contains("other") {
+                    continue;
+                }
+                let tip = if f.tip.trim().is_empty() {
+                    "Review this moment on the timeline -> adjust your positioning or cooldown trade next round."
+                        .into()
+                } else {
+                    f.tip.clone()
+                };
+                non_death.push(RoundMistake {
                     at_ms: f.at_ms,
                     category: MistakeCategory::Pressure,
                     impact: MistakeImpact::Opportunity,
@@ -485,38 +712,264 @@ pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
                     actor: None,
                     kind_title: "Other".into(),
                     text: f.fact.clone(),
-                    tip: f.tip.clone(),
+                    tip,
                     short_tag: String::new(),
                     example: f.fact.clone(),
+                    confidence: norm_confidence(&f.confidence),
+                    dismissed: false,
+                    triple_count: 0,
+                    member_keys: Vec::new(),
+                    grouped_text: None,
                 });
             }
         }
     }
-    let total_kicks = r.kicks.len();
-    let landed_kicks = r.kicks.iter().filter(|k| k.landed).count();
-    let low_kick_accuracy = total_kicks > 0 && landed_kicks * 4 < total_kicks * 3;
-    for (ki, k) in r.kicks.iter().enumerate() {
-        if k.landed || emitted_kicks[ki] {
-            continue;
-        }
-        let is_late = matches!(k.resolved_outcome(), KickOutcome::Late { .. });
-        if low_kick_accuracy || k.precognition || is_late {
-            out.push(missed_kick_round_mistake(k, String::new()));
+    if !filter.muted_rules.contains("kick.miss") {
+        let total_kicks = r.kicks.len();
+        let landed_kicks = r.kicks.iter().filter(|k| k.landed).count();
+        let low_kick_accuracy = total_kicks > 0 && landed_kicks * 4 < total_kicks * 3;
+        for (ki, k) in r.kicks.iter().enumerate() {
+            if k.landed || emitted_kicks[ki] {
+                continue;
+            }
+            let outcome = k.resolved_outcome();
+            if matches!(outcome, KickOutcome::Immune | KickOutcome::TeammateFirst) {
+                continue;
+            }
+            let promote = k.precognition
+                || matches!(outcome, KickOutcome::Late { .. })
+                || (low_kick_accuracy
+                    && matches!(
+                        outcome,
+                        KickOutcome::StoppedCast { .. } | KickOutcome::CastActiveNoInterrupt { .. }
+                    ));
+            if promote {
+                non_death.push(missed_kick_round_mistake(k, String::new(), "Medium"));
+            }
         }
     }
     for sl in &r.slips {
-        out.push(slip_round_mistake(sl));
+        if filter.muted_rules.contains(&sl.rule) {
+            continue;
+        }
+        non_death.push(slip_round_mistake(r, sl));
     }
-    if include_lobby {
-        for d in r
-            .death_findings
+
+    // 3. Compute owner-only pre-exclusion, pre-grouping, pre-merge triple_count per (at_ms, rule_slug).
+    let mut triple_counts: BTreeMap<(u32, String), u32> = BTreeMap::new();
+    for d in &unmuted_owner_deaths {
+        *triple_counts
+            .entry((d.finding.at_ms, death_rule_slug(d.rule).to_string()))
+            .or_default() += 1;
+    }
+    for m in &non_death {
+        *triple_counts
+            .entry((m.at_ms, m.rule_slug.clone()))
+            .or_default() += 1;
+    }
+
+    // 4. Group unmuted owner death findings per (actor.side, actor.slot, victim.side, victim.slot, at_ms).
+    let mut death_groups_map: BTreeMap<DeathGroupKey, Vec<&'a DeathFinding>> = BTreeMap::new();
+    let mut group_order: Vec<DeathGroupKey> = Vec::new();
+    for d in unmuted_owner_deaths {
+        let key = (
+            d.actor.side,
+            d.actor.slot,
+            d.victim.side,
+            d.victim.slot,
+            d.finding.at_ms,
+        );
+        if !death_groups_map.contains_key(&key) {
+            group_order.push(key);
+        }
+        death_groups_map.entry(key).or_default().push(d);
+    }
+
+    let mut death_groups: Vec<(RoundMistake, Vec<&'a DeathFinding>)> =
+        Vec::with_capacity(group_order.len());
+    for key in group_order {
+        let mut saves = death_groups_map.remove(&key).unwrap_or_default();
+        saves.sort_by_key(|d| death_save_rank_key(d));
+        let active_saves: Vec<&'a DeathFinding> = saves
             .iter()
-            .filter(|d| d.actor.side != Side::Owner)
-        {
-            out.push(death_round_mistake(d, true));
+            .copied()
+            .filter(|d| {
+                !is_exact_not_fair(
+                    filter,
+                    &r.id,
+                    d.finding.at_ms,
+                    death_rule_slug(d.rule),
+                    &d.finding.fact,
+                )
+            })
+            .collect();
+        if active_saves.is_empty() {
+            // All unmuted saves in the group were individually dismissed: project single top-ranked card
+            // with `dismissed = true`, pre-exclusion `triple_count`, all member_keys for 1-click restore,
+            // and `grouped_text` carrying the regrouped text for an accurate `Fair` flip (`F1`).
+            let primary = saves[0];
+            let mut m = death_round_mistake(primary, false);
+            let mut restored_preview = m.clone();
+            append_extra_ready_saves(&mut restored_preview, primary, &saves);
+            m.grouped_text = Some(restored_preview.text);
+            m.dismissed = true;
+            m.triple_count = *triple_counts
+                .get(&(m.at_ms, m.rule_slug.clone()))
+                .unwrap_or(&0);
+            m.member_keys = saves
+                .iter()
+                .map(|d| (death_rule_slug(d.rule).to_string(), d.finding.fact.clone()))
+                .collect();
+            death_groups.push((m, Vec::new()));
+        } else {
+            let primary = active_saves[0];
+            let mut m = death_round_mistake(primary, false);
+            append_extra_ready_saves(&mut m, primary, &active_saves);
+            m.triple_count = *triple_counts
+                .get(&(m.at_ms, m.rule_slug.clone()))
+                .unwrap_or(&0);
+            m.member_keys = active_saves
+                .iter()
+                .map(|d| (death_rule_slug(d.rule).to_string(), d.finding.fact.clone()))
+                .collect();
+            m.dismissed = is_dismissed_by_matcher(
+                filter,
+                &r.id,
+                m.at_ms,
+                &m.rule_slug,
+                &m.text,
+                m.triple_count as usize,
+            );
+            let live = if m.dismissed {
+                Vec::new()
+            } else {
+                active_saves
+            };
+            death_groups.push((m, live));
+        }
+    }
+
+    // 5. Populate triple_count & dismissed independently on all non-death owner candidates.
+    for m in &mut non_death {
+        m.triple_count = *triple_counts
+            .get(&(m.at_ms, m.rule_slug.clone()))
+            .unwrap_or(&0);
+        m.dismissed = is_dismissed_by_matcher(
+            filter,
+            &r.id,
+            m.at_ms,
+            &m.rule_slug,
+            &m.text,
+            m.triple_count as usize,
+        );
+    }
+
+    // 6. Post-filter merge of `trk.calm` + `trk.followup` when BOTH are unmuted and undismissed
+    // within 250 ms.
+    let mut suppress_followup = vec![false; non_death.len()];
+    let mut calm_merged = vec![false; non_death.len()];
+    for fi in 0..non_death.len() {
+        if non_death[fi].rule_slug != "trk.followup" || non_death[fi].dismissed {
+            continue;
+        }
+        let f_at = non_death[fi].at_ms;
+        if let Some(ci) = (0..non_death.len()).find(|&ci| {
+            !calm_merged[ci]
+                && non_death[ci].rule_slug == "trk.calm"
+                && !non_death[ci].dismissed
+                && non_death[ci].at_ms.abs_diff(f_at) <= 250
+        }) {
+            let note = if !non_death[fi].example.is_empty()
+                && non_death[fi].example != non_death[fi].text
+            {
+                non_death[fi].example.clone()
+            } else {
+                non_death[fi].tip.clone()
+            };
+            if !note.is_empty() && !non_death[ci].tip.contains(&note) {
+                if !non_death[ci].tip.is_empty() {
+                    non_death[ci].tip.push(' ');
+                }
+                non_death[ci].tip.push_str(&note);
+            }
+            calm_merged[ci] = true;
+            suppress_followup[fi] = true;
+        }
+    }
+    let mut idx = 0usize;
+    non_death.retain(|_| {
+        let keep = !suppress_followup[idx];
+        idx += 1;
+        keep
+    });
+
+    (death_groups, non_death)
+}
+
+/// Canonical mistake projection for one round including locally dismissed owner rows
+/// (`dismissed = true`), with `filter.muted_rules` excluded, post-mute death grouping, and
+/// post-filter `trk.calm`/`trk.followup` merge.
+pub fn round_mistakes_with_dismissed(
+    r: &Round,
+    include_lobby: bool,
+    filter: &MistakeFilter,
+) -> Vec<RoundMistake> {
+    if r.bracket.is_bg() {
+        return Vec::new();
+    }
+    let (death_groups, non_death) = project_owner_mistakes(r, filter);
+    let mut out: Vec<RoundMistake> = death_groups.into_iter().map(|(m, _)| m).collect();
+    out.extend(non_death);
+
+    if include_lobby {
+        let mut lobby_map: BTreeMap<DeathGroupKey, Vec<&DeathFinding>> = BTreeMap::new();
+        let mut lobby_order: Vec<DeathGroupKey> = Vec::new();
+        for d in r.death_findings.iter().filter(|d| {
+            d.actor.side != Side::Owner && !filter.muted_rules.contains(death_rule_slug(d.rule))
+        }) {
+            let key = (
+                d.actor.side,
+                d.actor.slot,
+                d.victim.side,
+                d.victim.slot,
+                d.finding.at_ms,
+            );
+            if !lobby_map.contains_key(&key) {
+                lobby_order.push(key);
+            }
+            lobby_map.entry(key).or_default().push(d);
+        }
+        for key in lobby_order {
+            let mut saves = lobby_map.remove(&key).unwrap_or_default();
+            saves.sort_by_key(|d| death_save_rank_key(d));
+            let primary = saves[0];
+            let mut m = death_round_mistake(primary, true);
+            append_extra_ready_saves(&mut m, primary, &saves);
+            m.triple_count = 0;
+            m.dismissed = false;
+            out.push(m);
         }
     }
     out
+}
+
+/// Active (unmuted, undismissed) mistake projection for one round.
+pub fn round_mistakes_filtered(
+    r: &Round,
+    include_lobby: bool,
+    filter: &MistakeFilter,
+) -> Vec<RoundMistake> {
+    round_mistakes_with_dismissed(r, include_lobby, filter)
+        .into_iter()
+        .filter(|m| !m.dismissed)
+        .collect()
+}
+
+/// Canonical mistake projection for one round, used identically by both Trends and Review.
+/// Owner death findings come first, followed by other owner findings, missed kicks, and
+/// execution slips. When `include_lobby` is true, teammate and enemy death findings are appended.
+pub fn round_mistakes(r: &Round, include_lobby: bool) -> Vec<RoundMistake> {
+    round_mistakes_filtered(r, include_lobby, &MistakeFilter::default())
 }
 
 /// Extract owner actionable mistakes for one round, backed directly by `round_mistakes(r, false)`.
@@ -601,7 +1054,31 @@ pub fn insights<M: Borrow<Match>>(
     window: TimeWindow,
     now_ms: i64,
 ) -> Insights {
-    let filtered = filter_matches(all_matches, spec, bracket, window, now_ms);
+    insights_filtered(
+        all_matches,
+        spec,
+        bracket,
+        window,
+        now_ms,
+        &MistakeFilter::default(),
+    )
+}
+
+/// Compute all six coaching insights (I1–I6) with local rule muting and `NotFair` dismissals applied.
+/// Excludes Battleground brackets (`ADR-0002`), muted rules, and dismissed owner mistakes from I1
+/// preventable/top_missed_save, I2, I3, and `shf.again`, while keeping I4, I5, I6, and raw `own_deaths` intact.
+pub fn insights_filtered<M: Borrow<Match>>(
+    all_matches: &[M],
+    spec: Option<&str>,
+    bracket: Option<&str>,
+    window: TimeWindow,
+    now_ms: i64,
+    filter: &MistakeFilter,
+) -> Insights {
+    let filtered: Vec<(usize, &Match)> = filter_matches(all_matches, spec, bracket, window, now_ms)
+        .into_iter()
+        .filter(|(_, m)| !m.bracket.is_bg())
+        .collect();
     let filtered_refs: Vec<&Match> = filtered.iter().map(|(_, m)| *m).collect();
     let rec = records(&filtered_refs);
 
@@ -668,7 +1145,11 @@ pub fn insights<M: Borrow<Match>>(
         let mut shf_eligible_rounds: Vec<usize> = Vec::new();
         let mut shf_rule_rounds: BTreeMap<String, (BTreeSet<usize>, usize, u32)> = BTreeMap::new();
         for (ri, r) in m.rounds.iter().enumerate() {
+            if r.bracket.is_bg() {
+                continue;
+            }
             let scored = is_scored_round(r);
+            let (owner_death_groups, owner_non_death) = project_owner_mistakes(r, filter);
 
             // I1: deaths (own_deaths / preventable counted across all logged deaths; first_deaths across scored rounds)
             if let Some(d) = &r.death {
@@ -678,29 +1159,32 @@ pub fn insights<M: Borrow<Match>>(
                     round: ri,
                     at_ms: Some(d.at_ms),
                 });
-                let owner_saves: Vec<&DeathFinding> = r
-                    .death_findings
-                    .iter()
-                    .filter(|df| {
-                        df.actor.side == Side::Owner
+                let mut had_active_preventable = false;
+                for (dm, active_saves) in &owner_death_groups {
+                    if dm.dismissed {
+                        continue;
+                    }
+                    for df in active_saves {
+                        if df.actor.side == Side::Owner
                             && df.victim.side == Side::Owner
                             && matches!(df.rule, DeathRule::D1 | DeathRule::D2)
-                    })
-                    .collect();
-                if !owner_saves.is_empty() {
+                        {
+                            had_active_preventable = true;
+                            let e = missed_saves
+                                .entry(df.spell.clone())
+                                .or_insert((0, df.rule as u8));
+                            e.0 += 1;
+                            e.1 = e.1.min(df.rule as u8);
+                        }
+                    }
+                }
+                if had_active_preventable {
                     deaths.preventable_deaths += 1;
                     deaths.latest_preventable = Some(RoundRef {
                         match_id: m.id.clone(),
                         round: ri,
                         at_ms: Some(d.at_ms),
                     });
-                    for df in owner_saves {
-                        let e = missed_saves
-                            .entry(df.spell.clone())
-                            .or_insert((0, df.rule as u8));
-                        e.0 += 1;
-                        e.1 = e.1.min(df.rule as u8);
-                    }
                 }
                 if let Some((spec_label, dmg)) = lethal_enemy_spec(r, d) {
                     let e = lethal_specs.entry(spec_label).or_insert((0, 0));
@@ -755,12 +1239,17 @@ pub fn insights<M: Borrow<Match>>(
             } else {
                 supported_scored_rounds += 1;
                 matches_with_scored.insert(m.id.clone());
-                let mistakes = actionable_mistakes(r);
-                scored_mistake_counts.push(mistakes.len());
+                let active_mistakes: Vec<RoundMistake> = owner_death_groups
+                    .into_iter()
+                    .map(|(dm, _)| dm)
+                    .chain(owner_non_death)
+                    .filter(|rm| !rm.dismissed)
+                    .collect();
+                scored_mistake_counts.push(active_mistakes.len());
                 let mut round_kinds: BTreeMap<String, (MistakeImpact, usize, String, u32)> =
                     BTreeMap::new();
-                for x in mistakes {
-                    let e = round_kinds.entry(x.kind).or_insert((
+                for x in &active_mistakes {
+                    let e = round_kinds.entry(x.kind_title.clone()).or_insert((
                         x.impact,
                         0,
                         x.example.clone(),
@@ -770,7 +1259,7 @@ pub fn insights<M: Borrow<Match>>(
                         e.0 = x.impact;
                     }
                     e.1 += 1;
-                    e.2 = x.example;
+                    e.2 = x.example.clone();
                     e.3 = x.at_ms;
                 }
                 for (title, (impact, occ, example, at_ms)) in round_kinds {
@@ -804,16 +1293,16 @@ pub fn insights<M: Borrow<Match>>(
                 if m.bracket.is_shuffle() {
                     let shf_pos = shf_eligible_rounds.len();
                     shf_eligible_rounds.push(ri);
-                    for sl in &r.slips {
-                        if !is_tier1_slip(&sl.rule) {
+                    for rm in &active_mistakes {
+                        if !is_tier1_slip(&rm.rule_slug) {
                             continue;
                         }
                         let entry = shf_rule_rounds
-                            .entry(sl.rule.clone())
-                            .or_insert_with(|| (BTreeSet::new(), ri, sl.at_ms));
+                            .entry(rm.rule_slug.clone())
+                            .or_insert_with(|| (BTreeSet::new(), ri, rm.at_ms));
                         entry.0.insert(shf_pos);
                         entry.1 = ri;
-                        entry.2 = sl.at_ms;
+                        entry.2 = rm.at_ms;
                     }
                 }
             }
@@ -1026,7 +1515,8 @@ pub fn insights<M: Borrow<Match>>(
             let mut prior_counts: Vec<usize> = Vec::new();
             for m in all_matches {
                 let m = m.borrow();
-                if spec.is_some_and(|s| m.own.label() != s)
+                if m.bracket.is_bg()
+                    || spec.is_some_and(|s| m.own.label() != s)
                     || bracket.is_some_and(|b| m.bracket != b)
                 {
                     continue;
@@ -1034,13 +1524,16 @@ pub fn insights<M: Borrow<Match>>(
                 if parse_timestamp_ms(&m.date).is_some_and(|ts| ts >= prior_start && ts < prior_end)
                 {
                     for r in &m.rounds {
+                        if r.bracket.is_bg() {
+                            continue;
+                        }
                         if is_scored_round(r) {
                             if !is_verified_build(&r.replay.build) {
                                 trend.unsupported_rounds += 1;
                             } else if !has_current_rules(r) {
                                 trend.older_rule_rounds += 1;
                             } else {
-                                prior_counts.push(actionable_mistakes(r).len());
+                                prior_counts.push(round_mistakes_filtered(r, false, filter).len());
                             }
                         }
                     }

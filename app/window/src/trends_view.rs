@@ -473,8 +473,9 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             (title, h.title.clone(), col, note, INK2, tip)
         }
         None => {
+            let builds = engine::VERIFIED_BUILDS.join(", ");
             let note = if ins.habits.scored_rounds == 0 && ins.habits.unsupported_rounds > 0 {
-                "Requires build 12.1.7 logs".into()
+                format!("Requires build {builds} logs")
             } else if ins.habits.scored_rounds == 0 && ins.habits.older_rule_rounds > 0 {
                 format!("Requires v{} coaching rules", engine::RULE_VERSION)
             } else if ins.habits.needs_matches > 0 {
@@ -540,7 +541,8 @@ fn row_executive(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
         None => {
             let (mut note, mut tip) = trend_sample_copy(t);
             if t.overall_rate.is_none() && t.scored_rounds == 0 && t.unsupported_rounds > 0 {
-                note = "Requires build 12.1.7 logs".into();
+                let builds = engine::VERIFIED_BUILDS.join(", ");
+                note = format!("Requires build {builds} logs");
                 tip = format!(
                     "{} scored rounds from unsupported WoW builds were excluded from Mistake Trend.",
                     t.unsupported_rounds
@@ -805,7 +807,10 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
         None if tp.valid_rounds == 0 && tp.unsupported_rounds > 0 => (
             "–".into(),
             MUTED,
-            "Requires build 12.1.7 readiness logs".into(),
+            format!(
+                "Requires build {} readiness logs",
+                engine::VERIFIED_BUILDS.join(", ")
+            ),
             MUTED,
         ),
         None if tp.valid_rounds == 0 && tp.older_rule_rounds > 0 => (
@@ -829,7 +834,10 @@ fn row_execution(app: &mut App, ui: &mut Ui, ins: &Insights, nav_list: &[usize])
             tp.medallion_cc_within_6s,
             tp.medallion_uses
         ),
-        None => "Requires 5 scored rounds on build 12.1.7 with control cooldown estimates.".into(),
+        None => format!(
+            "Requires 5 scored rounds on build {} with control cooldown estimates.",
+            engine::VERIFIED_BUILDS.join(", ")
+        ),
     };
     if tp.older_rule_rounds > 0 {
         tp_tip.push_str(&format!(
@@ -1160,7 +1168,7 @@ fn repeat_list(
     if !shuffle_repeats.is_empty() {
         ui.add_space(6.0);
         ui.label(
-            RichText::new("SAME SLIP ACROSS SHUFFLE ROUNDS")
+            RichText::new("SAME MISTAKE ACROSS SHUFFLE ROUNDS")
                 .font(semi(11.5))
                 .color(MUTED),
         );

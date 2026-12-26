@@ -164,7 +164,7 @@ fn cleanup(s: &Segment, death: &Event, dead: &BTreeSet<UnitId>, events: &[Event]
 }
 
 pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> {
-    if !is_supported_build(&s.r.replay.build) || !s.r.complete {
+    if !is_supported_build(&s.r.replay.build) || !s.r.complete || s.r.bracket.is_bg() {
         return vec![];
     }
     let mut rows = vec![];
@@ -291,18 +291,18 @@ pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> 
                 );
                 let tip = if external && distance_yd.is_none() {
                     format!(
-                        "Review {} before the last hit. Range and line of sight are unknown.",
-                        save.name
+                        "{} was estimated ready before {} -> pre-position and trade {} before lethal pressure lands. Range and line of sight are unknown.",
+                        save.name, hit.name, save.name
                     )
                 } else if external {
                     format!(
-                        "Review {} before the last hit. Line of sight is unknown.",
-                        save.name
+                        "{} was estimated ready before {} -> press {} earlier on {patient} when enemy burst starts. Line of sight is unknown.",
+                        save.name, hit.name, save.name
                     )
                 } else {
                     format!(
-                        "Check whether {} could have covered the final {} hit.",
-                        save.name, hit.name
+                        "{} was estimated ready before the lethal {} hit -> press {} earlier when enemy burst or low health starts.",
+                        save.name, hit.name, save.name
                     )
                 };
                 rows.push(DeathFinding {

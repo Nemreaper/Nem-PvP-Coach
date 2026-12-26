@@ -8,15 +8,23 @@
 //! - Strict 3-component SemVer comparison ignoring drafts and prereleases.
 //! - Browser open strictly restricted to verified `https://github.com/Nemreaper/Nem-PvP-Coach/releases/` URLs.
 
+use crate::self_update::{
+    DownloadProgress, InstallCapability, RealFileOps, ReleaseAsset, SelfUpdateConfig,
+    SelfUpdateError, StagedUpdate, TargetPlatform, UreqTransport, absolutize_cli_path,
+    check_install_capability, download_and_stage_with,
+};
 use eframe::egui;
 use serde::Deserialize;
 use std::{
     fmt,
     io::{self, Read},
+    path::{Path, PathBuf},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -36,11 +44,49 @@ const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const BTN_CHECK_FOR_UPDATES: &str = "Check for updates";
 pub const STATUS_CHECKING: &str = "Checking for updates…";
 pub const LINK_RELEASE_NOTES: &str = "Release notes";
+pub const BTN_DOWNLOAD_UPDATE: &str = "Download update";
 pub const BTN_DOWNLOAD_ON_GITHUB: &str = "Download on GitHub";
 pub const BTN_RETRY: &str = "Retry";
+pub const BTN_CANCEL: &str = "Cancel";
+pub const BTN_CLOSE_AND_INSTALL_NOW: &str = "Close & Install Now";
+pub const BTN_LATER: &str = "Later";
 pub const BTN_OPEN_GITHUB_RELEASE: &str = "Open GitHub Release";
+pub const STATUS_VERIFYING: &str = "Verifying SHA-256 checksum...";
+pub const STATUS_INSTALLING: &str = "Installing update and restarting...";
 pub const ERR_OFFLINE_CHECK: &str =
     "Couldn't check for updates. Check your connection and try again, or open GitHub Releases.";
+
+/// Builds relaunch CLI arguments, preserving an absolutized `--data-dir <path>` when explicitly
+/// passed and never forwarding `--shot` or transient view flags.
+pub fn build_relaunch_args(cli_data_dir: Option<&Path>) -> Vec<String> {
+    match cli_data_dir {
+        Some(dir) => vec![
+            "--data-dir".to_string(),
+            absolutize_cli_path(dir).to_string_lossy().into_owned(),
+        ],
+        None => Vec::new(),
+    }
+}
+
+/// Builds the canonical `SelfUpdateConfig` for `Nem PvP Coach`.
+pub fn pvp_coach_self_update_config(
+    data_dir: PathBuf,
+    cli_data_dir: Option<&Path>,
+) -> SelfUpdateConfig {
+    SelfUpdateConfig {
+        repo_name: "Nem-PvP-Coach",
+        app_display_name: "Nem PvP Coach",
+        windows_zip_pattern: "Nem-PvP-Coach-v{version}-windows-x64.zip",
+        macos_zip_pattern: "Nem-PvP-Coach-v{version}-macos-universal.zip",
+        windows_primary_exe: "NemPvPCoach.exe",
+        windows_companion_exes: &[],
+        macos_app_bundle: "Nem PvP Coach.app",
+        macos_primary_exe: "NemPvPCoach",
+        data_dir,
+        user_agent: format!("Nem-PvP-Coach/{CURRENT_VERSION}"),
+        relaunch_args: build_relaunch_args(cli_data_dir),
+    }
+}
 
 pub fn label_pill_update(version: &str) -> String {
     format!("Update v{version}")
@@ -107,6 +153,7 @@ pub struct ReleaseInfo {
     pub tag: String,
     pub release_url: String,
     pub summary: String,
+    pub assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,9 +164,25 @@ pub enum UpdateStatus {
     },
     UpToDate,
     Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        progress: DownloadProgress,
+    },
+    Verifying {
+        info: ReleaseInfo,
+    },
+    ReadyToInstall {
+        info: ReleaseInfo,
+        staged: StagedUpdate,
+    },
+    Installing {
+        info: ReleaseInfo,
+    },
     Error {
         message: String,
         release_url: String,
+        retry_info: Option<ReleaseInfo>,
+        can_retry: bool,
     },
 }
 
@@ -134,10 +197,23 @@ enum UpdateEvent {
     CheckFailed { manual: bool },
 }
 
+enum DownloadEvent {
+    Progress(DownloadProgress),
+    Verifying,
+    Done(Result<StagedUpdate, SelfUpdateError>),
+}
+
 /// Owns the background update-checker thread handle and UI-facing update state.
 pub struct Updater {
-    tx: Sender<UpdateCmd>,
+    ctx: egui::Context,
+    tx: Option<Sender<UpdateCmd>>,
     rx: Receiver<UpdateEvent>,
+    handle: Option<JoinHandle<()>>,
+    download_rx: Option<Receiver<DownloadEvent>>,
+    download_cancel: Option<Arc<AtomicBool>>,
+    download_handle: Option<JoinHandle<()>>,
+    capability: Option<InstallCapability>,
+    install_in_progress: bool,
     pub status: UpdateStatus,
     pub drawer_open: bool,
     pub snoozed_version: Option<String>,
@@ -156,15 +232,24 @@ impl Updater {
     {
         let (tx, cmd_rx) = channel();
         let (ev_tx, rx) = channel();
+        let worker_ctx = ctx.clone();
 
-        let spawned = spawner(Box::new(move || {
-            worker_loop(ctx, cmd_rx, ev_tx);
+        let handle = spawner(Box::new(move || {
+            worker_loop(worker_ctx, cmd_rx, ev_tx);
         }))
-        .is_ok();
+        .ok();
+        let spawned = handle.is_some();
 
         let mut updater = Self {
-            tx,
+            ctx,
+            tx: Some(tx),
             rx,
+            handle,
+            download_rx: None,
+            download_cancel: None,
+            download_handle: None,
+            capability: None,
+            install_in_progress: false,
             status: UpdateStatus::Idle,
             drawer_open: false,
             snoozed_version: None,
@@ -175,24 +260,236 @@ impl Updater {
         updater
     }
 
+    pub fn install_in_progress(&self) -> bool {
+        self.install_in_progress
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.install_in_progress
+            || matches!(
+                self.status,
+                UpdateStatus::Checking { .. }
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Verifying { .. }
+                    | UpdateStatus::Installing { .. }
+            )
+    }
+
+    pub fn capability(&mut self) -> InstallCapability {
+        if let Some(cap) = &self.capability {
+            return cap.clone();
+        }
+        let cap = check_install_capability(&RealFileOps);
+        self.capability = Some(cap.clone());
+        cap
+    }
+
+    #[cfg(test)]
+    pub fn set_test_capability(&mut self, cap: InstallCapability) {
+        self.capability = Some(cap);
+    }
+
+    #[cfg(test)]
+    pub fn is_check_worker_alive(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Releases and joins the background update-checker thread before in-place binary swap.
+    pub fn shutdown_check_worker(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(flag) = self.download_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.download_rx = None;
+        if let Some(handle) = self.download_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Restarts the background update-checker thread after a rolled-back install failure.
+    pub fn restart_check_worker(&mut self) {
+        self.shutdown_check_worker();
+        let (tx, cmd_rx) = channel();
+        let (ev_tx, rx) = channel();
+        let worker_ctx = self.ctx.clone();
+        let handle = std::thread::Builder::new()
+            .name("updater".into())
+            .spawn(move || {
+                worker_loop(worker_ctx, cmd_rx, ev_tx);
+            })
+            .ok();
+        self.tx = Some(tx);
+        self.rx = rx;
+        self.handle = handle;
+    }
+
     pub fn start_check(&mut self, manual: bool) {
-        if matches!(self.status, UpdateStatus::Checking { .. }) {
+        if self.is_busy() {
             return;
         }
         if manual {
             self.snoozed_version = None;
         }
-        if self.tx.send(UpdateCmd::Check { manual }).is_ok() {
+        let sent = self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(UpdateCmd::Check { manual }).is_ok());
+        if sent {
             self.status = UpdateStatus::Checking { manual };
         } else {
             self.status = UpdateStatus::Error {
                 message: ERR_OFFLINE_CHECK.to_string(),
                 release_url: RELEASES_PAGE_URL.to_string(),
+                retry_info: None,
+                can_retry: true,
             };
             if manual {
                 self.drawer_open = true;
             }
         }
+    }
+
+    /// Starts an asynchronous verified download into the per-PID staging directory.
+    pub fn start_download(&mut self, info: ReleaseInfo, config: SelfUpdateConfig) {
+        if self.is_busy() {
+            return;
+        }
+        if !matches!(self.capability(), InstallCapability::Supported) {
+            self.status = UpdateStatus::Available(info);
+            self.drawer_open = true;
+            return;
+        }
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.status = UpdateStatus::Error {
+                message: "Unable to locate current executable. Use Download on GitHub.".to_string(),
+                release_url: info.release_url.clone(),
+                retry_info: Some(info),
+                can_retry: true,
+            };
+            self.drawer_open = true;
+            return;
+        };
+
+        if let Some(prev_handle) = self.download_handle.take() {
+            let _ = prev_handle.join();
+        }
+        let (ev_tx, ev_rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let ctx = self.ctx.clone();
+        let version = info.version.clone();
+        let assets = info.assets.clone();
+        let platform = TargetPlatform::current();
+        let pid = std::process::id();
+
+        let spawned = std::thread::Builder::new()
+            .name("nem-update-download".into())
+            .spawn(move || {
+                let transport = UreqTransport::new(config.user_agent.clone());
+                let files = RealFileOps;
+                let tx_prog = ev_tx.clone();
+                let ctx_prog = ctx.clone();
+                let tx_ver = ev_tx.clone();
+                let ctx_ver = ctx.clone();
+                let res = download_and_stage_with(
+                    &config,
+                    platform,
+                    &version,
+                    &assets,
+                    &current_exe,
+                    pid,
+                    &transport,
+                    &files,
+                    &cancel_worker,
+                    move |progress| {
+                        let _ = tx_prog.send(DownloadEvent::Progress(progress));
+                        ctx_prog.request_repaint();
+                    },
+                    move || {
+                        let _ = tx_ver.send(DownloadEvent::Verifying);
+                        ctx_ver.request_repaint();
+                    },
+                );
+                let _ = ev_tx.send(DownloadEvent::Done(res));
+                ctx.request_repaint();
+            });
+
+        match spawned {
+            Ok(handle) => {
+                self.download_rx = Some(ev_rx);
+                self.download_cancel = Some(cancel);
+                self.download_handle = Some(handle);
+                self.snoozed_version = None;
+                self.drawer_open = true;
+                self.status = UpdateStatus::Downloading {
+                    info,
+                    progress: DownloadProgress {
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                    },
+                };
+            }
+            Err(err) => {
+                self.status = UpdateStatus::Error {
+                    message: format!(
+                        "Could not start update download ({err}). Try again or use Download on GitHub."
+                    ),
+                    release_url: info.release_url.clone(),
+                    retry_info: Some(info),
+                    can_retry: true,
+                };
+                self.drawer_open = true;
+            }
+        }
+    }
+
+    /// Requests cancellation of an active in-app download.
+    pub fn cancel_download(&mut self) {
+        if let Some(flag) = &self.download_cancel {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Defers installation when the user clicks "Later", keeping the verified update staged.
+    pub fn defer_install(&mut self) {
+        if matches!(self.status, UpdateStatus::ReadyToInstall { .. }) {
+            self.drawer_open = false;
+        }
+    }
+
+    /// Latches `install_in_progress = true` and transitions `ReadyToInstall` -> `Installing`.
+    pub fn begin_install(&mut self) -> Option<(ReleaseInfo, StagedUpdate)> {
+        if self.install_in_progress {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.status, UpdateStatus::Idle);
+        match prev {
+            UpdateStatus::ReadyToInstall { info, staged } => {
+                self.install_in_progress = true;
+                self.status = UpdateStatus::Installing { info: info.clone() };
+                Some((info, staged))
+            }
+            other => {
+                self.status = other;
+                None
+            }
+        }
+    }
+
+    /// Clears `install_in_progress` and transitions to `Error` on swap/relaunch failure.
+    pub fn finish_install_error(&mut self, info: ReleaseInfo, err: SelfUpdateError) {
+        let can_retry = err.is_retryable();
+        self.install_in_progress = false;
+        self.status = UpdateStatus::Error {
+            message: err.user_message(),
+            release_url: info.release_url.clone(),
+            retry_info: can_retry.then_some(info),
+            can_retry,
+        };
+        self.drawer_open = true;
     }
 
     pub fn snooze_current(&mut self) {
@@ -203,8 +500,12 @@ impl Updater {
     }
 
     pub fn dismiss_drawer(&mut self) {
+        if self.install_in_progress {
+            return;
+        }
         match &self.status {
             UpdateStatus::Available(_) => self.snooze_current(),
+            UpdateStatus::ReadyToInstall { .. } => self.defer_install(),
             UpdateStatus::Error { .. } => {
                 self.status = UpdateStatus::Idle;
                 self.drawer_open = false;
@@ -221,6 +522,10 @@ impl Updater {
             UpdateStatus::Available(info) => {
                 self.snoozed_version.as_deref() != Some(info.version.as_str())
             }
+            UpdateStatus::Downloading { .. }
+            | UpdateStatus::Verifying { .. }
+            | UpdateStatus::ReadyToInstall { .. }
+            | UpdateStatus::Installing { .. } => true,
             UpdateStatus::Error { .. } => self.drawer_open,
             UpdateStatus::Idle | UpdateStatus::Checking { .. } | UpdateStatus::UpToDate => false,
         }
@@ -232,18 +537,24 @@ impl Updater {
             return None;
         }
         match &self.status {
-            UpdateStatus::Available(info) => Some(label_pill_update(&info.version)),
+            UpdateStatus::Available(info)
+            | UpdateStatus::Downloading { info, .. }
+            | UpdateStatus::Verifying { info }
+            | UpdateStatus::ReadyToInstall { info, .. }
+            | UpdateStatus::Installing { info } => Some(label_pill_update(&info.version)),
             UpdateStatus::Error { .. } => Some("Update".to_string()),
             UpdateStatus::Idle | UpdateStatus::Checking { .. } | UpdateStatus::UpToDate => None,
         }
     }
 
-    /// Drain background events from the update checker.
+    /// Drain background events from the update checker and active download worker.
     pub fn poll(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 UpdateEvent::Checking { manual } => {
-                    self.status = UpdateStatus::Checking { manual };
+                    if !self.install_in_progress {
+                        self.status = UpdateStatus::Checking { manual };
+                    }
                 }
                 UpdateEvent::UpToDate { manual } => {
                     self.status = UpdateStatus::UpToDate;
@@ -263,6 +574,8 @@ impl Updater {
                         self.status = UpdateStatus::Error {
                             message: ERR_OFFLINE_CHECK.to_string(),
                             release_url: RELEASES_PAGE_URL.to_string(),
+                            retry_info: None,
+                            can_retry: true,
                         };
                         self.drawer_open = true;
                     } else {
@@ -271,6 +584,95 @@ impl Updater {
                         self.drawer_open = false;
                     }
                 }
+            }
+        }
+
+        let mut download_finished = false;
+        let mut download_disconnected = false;
+        let mut events = Vec::new();
+        if let Some(rx) = &self.download_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        download_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events {
+            match ev {
+                DownloadEvent::Progress(progress) => {
+                    if let UpdateStatus::Downloading {
+                        progress: current, ..
+                    } = &mut self.status
+                    {
+                        *current = progress;
+                    }
+                }
+                DownloadEvent::Verifying => {
+                    if let UpdateStatus::Downloading { info, .. } = &self.status {
+                        self.status = UpdateStatus::Verifying { info: info.clone() };
+                    }
+                }
+                DownloadEvent::Done(result) => {
+                    download_finished = true;
+                    let info = match &self.status {
+                        UpdateStatus::Downloading { info, .. }
+                        | UpdateStatus::Verifying { info } => Some(info.clone()),
+                        _ => None,
+                    };
+                    if let Some(info) = info {
+                        match result {
+                            Ok(staged) => {
+                                self.status = UpdateStatus::ReadyToInstall { info, staged };
+                                self.drawer_open = true;
+                            }
+                            Err(SelfUpdateError::Cancelled) => {
+                                self.status = UpdateStatus::Available(info);
+                            }
+                            Err(err) => {
+                                let can_retry = err.is_retryable();
+                                self.status = UpdateStatus::Error {
+                                    message: err.user_message(),
+                                    release_url: info.release_url.clone(),
+                                    retry_info: can_retry.then_some(info),
+                                    can_retry,
+                                };
+                                self.drawer_open = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if download_disconnected && !download_finished {
+            download_finished = true;
+            let info = match &self.status {
+                UpdateStatus::Downloading { info, .. } | UpdateStatus::Verifying { info } => {
+                    Some(info.clone())
+                }
+                _ => None,
+            };
+            if let Some(info) = info {
+                self.status = UpdateStatus::Error {
+                    message:
+                        "Update download stopped unexpectedly. Try again or use Download on GitHub."
+                            .to_string(),
+                    release_url: info.release_url.clone(),
+                    retry_info: Some(info),
+                    can_retry: true,
+                };
+                self.drawer_open = true;
+            }
+        }
+        if download_finished {
+            self.download_rx = None;
+            self.download_cancel = None;
+            if let Some(handle) = self.download_handle.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -567,6 +969,8 @@ struct GhRelease {
     html_url: String,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -619,6 +1023,7 @@ pub fn parse_release_json(bytes: &[u8], current_version: &str) -> Result<CheckRe
         tag: rel.tag_name,
         release_url,
         summary: extract_summary(rel.body.as_deref()),
+        assets: rel.assets,
     }))
 }
 
@@ -982,6 +1387,8 @@ mod tests {
             UpdateStatus::Error {
                 message: ERR_OFFLINE_CHECK.to_string(),
                 release_url: RELEASES_PAGE_URL.to_string(),
+                retry_info: None,
+                can_retry: true,
             }
         );
         assert!(updater.drawer_open);
@@ -1013,6 +1420,8 @@ mod tests {
             UpdateStatus::Error {
                 message: ERR_OFFLINE_CHECK.to_string(),
                 release_url: RELEASES_PAGE_URL.to_string(),
+                retry_info: None,
+                can_retry: true,
             }
         );
         assert!(!updater.drawer_open);
@@ -1024,8 +1433,172 @@ mod tests {
             UpdateStatus::Error {
                 message: ERR_OFFLINE_CHECK.to_string(),
                 release_url: RELEASES_PAGE_URL.to_string(),
+                retry_info: None,
+                can_retry: true,
             }
         );
         assert!(updater.drawer_open);
+    }
+
+    #[test]
+    fn self_update_config_and_release_assets_wire_exact_pvp_coach_contract() {
+        let data_dir = PathBuf::from("custom-data-dir");
+        let rel_cli = PathBuf::from("relative-cli-data");
+        let cfg = pvp_coach_self_update_config(data_dir.clone(), Some(&rel_cli));
+        assert_eq!(cfg.repo_name, "Nem-PvP-Coach");
+        assert_eq!(cfg.app_display_name, "Nem PvP Coach");
+        assert_eq!(
+            cfg.expected_asset_name(TargetPlatform::Windows, "0.9.6")
+                .as_deref(),
+            Some("Nem-PvP-Coach-v0.9.6-windows-x64.zip")
+        );
+        assert_eq!(
+            cfg.expected_asset_name(TargetPlatform::MacOs, "0.9.6")
+                .as_deref(),
+            Some("Nem-PvP-Coach-v0.9.6-macos-universal.zip")
+        );
+        assert_eq!(
+            cfg.expected_asset_name(TargetPlatform::Other, "0.9.6"),
+            None
+        );
+        assert_eq!(cfg.windows_primary_exe, "NemPvPCoach.exe");
+        assert!(cfg.windows_companion_exes.is_empty());
+        assert_eq!(cfg.macos_app_bundle, "Nem PvP Coach.app");
+        assert_eq!(cfg.macos_primary_exe, "NemPvPCoach");
+        assert_eq!(cfg.data_dir, data_dir);
+        assert_eq!(cfg.user_agent, format!("Nem-PvP-Coach/{CURRENT_VERSION}"));
+
+        // Relative --data-dir is absolutized; None yields empty relaunch_args.
+        assert_eq!(cfg.relaunch_args.len(), 2);
+        assert_eq!(cfg.relaunch_args[0], "--data-dir");
+        let relaunch_path = PathBuf::from(&cfg.relaunch_args[1]);
+        assert!(
+            relaunch_path.is_absolute(),
+            "relaunch --data-dir must be absolutized: {:?}",
+            relaunch_path
+        );
+        assert!(relaunch_path.ends_with("relative-cli-data"));
+        assert!(build_relaunch_args(None).is_empty());
+
+        // Release JSON deserializes assets including optional GitHub API digest.
+        let payload = br###"{
+            "tag_name": "v0.9.6",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.9.6",
+            "body": "## Release\n- In-app updater.",
+            "assets": [
+                {
+                    "name": "Nem-PvP-Coach-v0.9.6-windows-x64.zip",
+                    "browser_download_url": "https://github.com/Nemreaper/Nem-PvP-Coach/releases/download/v0.9.6/Nem-PvP-Coach-v0.9.6-windows-x64.zip",
+                    "size": 5242880,
+                    "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            ]
+        }"###;
+        match parse_release_json(payload, "0.9.5").unwrap() {
+            CheckResult::Available(info) => {
+                assert_eq!(info.version, "0.9.6");
+                assert_eq!(info.assets.len(), 1);
+                assert_eq!(info.assets[0].name, "Nem-PvP-Coach-v0.9.6-windows-x64.zip");
+                assert_eq!(info.assets[0].size, 5_242_880);
+                assert_eq!(
+                    info.assets[0].digest.as_deref(),
+                    Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                );
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_install_error_honors_is_retryable_and_disconnected_download_recovers() {
+        use crate::self_update::UnrestoredBackup;
+
+        let ctx = egui::Context::default();
+        let mut updater = Updater::spawn(ctx, false);
+        let info = ReleaseInfo {
+            version: "0.9.6".into(),
+            tag: "v0.9.6".into(),
+            release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.9.6".into(),
+            summary: "Self-updater.".into(),
+            assets: Vec::new(),
+        };
+
+        // Non-retryable RollbackFailed disables retry, lists all unrestored paths, and never claims intact.
+        let rb = SelfUpdateError::RollbackFailed {
+            backup_path: PathBuf::from("NemPvPCoach.exe.old"),
+            target_path: PathBuf::from("NemPvPCoach.exe"),
+            cause: "locked".into(),
+            additional_failures: vec![UnrestoredBackup {
+                backup_path: PathBuf::from("extra.exe.old"),
+                target_path: PathBuf::from("extra.exe"),
+                cause: "locked".into(),
+            }],
+        };
+        assert!(!rb.is_retryable());
+        updater.finish_install_error(info.clone(), rb);
+        match &updater.status {
+            UpdateStatus::Error {
+                message,
+                retry_info,
+                can_retry,
+                ..
+            } => {
+                assert!(!can_retry, "RollbackFailed must not be retryable");
+                assert!(retry_info.is_none());
+                assert!(message.contains("NemPvPCoach.exe.old"), "{message}");
+                assert!(message.contains("extra.exe.old"), "{message}");
+                assert!(
+                    !message.to_ascii_lowercase().contains("intact"),
+                    "RollbackFailed must not claim previous version is intact: {message}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // Retryable SwapFailed keeps can_retry = true and retry_info = Some.
+        let swap = SelfUpdateError::SwapFailed("access denied".into());
+        assert!(swap.is_retryable());
+        updater.finish_install_error(info.clone(), swap);
+        match &updater.status {
+            UpdateStatus::Error {
+                retry_info,
+                can_retry,
+                ..
+            } => {
+                assert!(*can_retry);
+                assert!(retry_info.is_some());
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        // F6: Disconnected download channel transitions Downloading -> retryable Error instead of hanging.
+        let (dl_tx, dl_rx) = channel::<DownloadEvent>();
+        drop(dl_tx);
+        updater.download_rx = Some(dl_rx);
+        updater.status = UpdateStatus::Downloading {
+            info: info.clone(),
+            progress: DownloadProgress {
+                downloaded_bytes: 1024,
+                total_bytes: Some(4096),
+            },
+        };
+        updater.poll();
+        match &updater.status {
+            UpdateStatus::Error {
+                message,
+                retry_info,
+                can_retry,
+                ..
+            } => {
+                assert!(message.contains("stopped unexpectedly"), "{message}");
+                assert!(*can_retry);
+                assert!(retry_info.is_some());
+            }
+            other => panic!("expected Error after disconnect, got {other:?}"),
+        }
+        assert!(updater.download_rx.is_none());
+        updater.shutdown_check_worker();
     }
 }

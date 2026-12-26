@@ -11,10 +11,13 @@ const CONFIG_FILE: &str = "Config.lua";
 const LUA_FILE: &str = "NemPvPLogger.lua";
 const ICON_DIR: &str = "Media";
 const ICON_FILE: &str = "logo.tga";
+const ADDON_ICON_FILE: &str = "addon-icon.tga";
 
 const BUNDLED_TOC: &str = include_str!("../../../addon/NemPvPLogger/NemPvPLogger.toc");
 const BUNDLED_LUA: &str = include_str!("../../../addon/NemPvPLogger/NemPvPLogger.lua");
 const BUNDLED_ICON: &[u8] = include_bytes!("../../../addon/NemPvPLogger/Media/logo.tga");
+const BUNDLED_ADDON_ICON: &[u8] =
+    include_bytes!("../../../addon/NemPvPLogger/Media/addon-icon.tga");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AddonStatus {
@@ -63,6 +66,7 @@ pub fn detect_status(addons_dir: Option<&Path>, skipped: bool) -> AddonStatus {
         let toc_path = addon_dir.join(TOC_FILE);
         let lua_path = addon_dir.join(LUA_FILE);
         let icon_path = addon_dir.join(ICON_DIR).join(ICON_FILE);
+        let addon_icon_path = addon_dir.join(ICON_DIR).join(ADDON_ICON_FILE);
         if toc_path.is_file()
             && let Ok(toc) = fs::read_to_string(&toc_path)
             && let Some(installed) = parse_toc_version(&toc)
@@ -78,7 +82,15 @@ pub fn detect_status(addons_dir: Option<&Path>, skipped: bool) -> AddonStatus {
             let icon_matches = fs::read(&icon_path)
                 .map(|bytes| bytes == BUNDLED_ICON)
                 .unwrap_or(false);
-            if installed == bundled && toc_matches && lua_matches && icon_matches {
+            let addon_icon_matches = fs::read(&addon_icon_path)
+                .map(|bytes| bytes == BUNDLED_ADDON_ICON)
+                .unwrap_or(false);
+            if installed == bundled
+                && toc_matches
+                && lua_matches
+                && icon_matches
+                && addon_icon_matches
+            {
                 return AddonStatus::Installed {
                     version: installed.to_string(),
                 };
@@ -109,6 +121,11 @@ pub fn install_or_update(addons_dir: &Path, modes: LogModes) -> Result<String, S
         .map_err(|e| format!("Could not write {LUA_FILE}: {e}"))?;
     write_atomic_bytes(&addon_dir.join(ICON_DIR).join(ICON_FILE), BUNDLED_ICON)
         .map_err(|e| format!("Could not write {ICON_DIR}/{ICON_FILE}: {e}"))?;
+    write_atomic_bytes(
+        &addon_dir.join(ICON_DIR).join(ADDON_ICON_FILE),
+        BUNDLED_ADDON_ICON,
+    )
+    .map_err(|e| format!("Could not write {ICON_DIR}/{ADDON_ICON_FILE}: {e}"))?;
     write_atomic(&addon_dir.join(TOC_FILE), BUNDLED_TOC)
         .map_err(|e| format!("Could not write {TOC_FILE}: {e}"))?;
     Ok(bundled_version().to_string())
@@ -167,7 +184,8 @@ mod tests {
         // P1-4: TOC declares per-character SavedVariable and Lua restores it only on /reload + active logging.
         assert!(BUNDLED_TOC.contains("## SavedVariablesPerCharacter: NemPvPLoggerOwned"));
         assert!(
-            BUNDLED_TOC.contains("## IconTexture: Interface\\AddOns\\NemPvPLogger\\Media\\logo")
+            BUNDLED_TOC
+                .contains("## IconTexture: Interface\\AddOns\\NemPvPLogger\\Media\\addon-icon")
         );
         assert!(BUNDLED_LUA.contains("isReloadingUi == true"));
         assert!(BUNDLED_LUA.contains("NemPvPLoggerOwned == true and queryLogging() == true"));
@@ -200,6 +218,35 @@ mod tests {
     }
 
     #[test]
+    fn bundled_addon_icon_is_valid_uncompressed_32bit_128x128_tga() {
+        const HEADER_LEN: usize = 18;
+        const PIXEL_BYTES: usize = 128 * 128 * 4;
+        assert!(
+            BUNDLED_ADDON_ICON.len() >= HEADER_LEN + PIXEL_BYTES,
+            "TGA too short: {} bytes",
+            BUNDLED_ADDON_ICON.len()
+        );
+        assert_eq!(BUNDLED_ADDON_ICON[0], 0, "expected 0 ID length");
+        assert_eq!(BUNDLED_ADDON_ICON[1], 0, "expected no color map");
+        assert_eq!(
+            BUNDLED_ADDON_ICON[2], 2,
+            "expected uncompressed true-color TGA (type 2)"
+        );
+        let width = u16::from_le_bytes([BUNDLED_ADDON_ICON[12], BUNDLED_ADDON_ICON[13]]);
+        let height = u16::from_le_bytes([BUNDLED_ADDON_ICON[14], BUNDLED_ADDON_ICON[15]]);
+        assert_eq!((width, height), (128, 128));
+        assert_eq!(
+            BUNDLED_ADDON_ICON[16], 32,
+            "expected 32-bit RGBA pixel depth"
+        );
+        assert_eq!(
+            BUNDLED_ADDON_ICON[17] & 0x0F,
+            8,
+            "expected 8 alpha channel bits"
+        );
+    }
+
+    #[test]
     fn status_requires_exact_bundled_icon_bytes() {
         let base = std::env::temp_dir().join(format!("mc-addon-icon-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -209,7 +256,12 @@ mod tests {
         install_or_update(&addons, LogModes::default()).unwrap();
         let bundled = bundled_version();
         let icon_path = addons.join(ADDON_DIR_NAME).join(ICON_DIR).join(ICON_FILE);
+        let addon_icon_path = addons
+            .join(ADDON_DIR_NAME)
+            .join(ICON_DIR)
+            .join(ADDON_ICON_FILE);
         assert_eq!(fs::read(&icon_path).unwrap(), BUNDLED_ICON);
+        assert_eq!(fs::read(&addon_icon_path).unwrap(), BUNDLED_ADDON_ICON);
         assert_eq!(
             detect_status(Some(&addons), false),
             AddonStatus::Installed {
@@ -217,35 +269,40 @@ mod tests {
             }
         );
 
-        // Corrupt/stale icon bytes must report UpdateAvailable.
-        fs::write(&icon_path, b"stale-icon").unwrap();
-        assert_eq!(
-            detect_status(Some(&addons), false),
-            AddonStatus::UpdateAvailable {
-                installed: bundled.into(),
-                bundled: bundled.into(),
-            }
-        );
+        for (path, expected) in [
+            (&icon_path, BUNDLED_ICON),
+            (&addon_icon_path, BUNDLED_ADDON_ICON),
+        ] {
+            // Corrupt/stale icon bytes must report UpdateAvailable.
+            fs::write(path, b"stale-icon").unwrap();
+            assert_eq!(
+                detect_status(Some(&addons), false),
+                AddonStatus::UpdateAvailable {
+                    installed: bundled.into(),
+                    bundled: bundled.into(),
+                }
+            );
 
-        // Missing icon file must also report UpdateAvailable.
-        fs::remove_file(&icon_path).unwrap();
-        assert_eq!(
-            detect_status(Some(&addons), false),
-            AddonStatus::UpdateAvailable {
-                installed: bundled.into(),
-                bundled: bundled.into(),
-            }
-        );
+            // Missing icon file must also report UpdateAvailable.
+            fs::remove_file(path).unwrap();
+            assert_eq!(
+                detect_status(Some(&addons), false),
+                AddonStatus::UpdateAvailable {
+                    installed: bundled.into(),
+                    bundled: bundled.into(),
+                }
+            );
 
-        // Reinstall restores exact icon bytes and Installed status.
-        install_or_update(&addons, LogModes::default()).unwrap();
-        assert_eq!(fs::read(&icon_path).unwrap(), BUNDLED_ICON);
-        assert_eq!(
-            detect_status(Some(&addons), false),
-            AddonStatus::Installed {
-                version: bundled.into(),
-            }
-        );
+            // Reinstall restores exact icon bytes and Installed status.
+            install_or_update(&addons, LogModes::default()).unwrap();
+            assert_eq!(fs::read(path).unwrap(), expected);
+            assert_eq!(
+                detect_status(Some(&addons), false),
+                AddonStatus::Installed {
+                    version: bundled.into(),
+                }
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -375,6 +432,10 @@ mod tests {
             assert_eq!(
                 fs::read(addon_dir.join(ICON_DIR).join(ICON_FILE)).unwrap(),
                 BUNDLED_ICON
+            );
+            assert_eq!(
+                fs::read(addon_dir.join(ICON_DIR).join(ADDON_ICON_FILE)).unwrap(),
+                BUNDLED_ADDON_ICON
             );
             assert_eq!(
                 fs::read_to_string(addon_dir.join(TOC_FILE)).unwrap(),

@@ -165,6 +165,30 @@ impl LogModes {
     }
 }
 
+/// Review severity filter persisted in `settings.json`.
+/// Uses a lenient deserializer so unrecognized strings fall back to `All` without
+/// triggering a `.bad` settings quarantine (`MN-N6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactFilter {
+    #[default]
+    All,
+    CriticalHigh,
+}
+
+impl<'de> Deserialize<'de> for ImpactFilter {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            Some("critical_high") => Self::CriticalHigh,
+            _ => Self::All,
+        })
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Settings {
     pub logs_dir: Option<PathBuf>,
@@ -177,6 +201,12 @@ pub struct Settings {
     pub logger_skipped: bool,
     #[serde(default)]
     pub log_modes: LogModes,
+    /// Rule slugs muted locally by the player (sorted, deduped; unknown slugs ignored harmlessly).
+    #[serde(default)]
+    pub muted_rules: Vec<String>,
+    /// Persisted Review impact filter (`all` or `critical_high`).
+    #[serde(default)]
+    pub review_impact_filter: ImpactFilter,
 }
 impl Settings {
     /// Load `settings.json`, returning `Ok(Default)` only if the file does not exist.
@@ -199,13 +229,8 @@ impl Settings {
     }
 }
 
-/// R27 user calibration verdict for a flagged mistake in Review.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CalibrationVerdict {
-    Fair,
-    NotFair,
-}
+/// R27 user calibration verdict for a flagged mistake in Review (re-exported from `engine`).
+pub use engine::CalibrationVerdict;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationEntry {
@@ -214,6 +239,15 @@ pub struct CalibrationEntry {
     pub rule: String,
     pub fact: String,
     pub verdict: CalibrationVerdict,
+}
+
+fn entry_key(e: &CalibrationEntry) -> (&str, u32, &str, &str) {
+    (
+        e.round_id.as_str(),
+        e.at_ms,
+        e.rule.as_str(),
+        e.fact.as_str(),
+    )
 }
 
 /// Local persistence for R27 fair / not-fair rule calibration judgments (`calibration.json`).
@@ -246,6 +280,26 @@ impl CalibrationStore {
         CALIBRATION_FILE.save(dir, self)
     }
 
+    /// Build the engine `MistakeFilter` carrying EVERY calibration entry (`Fair` and `NotFair`)
+    /// alongside muted rules so `stored_triple_count` matches identically on both sides (`MN-F5`).
+    pub fn to_mistake_filter(&self, muted_rules: &[String]) -> engine::MistakeFilter {
+        engine::MistakeFilter {
+            muted_rules: muted_rules.iter().cloned().collect(),
+            calibration: self
+                .entries
+                .iter()
+                .map(|e| engine::CalibrationRecord {
+                    round_id: e.round_id.clone(),
+                    at_ms: e.at_ms,
+                    rule: e.rule.clone(),
+                    fact: e.fact.clone(),
+                    verdict: e.verdict,
+                })
+                .collect(),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn verdict_for(
         &self,
         round_id: &str,
@@ -253,17 +307,37 @@ impl CalibrationStore {
         rule: &str,
         fact: &str,
     ) -> Option<CalibrationVerdict> {
-        self.entries
-            .iter()
-            .find(|e| {
-                e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact
-            })
-            .map(|e| e.verdict)
+        engine::match_calibration_index(&self.entries, round_id, at_ms, rule, fact, 0, entry_key)
+            .map(|idx| self.entries[idx].verdict)
+    }
+
+    /// Resolve verdict for a projected Review `Mistake` using the shared engine matcher and
+    /// `m.triple_count`. Legacy all-individually-dismissed death groups (`m.dismissed == true`)
+    /// report active `CalibrationVerdict::NotFair` even when no primary grouped entry exists.
+    pub fn verdict_for_mistake(
+        &self,
+        round_id: &str,
+        m: &crate::model::Mistake,
+    ) -> Option<CalibrationVerdict> {
+        let rule = m.rule.as_deref().unwrap_or("other");
+        if let Some(idx) = engine::match_calibration_index(
+            &self.entries,
+            round_id,
+            m.at_ms,
+            rule,
+            &m.text,
+            m.triple_count as usize,
+            entry_key,
+        ) {
+            return Some(self.entries[idx].verdict);
+        }
+        m.dismissed.then_some(CalibrationVerdict::NotFair)
     }
 
     /// Toggle a verdict for a specific finding and persist atomically.
     /// Clicking the already-active verdict clears it and returns `Ok(None)`.
     /// If reading or saving fails, leaves existing disk data untouched and returns `Err`.
+    #[allow(dead_code)]
     pub fn toggle(
         &mut self,
         dir: &Path,
@@ -273,20 +347,153 @@ impl CalibrationStore {
         fact: &str,
         verdict: CalibrationVerdict,
     ) -> Result<Option<CalibrationVerdict>, String> {
+        self.toggle_inner(
+            dir,
+            round_id,
+            at_ms,
+            rule,
+            fact,
+            1,
+            false,
+            &[],
+            None,
+            verdict,
+        )
+    }
+
+    /// Toggle a verdict for a projected Review `Mistake`, preserving `m.triple_count` and
+    /// single-click aggregate restore (`G1-D1`) on dismissed grouped death cards.
+    pub fn toggle_mistake(
+        &mut self,
+        dir: &Path,
+        round_id: &str,
+        m: &crate::model::Mistake,
+        verdict: CalibrationVerdict,
+    ) -> Result<Option<CalibrationVerdict>, String> {
+        let rule = m.rule.as_deref().unwrap_or("other");
+        self.toggle_inner(
+            dir,
+            round_id,
+            m.at_ms,
+            rule,
+            &m.text,
+            m.triple_count as usize,
+            m.dismissed,
+            &m.member_keys,
+            m.grouped_text.as_deref(),
+            verdict,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn toggle_inner(
+        &mut self,
+        dir: &Path,
+        round_id: &str,
+        at_ms: u32,
+        rule: &str,
+        fact: &str,
+        triple_count: usize,
+        dismissed: bool,
+        member_keys: &[(String, String)],
+        grouped_text: Option<&str>,
+        verdict: CalibrationVerdict,
+    ) -> Result<Option<CalibrationVerdict>, String> {
         if self.read_failed {
             let reloaded = Self::load(dir)?;
             self.entries = reloaded.entries;
             self.read_failed = false;
         }
         let prev = self.entries.clone();
-        let out = if let Some(idx) = self.entries.iter().position(|e| {
-            e.round_id == round_id && e.at_ms == at_ms && e.rule == rule && e.fact == fact
-        }) {
+        // G1-D1: When `dismissed == true && !member_keys.is_empty()` (e.g. an all-individually-dismissed
+        // legacy death group or a dismissed v7 grouped death card), run the aggregate restore clearing
+        // ALL matching `member_keys` `NotFair` entries BEFORE the ordinary single-entry exact-match
+        // toggle branch so sibling legacy entries are never left behind.
+        let out = if dismissed && !member_keys.is_empty() {
+            let mut removed_any = false;
+            self.entries.retain(|e| {
+                let is_member_not_fair = e.round_id == round_id
+                    && e.at_ms == at_ms
+                    && e.verdict == CalibrationVerdict::NotFair
+                    && member_keys
+                        .iter()
+                        .any(|(mr, mf)| e.rule == *mr && e.fact == *mf);
+                if is_member_not_fair {
+                    removed_any = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            // Also clear any grouped-card NotFair entry (v7 grouped dismissal case).
+            if let Some(idx) = engine::match_calibration_index(
+                &self.entries,
+                round_id,
+                at_ms,
+                rule,
+                fact,
+                triple_count,
+                entry_key,
+            ) && self.entries[idx].verdict == CalibrationVerdict::NotFair
+            {
+                self.entries.remove(idx);
+                removed_any = true;
+            }
+            if removed_any {
+                match verdict {
+                    CalibrationVerdict::NotFair => None,
+                    CalibrationVerdict::Fair => {
+                        // F1: Store the regrouped card's text when flipping a fully-dismissed
+                        // legacy death group to Fair so re-projection matches immediately.
+                        let fair_fact = grouped_text.unwrap_or(fact);
+                        if let Some(idx) = engine::match_calibration_index(
+                            &self.entries,
+                            round_id,
+                            at_ms,
+                            rule,
+                            fair_fact,
+                            triple_count,
+                            entry_key,
+                        ) {
+                            self.entries[idx].verdict = CalibrationVerdict::Fair;
+                            self.entries[idx].fact = fair_fact.to_string();
+                        } else {
+                            self.entries.push(CalibrationEntry {
+                                round_id: round_id.to_string(),
+                                at_ms,
+                                rule: rule.to_string(),
+                                fact: fair_fact.to_string(),
+                                verdict: CalibrationVerdict::Fair,
+                            });
+                        }
+                        Some(CalibrationVerdict::Fair)
+                    }
+                }
+            } else {
+                self.entries.push(CalibrationEntry {
+                    round_id: round_id.to_string(),
+                    at_ms,
+                    rule: rule.to_string(),
+                    fact: fact.to_string(),
+                    verdict,
+                });
+                Some(verdict)
+            }
+        } else if let Some(idx) = engine::match_calibration_index(
+            &self.entries,
+            round_id,
+            at_ms,
+            rule,
+            fact,
+            triple_count,
+            entry_key,
+        ) {
             if self.entries[idx].verdict == verdict {
                 self.entries.remove(idx);
                 None
             } else {
                 self.entries[idx].verdict = verdict;
+                self.entries[idx].fact = fact.to_string();
                 Some(verdict)
             }
         } else {
@@ -1102,6 +1309,8 @@ mod tests {
             addons_dir: Some(PathBuf::from("C:/WoW/_retail_/Interface/AddOns")),
             logger_skipped: false,
             log_modes: LogModes::default(),
+            muted_rules: Vec::new(),
+            review_impact_filter: ImpactFilter::All,
         };
         original_settings.save(&base).unwrap();
         let original_settings_bytes = fs::read(&settings_path).unwrap();
@@ -1356,5 +1565,211 @@ mod copy_tests {
             "newer"
         );
         fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod t03_tests {
+    use super::*;
+    use engine::{DeathFinding, DeathRule, Finding, Participant, Round, Side, Spec};
+
+    #[test]
+    fn t03_settings_lenient_impact_filter_unknown_slugs_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("mc-t03-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unknown string for `review_impact_filter` defaults cleanly to `All` with NO `.bad` backup (MN-N6).
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"review_impact_filter": "future_severity_tier", "muted_rules": ["ctl.empty", "future.unknown.slug"]}"#,
+        )
+        .unwrap();
+        let (loaded, notice) = Settings::load_with_notice(&dir).unwrap();
+        assert!(
+            notice.is_none(),
+            "unknown review_impact_filter must not quarantine settings.json: {notice:?}"
+        );
+        assert!(!dir.join("settings.json.bad").exists());
+        assert_eq!(loaded.review_impact_filter, ImpactFilter::All);
+        assert_eq!(
+            loaded.muted_rules,
+            vec!["ctl.empty".to_string(), "future.unknown.slug".to_string()]
+        );
+
+        // 2. Round-trip `critical_high` and `muted_rules`.
+        let mut s = loaded;
+        s.review_impact_filter = ImpactFilter::CriticalHigh;
+        s.save(&dir).unwrap();
+        let (reloaded, notice2) = Settings::load_with_notice(&dir).unwrap();
+        assert!(notice2.is_none());
+        assert_eq!(reloaded.review_impact_filter, ImpactFilter::CriticalHigh);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t03_g1_d1_calibration_toggle_restores_all_individually_dismissed_legacy_death_group() {
+        let dir = std::env::temp_dir().join(format!("mc-t03-g1d1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let owner = Participant {
+            side: Side::Owner,
+            slot: 1,
+            spec: Spec {
+                id: 70,
+                class: "Paladin".into(),
+                name: "Retribution".into(),
+            },
+        };
+        let fact_a =
+            "Divine Protection was estimated ready for you when you died after Chaos Bolt.";
+        let fact_b =
+            "Shield of Vengeance was estimated ready for you when you died after Chaos Bolt.";
+        let r = Round {
+            id: "r-g1d1".into(),
+            complete: true,
+            death_findings: vec![
+                DeathFinding {
+                    rule: DeathRule::D2,
+                    actor: owner.clone(),
+                    victim: owner.clone(),
+                    spell_id: 403876,
+                    spell: "Divine Protection".into(),
+                    lethal_source: "Chaos Bolt".into(),
+                    distance_yd: None,
+                    finding: Finding {
+                        round: 1,
+                        at_ms: 50_000,
+                        fact: fact_a.into(),
+                        confidence: "Medium".into(),
+                        tip: "Use Divine Protection.".into(),
+                        ..Default::default()
+                    },
+                },
+                DeathFinding {
+                    rule: DeathRule::D2,
+                    actor: owner.clone(),
+                    victim: owner,
+                    spell_id: 184662,
+                    spell: "Shield of Vengeance".into(),
+                    lethal_source: "Chaos Bolt".into(),
+                    distance_yd: None,
+                    finding: Finding {
+                        round: 1,
+                        at_ms: 50_000,
+                        fact: fact_b.into(),
+                        confidence: "Low".into(),
+                        tip: "Use Shield of Vengeance.".into(),
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Legacy v6 state: BOTH saves individually dismissed as NotFair.
+        let mut store = CalibrationStore {
+            entries: vec![
+                CalibrationEntry {
+                    round_id: r.id.clone(),
+                    at_ms: 50_000,
+                    rule: "death.d2".into(),
+                    fact: fact_a.into(),
+                    verdict: CalibrationVerdict::NotFair,
+                },
+                CalibrationEntry {
+                    round_id: r.id.clone(),
+                    at_ms: 50_000,
+                    rule: "death.d2".into(),
+                    fact: fact_b.into(),
+                    verdict: CalibrationVerdict::NotFair,
+                },
+            ],
+            read_failed: false,
+        };
+        store.save(&dir).unwrap();
+
+        let projected =
+            crate::model::mistakes_with_dismissed(&r, false, &store.to_mistake_filter(&[]));
+        assert_eq!(projected.len(), 1);
+        let m = &projected[0];
+        assert!(m.dismissed);
+        assert_eq!(m.text, fact_a);
+        assert_eq!(m.triple_count, 2);
+        assert_eq!(m.member_keys.len(), 2);
+        assert_eq!(
+            store.verdict_for_mistake(&r.id, m),
+            Some(CalibrationVerdict::NotFair)
+        );
+
+        // G1-D1: single click on NotFair must clear BOTH sibling member_keys entries BEFORE
+        // the ordinary single-entry exact-match branch!
+        let res = store
+            .toggle_mistake(&dir, &r.id, m, CalibrationVerdict::NotFair)
+            .unwrap();
+        assert_eq!(res, None);
+        assert!(
+            store.entries.is_empty(),
+            "G1-D1: ALL sibling member_keys NotFair entries must be cleared, remaining: {:?}",
+            store.entries
+        );
+        let reloaded = CalibrationStore::load(&dir).unwrap();
+        assert!(reloaded.entries.is_empty());
+
+        // Re-projecting now restores the active grouped card with both saves.
+        let restored =
+            crate::model::mistakes_with_dismissed(&r, false, &store.to_mistake_filter(&[]));
+        assert_eq!(restored.len(), 1);
+        assert!(!restored[0].dismissed);
+        assert!(
+            restored[0]
+                .text
+                .contains("also estimated ready: Shield of Vengeance")
+        );
+
+        // Also verify F1: flipping from all-individually-dismissed directly to Fair clears both
+        // NotFair entries, stores the regrouped card's text, and matches `Some(Fair)` on re-projection!
+        store.entries = vec![
+            CalibrationEntry {
+                round_id: r.id.clone(),
+                at_ms: 50_000,
+                rule: "death.d2".into(),
+                fact: fact_a.into(),
+                verdict: CalibrationVerdict::NotFair,
+            },
+            CalibrationEntry {
+                round_id: r.id.clone(),
+                at_ms: 50_000,
+                rule: "death.d2".into(),
+                fact: fact_b.into(),
+                verdict: CalibrationVerdict::NotFair,
+            },
+        ];
+        let flip = store
+            .toggle_mistake(&dir, &r.id, m, CalibrationVerdict::Fair)
+            .unwrap();
+        assert_eq!(flip, Some(CalibrationVerdict::Fair));
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].verdict, CalibrationVerdict::Fair);
+        assert!(
+            store.entries[0]
+                .fact
+                .contains("also estimated ready: Shield of Vengeance"),
+            "F1: Fair flip must persist the regrouped card text, got: {}",
+            store.entries[0].fact
+        );
+        let reprojected_fair =
+            crate::model::mistakes_with_dismissed(&r, false, &store.to_mistake_filter(&[]));
+        assert_eq!(reprojected_fair.len(), 1);
+        assert!(!reprojected_fair[0].dismissed);
+        assert_eq!(
+            store.verdict_for_mistake(&r.id, &reprojected_fair[0]),
+            Some(CalibrationVerdict::Fair),
+            "F1: re-projected regrouped card must preserve Fair verdict"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

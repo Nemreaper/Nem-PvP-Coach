@@ -136,6 +136,7 @@ fn auto_updater_ui_states_and_verbatim_microcopy() {
         tag: "v0.5.0".into(),
         release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.5.0".into(),
         summary: "Faster combat log review.".into(),
+        assets: Vec::new(),
     };
     app.page = Page::Matches;
     app.updater.status = UpdateStatus::Available(info.clone());
@@ -162,6 +163,8 @@ fn auto_updater_ui_states_and_verbatim_microcopy() {
     app.updater.status = UpdateStatus::Error {
         message: updater::ERR_OFFLINE_CHECK.into(),
         release_url: updater::RELEASES_PAGE_URL.into(),
+        retry_info: None,
+        can_retry: true,
     };
     let err = frame(&mut app, &ctx, size);
     assert!(err.contains(updater::ERR_OFFLINE_CHECK), "{err}");
@@ -212,6 +215,7 @@ fn banner_and_drawer_layout_heights_stay_compact() {
         tag: "v0.5.0".into(),
         release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.5.0".into(),
         summary: "Faster combat log review.".into(),
+        assets: Vec::new(),
     };
 
     for size in [egui::vec2(1280.0, 800.0), egui::vec2(960.0, 620.0)] {
@@ -229,6 +233,8 @@ fn banner_and_drawer_layout_heights_stay_compact() {
         app.updater.status = UpdateStatus::Error {
             message: updater::ERR_OFFLINE_CHECK.into(),
             release_url: updater::RELEASES_PAGE_URL.into(),
+            retry_info: None,
+            can_retry: true,
         };
         let h_err = measure(&ctx, size, &mut |ui| app.update_drawer(ui));
 
@@ -587,10 +593,7 @@ fn p9_disconnected_worker_surfaces_visible_error() {
     let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
     let (msg_tx, msg_rx) = std::sync::mpsc::channel();
     drop(msg_tx);
-    app.worker = crate::worker::Worker {
-        tx: cmd_tx,
-        rx: msg_rx,
-    };
+    app.worker = crate::worker::Worker::from_channels(cmd_tx, msg_rx);
     app.folder = Folder::Ok;
     app.importing = Some((0, 3));
 
@@ -652,10 +655,7 @@ fn p16_restored_log_clears_failed_snapshot_on_idle_refresh() {
     std::fs::write(&log_path, &log_text).unwrap();
     let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
     let (msg_tx, msg_rx) = std::sync::mpsc::channel();
-    app.worker = crate::worker::Worker {
-        tx: cmd_tx,
-        rx: msg_rx,
-    };
+    app.worker = crate::worker::Worker::from_channels(cmd_tx, msg_rx);
     msg_tx.send(Msg::Idle { files: 1 }).unwrap();
     app.poll(2.0);
 
@@ -703,10 +703,7 @@ fn n1_failed_reset_preserves_results_and_retry_resends_reset() {
 
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (msg_tx, msg_rx) = std::sync::mpsc::channel();
-    app.worker = crate::worker::Worker {
-        tx: cmd_tx,
-        rx: msg_rx,
-    };
+    app.worker = crate::worker::Worker::from_channels(cmd_tx, msg_rx);
 
     // Triggering Reset must NOT clear visible matches before the worker confirms deletion.
     app.reset_database();
@@ -1070,6 +1067,222 @@ fn p2_2_and_p2_3_async_startup_load_and_cached_mistakes() {
     app.lobby = !app.lobby;
     let c = app.cached_mistakes(&round);
     assert!(!std::rc::Rc::ptr_eq(&a, &c));
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
+    use crate::self_update::{DownloadProgress, InstallCapability, SelfUpdateError, StagedUpdate};
+    use std::path::PathBuf;
+
+    let dir = std::env::temp_dir().join(format!("mc-self-upd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        data_dir: Some(PathBuf::from("rel-pvp-data")),
+        shot: Some(dir.join("ignored-shot.png")),
+        page: Some("settings".into()),
+        no_detect: true,
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    let size = egui::vec2(1280.0, 800.0);
+
+    // 1. Relaunch args preserve absolutized --data-dir and NEVER forward --shot or --page.
+    let cfg = app.self_update_config();
+    assert_eq!(cfg.data_dir, dir);
+    assert_eq!(cfg.relaunch_args.len(), 2);
+    assert_eq!(cfg.relaunch_args[0], "--data-dir");
+    assert!(PathBuf::from(&cfg.relaunch_args[1]).is_absolute());
+    assert!(cfg.relaunch_args[1].ends_with("rel-pvp-data"));
+    assert!(!cfg.relaunch_args.iter().any(|a| a.contains("shot")));
+
+    let info = updater::ReleaseInfo {
+        version: "0.9.6".into(),
+        tag: "v0.9.6".into(),
+        release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.9.6".into(),
+        summary: "Self-updater release.".into(),
+        assets: Vec::new(),
+    };
+    let staged = StagedUpdate {
+        version: "0.9.6".into(),
+        sha256_hex: "0".repeat(64),
+        zip_path: dir.join("update.zip"),
+        staging_dir: dir.join("staging"),
+        install_target: dir.join("NemPvPCoach.exe"),
+        companions_to_swap: Vec::new(),
+    };
+
+    // 2. Drawer renders Supported vs ReadOnly/Unsupported Available, Downloading, Verifying,
+    //    ReadyToInstall, Installing, and RollbackFailed Error phases cleanly.
+    app.updater
+        .set_test_capability(InstallCapability::Supported);
+    app.updater.status = UpdateStatus::Available(info.clone());
+    app.updater.drawer_open = true;
+    let t_sup = frame(&mut app, &ctx, size);
+    assert!(t_sup.contains(updater::BTN_DOWNLOAD_UPDATE), "{t_sup}");
+    assert!(t_sup.contains(updater::BTN_DOWNLOAD_ON_GITHUB), "{t_sup}");
+
+    app.updater.set_test_capability(InstallCapability::ReadOnly(
+        "Install folder is read-only.".into(),
+    ));
+    let t_ro = frame(&mut app, &ctx, size);
+    assert!(!t_ro.contains(updater::BTN_DOWNLOAD_UPDATE), "{t_ro}");
+    assert!(t_ro.contains("Install folder is read-only."), "{t_ro}");
+    assert!(t_ro.contains(updater::BTN_DOWNLOAD_ON_GITHUB), "{t_ro}");
+
+    app.updater
+        .set_test_capability(InstallCapability::Supported);
+    app.updater.status = UpdateStatus::Downloading {
+        info: info.clone(),
+        progress: DownloadProgress {
+            downloaded_bytes: 2 * 1024 * 1024,
+            total_bytes: Some(4 * 1024 * 1024),
+        },
+    };
+    let t_dl = frame(&mut app, &ctx, size);
+    assert!(t_dl.contains("Downloading v0.9.6"), "{t_dl}");
+    assert!(t_dl.contains("2.0 / 4.0 MB"), "{t_dl}");
+    assert!(t_dl.contains(updater::BTN_CANCEL), "{t_dl}");
+
+    app.updater.status = UpdateStatus::Verifying { info: info.clone() };
+    let t_ver = frame(&mut app, &ctx, size);
+    assert!(t_ver.contains(updater::STATUS_VERIFYING), "{t_ver}");
+
+    // 3. ReadyToInstall + Later defers drawer while keeping pill and staged update intact.
+    app.updater.status = UpdateStatus::ReadyToInstall {
+        info: info.clone(),
+        staged: staged.clone(),
+    };
+    app.updater.drawer_open = true;
+    let t_ready = frame(&mut app, &ctx, size);
+    assert!(
+        t_ready.contains(updater::BTN_CLOSE_AND_INSTALL_NOW),
+        "{t_ready}"
+    );
+    assert!(t_ready.contains(updater::BTN_LATER), "{t_ready}");
+    app.updater.defer_install();
+    assert!(!app.updater.drawer_open);
+    assert_eq!(app.updater.pill_text().as_deref(), Some("Update v0.9.6"));
+    assert!(matches!(
+        app.updater.status,
+        UpdateStatus::ReadyToInstall { .. }
+    ));
+
+    // Wait for initial test worker sync to finish so worker.is_busy() is false.
+    let start = std::time::Instant::now();
+    while app.worker.is_busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // 4. D3 safety guard: active import or active export blocks install without releasing workers.
+    app.importing = Some((0, 2));
+    assert!(app.install_block_reason().is_some());
+    assert!(!app.apply_update_with(&ctx, |_, _| panic!("must not run while importing")));
+    assert!(app.worker.is_running());
+    app.importing = None;
+
+    app.exports.insert_test_active("match-1");
+    assert!(app.install_block_reason().is_some());
+    app.updater.drawer_open = true;
+    let t_blocked = frame(&mut app, &ctx, size);
+    assert!(
+        t_blocked.contains("Wait for match export to finish"),
+        "{t_blocked}"
+    );
+    assert!(!app.apply_update_with(&ctx, |_, _| panic!("must not run while exporting")));
+    app.exports.clear_test_active();
+    assert!(app.install_block_reason().is_none());
+
+    // 5. Locked order on simulated failure: workers are released & joined strictly BEFORE swap/spawn,
+    //    install_in_progress is latched during swap, and on Err workers restart cleanly with RollbackFailed UX.
+    let mut saw_released_before_swap = false;
+    let ok = app.apply_update_with(&ctx, |a, _staged| {
+        assert!(a.updater.install_in_progress());
+        assert!(
+            !a.worker.is_running(),
+            "import worker must be released before swap"
+        );
+        assert!(
+            !a.timelines.is_running(),
+            "timeline worker must be released before swap"
+        );
+        assert!(
+            !a.updater.is_check_worker_alive(),
+            "updater worker must be released before swap"
+        );
+        saw_released_before_swap = true;
+        Err(SelfUpdateError::RollbackFailed {
+            backup_path: dir.join("NemPvPCoach.exe.old"),
+            target_path: dir.join("NemPvPCoach.exe"),
+            cause: "access denied".into(),
+            additional_failures: Vec::new(),
+        })
+    });
+    assert!(!ok);
+    assert!(saw_released_before_swap);
+    assert!(!app.updater.install_in_progress());
+    assert!(
+        app.worker.is_running(),
+        "import worker must restart cleanly after rollback"
+    );
+    assert!(
+        app.timelines.is_running(),
+        "timeline worker must restart cleanly after rollback"
+    );
+    assert!(
+        app.updater.is_check_worker_alive(),
+        "updater worker must restart cleanly after rollback"
+    );
+    assert!(app.updater.drawer_open);
+    assert!(matches!(
+        app.updater.status,
+        UpdateStatus::Error {
+            can_retry: false,
+            retry_info: None,
+            ..
+        }
+    ));
+    let t_rb = frame(&mut app, &ctx, size);
+    assert!(t_rb.contains("NemPvPCoach.exe.old"), "{t_rb}");
+    assert!(
+        !t_rb.contains(updater::BTN_RETRY),
+        "RollbackFailed must suppress Retry button: {t_rb}"
+    );
+    assert!(
+        !t_rb.to_ascii_lowercase().contains("intact"),
+        "RollbackFailed must not claim previous version is intact: {t_rb}"
+    );
+    assert!(t_rb.contains(updater::BTN_DOWNLOAD_ON_GITHUB), "{t_rb}");
+
+    // 6. Locked order on simulated success: workers released before swap, latch stays true so poll()
+    //    does not emit a spurious "Import thread stopped" error while closing.
+    let start = std::time::Instant::now();
+    while app.worker.is_busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.updater.status = UpdateStatus::ReadyToInstall { info, staged };
+    app.error = None;
+    let ok = app.apply_update_with(&ctx, |a, _| {
+        assert!(a.updater.install_in_progress());
+        assert!(!a.worker.is_running());
+        Ok(())
+    });
+    assert!(ok);
+    assert!(app.updater.install_in_progress());
+    app.poll(10.0);
+    assert!(
+        app.error.is_none(),
+        "poll() must not flash disconnect error while closing after install: {:?}",
+        app.error
+    );
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);

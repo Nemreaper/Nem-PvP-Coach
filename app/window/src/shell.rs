@@ -5,6 +5,7 @@ use crate::{
     draw::*,
     export,
     logger_addon::{self, AddonStatus},
+    self_update::InstallCapability,
     theme::*,
     updater::{self, UpdateStatus},
 };
@@ -275,8 +276,14 @@ impl App {
         };
 
         let mut retry_check = false;
+        let mut start_download_info = None;
+        let mut cancel_download = false;
+        let mut install_now = false;
+        let mut defer_install = false;
         let mut open_url = None;
         let mut dismiss_clicked = false;
+        let capability = self.updater.capability();
+        let block_reason = self.install_block_reason();
 
         Frame::new()
             .inner_margin(Margin {
@@ -376,31 +383,168 @@ impl App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let cta = egui::Button::new(
-                                                RichText::new(updater::BTN_DOWNLOAD_ON_GITHUB)
-                                                    .font(semi(13.0))
-                                                    .color(BG),
-                                            )
-                                            .fill(ORANGE)
-                                            .corner_radius(CornerRadius::same(5))
-                                            .min_size(vec2(0.0, 28.0));
-                                            if ui
-                                                .add(cta)
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                open_url = Some(info.release_url.clone());
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if matches!(capability, InstallCapability::Supported) {
+                                                let cta = egui::Button::new(
+                                                    RichText::new(updater::BTN_DOWNLOAD_UPDATE)
+                                                        .font(semi(13.0))
+                                                        .color(BG),
+                                                )
+                                                .fill(ORANGE)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(vec2(0.0, 28.0));
+                                                if ui
+                                                    .add(cta)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    start_download_info = Some(info.clone());
+                                                }
+                                                if chip(ui, updater::BTN_DOWNLOAD_ON_GITHUB, false)
+                                                {
+                                                    open_url = Some(info.release_url.clone());
+                                                }
+                                            } else {
+                                                let cta = egui::Button::new(
+                                                    RichText::new(updater::BTN_DOWNLOAD_ON_GITHUB)
+                                                        .font(semi(13.0))
+                                                        .color(BG),
+                                                )
+                                                .fill(ORANGE)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(vec2(0.0, 28.0));
+                                                if ui
+                                                    .add(cta)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    open_url = Some(info.release_url.clone());
+                                                }
                                             }
                                         },
+                                    );
+                                });
+                                if let InstallCapability::ReadOnly(reason)
+                                | InstallCapability::Unsupported(reason) = &capability
+                                {
+                                    ui.add_space(4.0);
+                                    wrapped(ui, reason, body(12.0), GOLD);
+                                }
+                            }
+                            UpdateStatus::Downloading { info, progress } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Downloading v{}…",
+                                            info.version
+                                        ))
+                                        .font(semi(13.5))
+                                        .color(INK),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(progress.format_label())
+                                            .font(mono(12.0))
+                                            .color(INK2),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if chip(ui, updater::BTN_CANCEL, false) {
+                                                cancel_download = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let bar = egui::ProgressBar::new(progress.fraction().unwrap_or(0.0))
+                                    .animate(progress.fraction().is_none())
+                                    .desired_height(8.0);
+                                ui.add(bar);
+                            }
+                            UpdateStatus::Verifying { info } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(updater::STATUS_VERIFYING)
+                                            .font(semi(13.5))
+                                            .color(INK),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!("v{}", info.version))
+                                            .font(mono(12.0))
+                                            .color(ORANGE_HI),
+                                    );
+                                });
+                            }
+                            UpdateStatus::ReadyToInstall { info, .. } => {
+                                wrapped(
+                                    ui,
+                                    &format!(
+                                        "Version v{} is downloaded and verified (SHA-256). Close and restart {APP_NAME} to install?",
+                                        info.version
+                                    ),
+                                    semi(13.0),
+                                    INK,
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if let Some(reason) = block_reason {
+                                        ui.label(
+                                            RichText::new(reason).font(body(12.5)).color(GOLD),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let can_install = block_reason.is_none();
+                                            let cta = egui::Button::new(
+                                                RichText::new(updater::BTN_CLOSE_AND_INSTALL_NOW)
+                                                    .font(semi(13.0))
+                                                    .color(if can_install { BG } else { MUTED }),
+                                            )
+                                            .fill(if can_install { ORANGE } else { SURFACE })
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(vec2(0.0, 28.0));
+                                            let resp = ui.add_enabled(can_install, cta);
+                                            let resp = if can_install {
+                                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            } else {
+                                                resp
+                                            };
+                                            if resp.clicked() {
+                                                install_now = true;
+                                            }
+                                            if chip(ui, updater::BTN_LATER, false) {
+                                                defer_install = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            UpdateStatus::Installing { info } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(updater::STATUS_INSTALLING)
+                                            .font(semi(13.5))
+                                            .color(ORANGE_HI),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!("v{}", info.version))
+                                            .font(mono(12.0))
+                                            .color(INK2),
                                     );
                                 });
                             }
                             UpdateStatus::Error {
                                 message,
                                 release_url,
+                                retry_info,
+                                can_retry,
                             } => {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(message).font(semi(13.0)).color(LOSS));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -415,12 +559,32 @@ impl App {
                                             {
                                                 dismiss_clicked = true;
                                             }
-                                            if chip(ui, updater::BTN_OPEN_GITHUB_RELEASE, false) {
+                                            let gh_label = if retry_info.is_some() || !can_retry {
+                                                updater::BTN_DOWNLOAD_ON_GITHUB
+                                            } else {
+                                                updater::BTN_OPEN_GITHUB_RELEASE
+                                            };
+                                            if chip(ui, gh_label, false) {
                                                 open_url = Some(release_url.clone());
                                             }
-                                            if chip(ui, updater::BTN_RETRY, false) {
-                                                retry_check = true;
+                                            if *can_retry && chip(ui, updater::BTN_RETRY, false) {
+                                                if let Some(info) = retry_info
+                                                    && matches!(
+                                                        capability,
+                                                        InstallCapability::Supported
+                                                    )
+                                                {
+                                                    start_download_info = Some(info.clone());
+                                                } else {
+                                                    retry_check = true;
+                                                }
                                             }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    wrapped(ui, message, semi(13.0), LOSS);
+                                                },
+                                            );
                                         },
                                     );
                                 });
@@ -432,7 +596,17 @@ impl App {
                     });
             });
 
-        if retry_check {
+        if install_now {
+            let ctx = ui.ctx().clone();
+            self.apply_update_now(&ctx);
+        } else if defer_install {
+            self.updater.defer_install();
+        } else if cancel_download {
+            self.updater.cancel_download();
+        } else if let Some(info) = start_download_info {
+            let cfg = self.self_update_config();
+            self.updater.start_download(info, cfg);
+        } else if retry_check {
             self.updater.start_check(true);
         } else if let Some(url) = open_url {
             updater::open_release_url(&url);
