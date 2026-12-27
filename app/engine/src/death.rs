@@ -37,6 +37,7 @@ pub struct DeathFinding {
 }
 
 const REACTION: u32 = 750;
+const POST_CC_REACTION: u32 = 1_000;
 const POSITION_AGE: u32 = 1500;
 
 pub(crate) fn who(s: &Segment, id: UnitId) -> Participant {
@@ -81,8 +82,148 @@ fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: UnitId, at: u32)
             timeline_events.push(cooldown::CooldownEvent::Use(e.at));
         }
     }
+    timeline_events.extend(classes::extra_cooldown_events(save.id, p, events, actor));
     cooldown::CooldownTimeline::from_events(cd, charges, timeline_events)
         .is_ready_with_reaction(at, REACTION)
+}
+
+#[derive(Clone, Debug)]
+struct ActorAuraSpan {
+    id: u32,
+    name: String,
+    start_ms: u32,
+    end_ms: u32,
+}
+
+fn actor_aura_spans(events: &[Event], actor: UnitId, at: u32) -> Vec<ActorAuraSpan> {
+    let mut open: BTreeMap<(UnitId, u32), (u32, String)> = BTreeMap::new();
+    let mut out = Vec::new();
+    for e in events.iter().filter(|e| e.at <= at && e.dst == actor) {
+        let key = (e.src, e.id);
+        if e.apply() {
+            open.entry(key).or_insert_with(|| (e.at, e.name.clone()));
+        } else if e.remove()
+            && let Some((start_ms, name)) = open.remove(&key)
+        {
+            out.push(ActorAuraSpan {
+                id: e.id,
+                name,
+                start_ms,
+                end_ms: e.at,
+            });
+        }
+    }
+    for ((_, id), (start_ms, name)) in open {
+        out.push(ActorAuraSpan {
+            id,
+            name,
+            start_ms,
+            end_ms: at,
+        });
+    }
+    out
+}
+
+struct CastableCcContext {
+    active_stun: Option<String>,
+    ended_blocker: Option<(String, u32)>,
+}
+
+/// Evaluate merged blocking-CC intervals for `actor` across the lethal pressure window
+/// `[pressure_start, at]`. Returns `None` if `save` had no sufficient continuous castable
+/// window, or `Some(CastableCcContext)` when castable.
+fn castable_after_cc(
+    spans: &[ActorAuraSpan],
+    save: &DeathSave,
+    pressure_start: u32,
+    at: u32,
+) -> Option<CastableCcContext> {
+    let mut blocking: Vec<(u32, u32, &str)> = spans
+        .iter()
+        .filter(|sp| blocked(sp.id, save))
+        .map(|sp| (sp.start_ms, sp.end_ms, sp.name.as_str()))
+        .collect();
+    blocking.sort_unstable_by_key(|&(s, e, _)| (s, e));
+
+    let mut merged: Vec<(u32, u32, &str)> = Vec::with_capacity(blocking.len());
+    for (s, e, name) in blocking {
+        if let Some(prev) = merged.last_mut()
+            && s <= prev.1
+        {
+            if e >= prev.1 {
+                prev.1 = e;
+                prev.2 = name;
+            }
+        } else {
+            merged.push((s, e, name));
+        }
+    }
+
+    // Any blocking CC still active at `at` or ending within REACTION of `at` blocks the save.
+    let cutoff = at.saturating_sub(REACTION);
+    if merged.iter().any(|&(_, end, _)| end > cutoff) {
+        return None;
+    }
+
+    // Find the longest continuous unblocked stretch inside `[pressure_start, at]`.
+    let mut cur = pressure_start;
+    let mut best_stretch = 0u32;
+    for &(bs, be, _) in &merged {
+        if be <= pressure_start || bs >= at {
+            continue;
+        }
+        let s = bs.max(pressure_start);
+        let e = be.min(at);
+        if s > cur {
+            best_stretch = best_stretch.max(s - cur);
+        }
+        cur = cur.max(e);
+    }
+    if at > cur {
+        best_stretch = best_stretch.max(at - cur);
+    }
+    if best_stretch < REACTION {
+        return None;
+    }
+
+    // If a blocking CC ended during or immediately before the lethal pressure window,
+    // require a continuous post-CC castable window of >= POST_CC_REACTION (1.0 s).
+    let recent_blocker = merged
+        .iter()
+        .rev()
+        .find(|&&(_, end, _)| end <= cutoff && end >= at.saturating_sub(5_000))
+        .copied();
+    if let Some((_, end, _)) = recent_blocker
+        && end >= pressure_start.saturating_sub(REACTION)
+        && at.saturating_sub(end) < POST_CC_REACTION
+    {
+        return None;
+    }
+
+    let active_stun = save
+        .stunned
+        .then(|| {
+            spans
+                .iter()
+                .filter(|sp| {
+                    classes::is_stun(sp.id)
+                        && !blocked(sp.id, save)
+                        && sp.start_ms <= at
+                        && sp.end_ms >= cutoff
+                })
+                .max_by_key(|sp| (sp.end_ms, sp.start_ms))
+                .map(|sp| sp.name.clone())
+        })
+        .flatten();
+
+    let ended_blocker = recent_blocker
+        .filter(|&(_, end, name)| !name.is_empty() && end < at)
+        .map(|(_, end, name)| (name.to_string(), end));
+
+    Some(CastableCcContext {
+        active_stun,
+        ended_blocker,
+    })
 }
 
 // Include effects removed during the last reaction interval. Death cleanup can
@@ -219,6 +360,7 @@ pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> 
                 .iter()
                 .any(|d| d.rule == DeathRule::D3 && d.matches_aura(*id) && d.relevant(hit))
         });
+        let pressure_start = pressure.first().map_or(at, |e| e.at);
         for (&actor, p) in &s.players {
             let external = actor != victim;
             if p.team != s.players[&victim].team
@@ -226,7 +368,7 @@ pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> 
             {
                 continue;
             }
-            let on_actor = effects.get(&actor).unwrap_or(&empty);
+            let actor_spans = actor_aura_spans(events, actor, at);
             for save in classes::all_death_saves() {
                 let rule = save.rule;
                 if (rule == DeathRule::D3) != external
@@ -234,11 +376,17 @@ pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> 
                     || !save.relevant(hit)
                     || (save.lock != 0 && on_target.contains(&save.lock))
                     || on_target.iter().any(|id| save.matches_aura(*id))
-                    || on_actor.iter().any(|id| blocked(*id, save))
                     || !ready(save, p, events, actor, at)
                 {
                     continue;
                 }
+                let Some(CastableCcContext {
+                    active_stun,
+                    ended_blocker,
+                }) = castable_after_cc(&actor_spans, save, pressure_start, at)
+                else {
+                    continue;
+                };
                 if save.reduction > 0 {
                     let incoming: u64 = pressure
                         .iter()
@@ -255,7 +403,7 @@ pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> 
                     victim
                 };
                 let distance_yd = if save.range > 0 {
-                    ledger.distance_at(actor, target, at, POSITION_AGE)
+                    ledger.distance_at_with_cc_fallback(actor, target, at, POSITION_AGE)
                 } else {
                     None
                 };
@@ -285,11 +433,40 @@ pub(super) fn review(s: &Segment, ledger: &ledger::Ledger) -> Vec<DeathFinding> 
                 } else {
                     "Medium"
                 };
-                let fact = format!(
-                    "{} was estimated ready for {subject} when {patient} died after {}.",
-                    save.name, hit.name
-                );
-                let tip = if external && distance_yd.is_none() {
+                let stun_after_cc = active_stun
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .zip(ended_blocker.as_ref());
+                let fact = if let Some((stun, (blocker, _))) = stun_after_cc {
+                    format!(
+                        "{} was estimated ready for {subject} when {patient} died after {} (castable while stunned in {stun} after {blocker} ended).",
+                        save.name, hit.name
+                    )
+                } else {
+                    format!(
+                        "{} was estimated ready for {subject} when {patient} died after {}.",
+                        save.name, hit.name
+                    )
+                };
+                let los_suffix = if distance_yd.is_none() {
+                    "Range and line of sight are unknown."
+                } else {
+                    "Line of sight is unknown."
+                };
+                let tip = if let Some((stun, (blocker, block_end))) = stun_after_cc {
+                    let window_s = f64::from(at.saturating_sub(*block_end)) / 1000.0;
+                    if external {
+                        format!(
+                            "{blocker} ended {window_s:.1} s before death; {} is castable while stunned in {stun} -> press {} on {patient} as soon as {blocker} drops. {los_suffix}",
+                            save.name, save.name
+                        )
+                    } else {
+                        format!(
+                            "{blocker} ended {window_s:.1} s before death; {} is castable while stunned in {stun} -> press {} as soon as {blocker} drops.",
+                            save.name, save.name
+                        )
+                    }
+                } else if external && distance_yd.is_none() {
                     format!(
                         "{} was estimated ready before {} -> pre-position and trade {} before lethal pressure lands. Range and line of sight are unknown.",
                         save.name, hit.name, save.name
@@ -708,6 +885,222 @@ mod tests {
         assert!(
             review(&sh, &ledger::build(&sh)).is_empty(),
             "Solo Shuffle must stop after the first death"
+        );
+    }
+
+    #[test]
+    fn f5_song_of_chiji_and_sleep_walk_confuse_classification_overlapping_cc_and_pre_cc_range() {
+        // 1. Both 198909 (Song of Chi-Ji) and 360806 (Sleep Walk) are classified as confuses.
+        assert!(classes::is_confuse(198909));
+        assert!(classes::is_confuse(360806));
+        let stun_only_save = DeathSave {
+            stunned: true,
+            ..DeathSave::DEFAULT
+        };
+        assert!(blocked(198909, &stun_only_save));
+        assert!(blocked(360806, &stun_only_save));
+        let confuse_ok = DeathSave {
+            while_confused: true,
+            ..DeathSave::DEFAULT
+        };
+        assert!(!blocked(198909, &confuse_ok));
+        assert!(!blocked(360806, &confuse_ok));
+
+        let named_aura =
+            |at: u32, kind: EventKind, src: UnitId, dst: UnitId, id: u32, name: &str| Event {
+                at,
+                kind,
+                src,
+                dst,
+                id,
+                name: name.into(),
+                ..Default::default()
+            };
+
+        // 2. Round-6 pattern: Paralysis -> Song of Chi-Ji (ends 17.0s) overlapping Leg Sweep (16.7s..19.5s).
+        // 2.47 s stun-only window before death -> Guardian Spirit fires with stun-after-sleep UX copy
+        // AND pre-CC healer position (at 6.7 s, 12.7 s before death!) recovers ~28 yd range!
+        let mut s = make_segment("Shuffle", Outcome::Loss, 19_475);
+        let me = add_player(&mut s, "Player-0", 0, 257, &[103774]); // Holy Priest w/ Guardian Spirit
+        let ally = add_player(&mut s, "Player-1", 0, 269, &[]); // WW Monk
+        let enemy = add_player(&mut s, "Player-2", 1, 270, &[]); // MW Monk
+        s.me = me;
+        s.events = vec![
+            pos_ev(6_720, me, 0.0, 0.0),
+            named_aura(
+                8_385,
+                EventKind::SpellAuraApplied,
+                enemy,
+                me,
+                115078,
+                "Paralysis",
+            ),
+            named_aura(
+                10_973,
+                EventKind::SpellAuraApplied,
+                enemy,
+                me,
+                198909,
+                "Song of Chi-Ji",
+            ),
+            named_aura(
+                11_486,
+                EventKind::SpellAuraRemoved,
+                enemy,
+                me,
+                115078,
+                "Paralysis",
+            ),
+            named_aura(
+                16_692,
+                EventKind::SpellAuraApplied,
+                enemy,
+                me,
+                119381,
+                "Leg Sweep",
+            ),
+            named_aura(
+                17_009,
+                EventKind::SpellAuraRemoved,
+                enemy,
+                me,
+                198909,
+                "Song of Chi-Ji",
+            ),
+            dmg_ev(
+                17_008,
+                enemy,
+                ally,
+                80_000,
+                0,
+                0x08,
+                "Crackling Jade Lightning",
+            ),
+            pos_ev(19_200, ally, 28.0, 0.0),
+            dmg_ev(
+                19_475,
+                enemy,
+                ally,
+                90_000,
+                1_446,
+                0x08,
+                "Aspect of Harmony",
+            ),
+            death_ev(19_475, ally),
+        ];
+        s.events.sort_by_key(|e| e.at);
+        let rows = review(&s, &ledger::build(&s));
+        let gs = rows
+            .iter()
+            .find(|f| f.spell_id == 47788 && f.rule == DeathRule::D3)
+            .expect("Guardian Spirit D3 should fire after 2.47 s stun-only window");
+        assert!(
+            gs.distance_yd.is_some_and(|d| (d - 28.0).abs() < 0.1),
+            "pre-CC healer position fallback should recover 28 yd: {:?}",
+            gs.distance_yd
+        );
+        assert!(
+            gs.finding
+                .fact
+                .contains("castable while stunned in Leg Sweep after Song of Chi-Ji ended"),
+            "unexpected fact: {}",
+            gs.finding.fact
+        );
+        assert!(
+            gs.finding
+                .tip
+                .contains("Song of Chi-Ji ended 2.5 s before death"),
+            "unexpected tip: {}",
+            gs.finding.tip
+        );
+
+        // 3. Same CC chain, but healer was 50 yd away before Paralysis -> pre-CC fallback proves out of range!
+        s.events[0] = pos_ev(6_720, me, -25.0, 0.0); // distance to ally at (28, 0) = 53 yd > 40 yd
+        assert!(
+            review(&s, &ledger::build(&s))
+                .iter()
+                .all(|f| f.spell_id != 47788),
+            "out-of-range pre-CC position must suppress D3"
+        );
+
+        // 4. Overlapping Song of Chi-Ji ending only 875 ms before death (< POST_CC_REACTION 1000 ms) -> suppressed!
+        s.events[0] = pos_ev(6_720, me, 0.0, 0.0);
+        for ev in &mut s.events {
+            if ev.id == 198909 && ev.kind == EventKind::SpellAuraRemoved {
+                ev.at = 18_600;
+            }
+        }
+        s.events.sort_by_key(|e| e.at);
+        assert!(
+            review(&s, &ledger::build(&s))
+                .iter()
+                .all(|f| f.spell_id != 47788),
+            "875 ms after blocking Song of Chi-Ji ended must suppress D3"
+        );
+
+        // 5. Overlapping Sleep Walk (360806) + Hammer of Justice (853): fires at 2.5 s post-sleep,
+        // suppressed at 800 ms post-sleep.
+        let mut sw = make_segment("Shuffle", Outcome::Loss, 20_000);
+        let me2 = add_player(&mut sw, "Player-0", 0, 257, &[103774]);
+        let ally2 = add_player(&mut sw, "Player-1", 0, 269, &[]);
+        let enemy2 = add_player(&mut sw, "Player-2", 1, 1467, &[]);
+        sw.me = me2;
+        sw.events = vec![
+            named_aura(
+                11_000,
+                EventKind::SpellAuraApplied,
+                enemy2,
+                me2,
+                360806,
+                "Sleep Walk",
+            ),
+            named_aura(
+                16_500,
+                EventKind::SpellAuraApplied,
+                enemy2,
+                me2,
+                853,
+                "Hammer of Justice",
+            ),
+            named_aura(
+                17_000,
+                EventKind::SpellAuraRemoved,
+                enemy2,
+                me2,
+                360806,
+                "Sleep Walk",
+            ),
+            dmg_ev(17_100, enemy2, ally2, 80_000, 0, 0x04, "Disintegrate"),
+            dmg_ev(19_500, enemy2, ally2, 90_000, 5_000, 0x04, "Eternity Surge"),
+            death_ev(19_500, ally2),
+        ];
+        sw.events.sort_by_key(|e| e.at);
+        let sw_rows = review(&sw, &ledger::build(&sw));
+        let sw_gs = sw_rows
+            .iter()
+            .find(|f| f.spell_id == 47788)
+            .expect("Sleep Walk + HoJ with 2.5 s stun-only window should fire");
+        assert!(
+            sw_gs
+                .finding
+                .fact
+                .contains("castable while stunned in Hammer of Justice after Sleep Walk ended"),
+            "unexpected fact: {}",
+            sw_gs.finding.fact
+        );
+
+        // Shorten post-Sleep Walk window to 800 ms -> suppressed.
+        for ev in &mut sw.events {
+            if ev.id == 360806 && ev.kind == EventKind::SpellAuraRemoved {
+                ev.at = 18_700;
+            }
+        }
+        sw.events.sort_by_key(|e| e.at);
+        assert!(
+            review(&sw, &ledger::build(&sw))
+                .iter()
+                .all(|f| f.spell_id != 47788),
+            "800 ms after Sleep Walk ended must suppress D3"
         );
     }
 }

@@ -1090,11 +1090,40 @@ fn stage(
 ) {
     let compact = main.height() < 560.0;
     let gap = if compact { 10.0 } else { 12.0 };
-    let timeline_h = (main.height() * 0.30).clamp(150.0, 224.0);
+    // Preserve >= 260 px for verdict_strip + arena_card + casts_card at 1180x720 (DN4 / MT-N4).
+    let max_timeline_h = (main.height() - 260.0 - gap).max(150.0);
+    let timeline_h = if app.timeline_expanded {
+        (main.height() * 0.46)
+            .clamp(260.0, 340.0)
+            .min(max_timeline_h)
+    } else {
+        (main.height() * 0.30)
+            .clamp(168.0, 224.0)
+            .min(max_timeline_h)
+    };
     let timeline = Rect::from_min_size(main.min, vec2(main.width(), timeline_h));
+    let t = app.timelines(r);
+    let snapshot = match &t {
+        TimelineState::Ready(Ok(snap)) => Some(snap.as_ref()),
+        _ => None,
+    };
     let ri = app.round;
+    let filter = app.mistake_filter();
+    let engine_mistakes = engine::round_mistakes_filtered(r, app.lobby, &filter);
     card_in(ui, timeline, true, |ui| {
-        crate::timeline::show(app, ui, r, ri, active_mistakes, on, at_ms, now);
+        crate::timeline::show(
+            app,
+            ui,
+            r,
+            ri,
+            active_mistakes,
+            &engine_mistakes,
+            on,
+            at_ms,
+            now,
+            snapshot,
+            &[],
+        );
     });
     let verdict_h = if compact { 64.0 } else { 80.0 };
     let verdict = Rect::from_min_size(
@@ -1109,7 +1138,6 @@ fn stage(
         pos2(main.left() + half, main.bottom()),
     );
     let right = Rect::from_min_max(pos2(left.right() + 16.0, top), main.max);
-    let t = app.timelines(r);
     card_in(ui, left, false, |ui| arena_card(ui, &t, at_ms));
     card_in(ui, right, false, |ui| {
         casts_card(app, ui, &t, r, selected, at_ms)
@@ -1927,6 +1955,7 @@ mod tests {
             at_ms: 12_000,
             pick: None,
             pick_identity: None,
+            moment_identity: None,
             since: 0.0,
         });
         assert_eq!(moment(&app, &round, std::slice::from_ref(&m)), 32_000);

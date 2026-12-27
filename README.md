@@ -31,14 +31,24 @@ Grab the latest release for your OS from [GitHub Releases](https://github.com/Ne
 | **Windows** (`x64` — Portable) | `Nem-PvP-Coach-vX.Y.Z-windows-x64.zip` | Extract anywhere and run `NemPvPCoach.exe` (portable, no installer; fonts and spell catalogs are bundled) |
 | **macOS** (`Universal` — Apple Silicon & Intel) | `Nem-PvP-Coach-vX.Y.Z-macos-universal.zip` | Unzip and drag `Nem PvP Coach.app` into **Applications** |
 
+> [!IMPORTANT]
+> **macOS First-Launch (Unsigned App)**
+>
+> Community builds are ad-hoc signed rather than Apple-notarized, so macOS Gatekeeper quarantines downloaded `.app` bundles and may report the app as unverified or damaged on first launch.
+>
+> 1. Unzip the download and copy `Nem PvP Coach.app` into `/Applications`.
+> 2. Open **Terminal** and clear the quarantine attribute once:
+>    ```bash
+>    xattr -cr "/Applications/Nem PvP Coach.app"
+>    ```
+> 3. Launch **Nem PvP Coach** from `/Applications`.
+>
+> **Alternative (no Terminal):** Try opening `Nem PvP Coach.app` once, then open **System Settings -> Privacy & Security -> Open Anyway**.
+
 - **Uninstall (Windows installer):** Close Nem PvP Coach first, then remove it from Windows **Installed apps / Add or Remove Programs**. Your saved settings and match history in `%LOCALAPPDATA%\NemPvPCoach` are kept by default unless you opt in to delete them during uninstall. In-app updates swap `NemPvPCoach.exe` in place without changing the version number shown in Add or Remove Programs until `Setup.exe` is re-run (the app always displays its live version).
 
 > [!NOTE]
-> **First launch on macOS (10 seconds):** These community builds aren't Apple-notarized, so macOS Gatekeeper may warn the first time you open the app.
-> 1. **Right-click** `Nem PvP Coach.app` → **Open** (or open **System Settings → Privacy & Security → Open Anyway** on macOS Sequoia).
-> 2. If macOS still says the app cannot be verified, run once in Terminal: `xattr -cr "/Applications/Nem PvP Coach.app"`
->
-> **Windows SmartScreen:** If Windows warns on first run, click **More info** → **Run anyway**.
+> **Windows SmartScreen:** If Windows warns on first run, click **More info** -> **Run anyway**.
 
 ### Build from source
 

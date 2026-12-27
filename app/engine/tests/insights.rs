@@ -1261,25 +1261,16 @@ fn t01_trk_calm_and_followup_post_filter_four_case_matrix_and_cd_categories() {
         kind: Some(FindingKind::TrinketUse { followup_cc: true }),
     });
 
-    // Case 1: Both active -> merged into 1 trk.calm with follow-up sentence appended.
+    // Legacy FindingKind::TrinketUse { followup_cc: true } is retired (F2) and never projected;
+    // only trk.calm projects and respects muting / dismissal cleanly.
     let c1 = round_mistakes_with_dismissed(&r, false, &MistakeFilter::default());
     assert_eq!(c1.len(), 1);
     assert_eq!(c1[0].rule_slug, "trk.calm");
-    assert!(
-        c1[0]
-            .tip
-            .contains("Fear hit you 2.0 s after you broke Kidney Shot.")
-    );
 
-    // Case 2a: trk.calm muted -> trk.followup emitted standalone.
     let mut f_mute_calm = MistakeFilter::default();
     f_mute_calm.muted_rules.insert("trk.calm".into());
-    let c2a = round_mistakes_with_dismissed(&r, false, &f_mute_calm);
-    assert_eq!(c2a.len(), 1);
-    assert_eq!(c2a[0].rule_slug, "trk.followup");
-    assert!(!c2a[0].dismissed);
+    assert!(round_mistakes_with_dismissed(&r, false, &f_mute_calm).is_empty());
 
-    // Case 2b: trk.calm dismissed -> trk.calm kept dismissed=true, trk.followup active standalone.
     let f_dis_calm = MistakeFilter {
         calibration: vec![CalibrationRecord {
             round_id: r.id.clone(),
@@ -1291,69 +1282,10 @@ fn t01_trk_calm_and_followup_post_filter_four_case_matrix_and_cd_categories() {
         ..Default::default()
     };
     let c2b = round_mistakes_with_dismissed(&r, false, &f_dis_calm);
-    assert_eq!(c2b.len(), 2);
-    assert!(c2b.iter().any(|m| m.rule_slug == "trk.calm" && m.dismissed));
-    assert!(
-        c2b.iter()
-            .any(|m| m.rule_slug == "trk.followup" && !m.dismissed)
-    );
-
-    // Case 3a: trk.followup muted -> trk.calm emitted WITHOUT follow-up note.
-    let mut f_mute_fu = MistakeFilter::default();
-    f_mute_fu.muted_rules.insert("trk.followup".into());
-    let c3 = round_mistakes_with_dismissed(&r, false, &f_mute_fu);
-    assert_eq!(c3.len(), 1);
-    assert_eq!(c3[0].rule_slug, "trk.calm");
-    assert!(!c3[0].tip.contains("Fear hit you"));
-
-    // Case 3b (F4c): trk.calm active + trk.followup dismissed -> trk.calm emitted standalone
-    // WITHOUT follow-up note, and trk.followup preserved with dismissed=true in with_dismissed.
-    let f_dis_fu = MistakeFilter {
-        calibration: vec![CalibrationRecord {
-            round_id: r.id.clone(),
-            at_ms: 20_040,
-            rule: "trk.followup".into(),
-            fact: followup_fact.into(),
-            verdict: CalibrationVerdict::NotFair,
-        }],
-        ..Default::default()
-    };
-    let c3b = round_mistakes_with_dismissed(&r, false, &f_dis_fu);
-    assert_eq!(c3b.len(), 2);
-    let calm_3b = c3b.iter().find(|m| m.rule_slug == "trk.calm").unwrap();
-    let fu_3b = c3b.iter().find(|m| m.rule_slug == "trk.followup").unwrap();
-    assert!(!calm_3b.dismissed);
-    assert!(!calm_3b.tip.contains("Fear hit you"));
-    assert!(fu_3b.dismissed);
-    let c3b_active = round_mistakes_filtered(&r, false, &f_dis_fu);
-    assert_eq!(c3b_active.len(), 1);
-    assert_eq!(c3b_active[0].rule_slug, "trk.calm");
-    assert!(!c3b_active[0].tip.contains("Fear hit you"));
-
-    // Case 4: Both dismissed -> both kept dismissed=true in with_dismissed, 0 in filtered.
-    let f_dis_both = MistakeFilter {
-        calibration: vec![
-            CalibrationRecord {
-                round_id: r.id.clone(),
-                at_ms: 20_000,
-                rule: "trk.calm".into(),
-                fact: calm_fact.into(),
-                verdict: CalibrationVerdict::NotFair,
-            },
-            CalibrationRecord {
-                round_id: r.id.clone(),
-                at_ms: 20_040,
-                rule: "trk.followup".into(),
-                fact: followup_fact.into(),
-                verdict: CalibrationVerdict::NotFair,
-            },
-        ],
-        ..Default::default()
-    };
-    let c4 = round_mistakes_with_dismissed(&r, false, &f_dis_both);
-    assert_eq!(c4.len(), 2);
-    assert!(c4.iter().all(|m| m.dismissed));
-    assert!(round_mistakes_filtered(&r, false, &f_dis_both).is_empty());
+    assert_eq!(c2b.len(), 1);
+    assert_eq!(c2b[0].rule_slug, "trk.calm");
+    assert!(c2b[0].dismissed);
+    assert!(round_mistakes_filtered(&r, false, &f_dis_calm).is_empty());
 
     // Dynamic cd.unused & cd.shelf category resolution (Offense -> Pressure, Defense -> Survival).
     let mut r_cd = syn_round(
@@ -1455,7 +1387,15 @@ fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
             .any(|d| d.slug == "cd.shelf" && d.group == RuleGroup::Cooldowns)
     );
 
-    // 2. A3: trk.followup strips BOTH legacy v5/v6 prefix AND new v7 prefix cleanly.
+    assert!(
+        COACH_RULES
+            .iter()
+            .any(|d| d.slug == "trk.held" && d.group == RuleGroup::Trinket)
+    );
+    assert!(COACH_RULES.iter().all(|d| d.slug != "trk.followup"));
+
+    // 2. Legacy `FindingKind::TrinketUse { followup_cc: true }` rows deserialize cleanly
+    //    and are silently dropped (trk.followup retired under RULE_VERSION = 9).
     let mut r_trk = syn_round(
         "r-trk-prefix",
         "12/14/2026 12:00:00.000-8",
@@ -1481,15 +1421,7 @@ fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
         },
     ];
     let trk_ms = round_mistakes(&r_trk, false);
-    assert_eq!(trk_ms.len(), 2);
-    assert_eq!(
-        trk_ms[0].example,
-        "Fear hit you 2.0 s after you broke Kidney Shot."
-    );
-    assert_eq!(
-        trk_ms[1].example,
-        "Cyclone hit you 1.5 s after you broke Polymorph."
-    );
+    assert!(trk_ms.is_empty(), "retired trk.followup must never project");
 
     // 3. Zero-blank-tips invariant across promoted kicks, non-actionable kicks, legacy rows,
     // deaths, slips, unused cooldowns, trinkets, and `Other` findings.

@@ -54,6 +54,8 @@ pub struct Args {
     pub focus: Option<usize>,
     pub spec: Option<String>,
     pub zoom: Option<f32>,
+    pub timeline_zoom: Option<f32>,
+    pub timeline_expanded: bool,
     pub tab: Option<String>,
     pub trend_tab: Option<String>,
     pub window: Option<String>,
@@ -84,6 +86,8 @@ where
             "--focus" => a.focus = v().parse().ok(),
             "--spec" => a.spec = Some(v()),
             "--zoom" => a.zoom = v().parse().ok(),
+            "--timeline-zoom" => a.timeline_zoom = v().parse().ok(),
+            "--timeline-expanded" => a.timeline_expanded = true,
             "--tab" => a.tab = Some(v()),
             "--trend-tab" => a.trend_tab = Some(v()),
             "--window" => a.window = Some(v()),
@@ -175,6 +179,8 @@ mod tests {
         assert!(a.focus.is_none());
         assert!(a.spec.is_none());
         assert!(a.zoom.is_none());
+        assert!(a.timeline_zoom.is_none());
+        assert!(!a.timeline_expanded);
         assert!(a.tab.is_none());
         assert!(a.trend_tab.is_none());
         assert!(a.window.is_none());
@@ -205,6 +211,9 @@ mod tests {
             "Marksmanship Hunter",
             "--zoom",
             "1.25",
+            "--timeline-zoom",
+            "4.0",
+            "--timeline-expanded",
             "--tab",
             "deaths",
             "--trend-tab",
@@ -224,6 +233,8 @@ mod tests {
         assert_eq!(a.focus, Some(2));
         assert_eq!(a.spec.as_deref(), Some("Marksmanship Hunter"));
         assert_eq!(a.zoom, Some(1.25));
+        assert_eq!(a.timeline_zoom, Some(4.0));
+        assert!(a.timeline_expanded);
         assert_eq!(a.tab.as_deref(), Some("deaths"));
         assert_eq!(a.trend_tab.as_deref(), Some("matchups"));
         assert_eq!(a.window.as_deref(), Some("30d"));
@@ -241,6 +252,8 @@ mod tests {
             "-5",
             "--zoom",
             "bad",
+            "--timeline-zoom",
+            "nope",
             "--size",
             "1440xbad",
             "--page",

@@ -5,8 +5,6 @@ use parse::{Event, EventKind, Segment, UnitId};
 /// Discipline Priest Penance & Dark Reprimand cast/channel spell IDs (locale-independent).
 const PENANCE_CAST_IDS: &[u32] = &[47540, 400169, 373129, 47666, 47750];
 
-pub(crate) const TRK_FOLLOWUP_TIP_PREFIX_V7: &str = "Enemy follow-up CC was still available -> wait for their next control before pressing Medallion. ";
-
 /// Shared actionable tip generator for missed kicks used by both `analyze` and `insights`.
 pub(crate) fn kick_tip(k: &Kick) -> String {
     match k.resolved_outcome() {
@@ -193,12 +191,12 @@ fn is_duplicate_cast(s: &Segment, spell: &SpellDef, prev: &Event, curr: &Event) 
         return false;
     };
     dt <= CAST_DEDUP_WINDOW_MS
-        && prev.dst == curr.dst
+        && (spell.dedup_cross_target || prev.dst == curr.dst)
         && same_source_or_owner_pair(s, spell.include_pet_casts, prev.src, curr.src)
 }
 
 fn dedup_spell_casts<'a>(s: &Segment, spell: &SpellDef, casts: Vec<&'a Event>) -> Vec<&'a Event> {
-    if !spell.include_pet_casts && spell.cast_aliases.is_empty() {
+    if !spell.include_pet_casts && spell.cast_aliases.is_empty() && !spell.dedup_cross_target {
         return casts;
     }
     let mut deduped: Vec<&'a Event> = Vec::with_capacity(casts.len());
@@ -721,7 +719,18 @@ pub(super) fn run(s: &mut Segment) {
                 s.r.trinkets.push(Trinket { at_ms, removed });
             }
         }
-        let (unused, _) = idle(&times, start, end, cd_ms, charges);
+        let extra_cd_events = classes::extra_cooldown_events(spell.id, me, &s.events, s.me);
+        let (unused, _) = if extra_cd_events.is_empty() {
+            idle(&times, start, end, cd_ms, charges)
+        } else {
+            let mut cd_events: Vec<cooldown::CooldownEvent> = times
+                .iter()
+                .copied()
+                .map(cooldown::CooldownEvent::Use)
+                .collect();
+            cd_events.extend(extra_cd_events);
+            cooldown::CooldownTimeline::from_events(cd_ms, charges, cd_events).idle_ms(start, end)
+        };
         let mut prev = start;
         let mut longest = 0;
         for t in times.iter().chain(std::iter::once(&end)) {
@@ -849,6 +858,8 @@ pub(super) fn run(s: &mut Segment) {
         s.r.findings.insert(0, lead.finding.clone());
         s.r.findings.truncate(3);
     }
+
+    s.r.timeline = Some(timeline_data::build(s, &ledger));
 }
 const MIN_UNUSED_MS: u32 = 60_000;
 pub(crate) const MEDALLION_FOLLOWUP_MS: u32 = 6_000;
@@ -1024,44 +1035,15 @@ fn findings_untruncated(r: &Round, tips: &[Option<String>]) -> Vec<Finding> {
         .iter()
         .filter(|t| !t.removed.is_empty())
         .collect();
-    if !removed_trinkets.is_empty() {
-        let verified_arena = is_verified_build(&r.replay.build) && !r.bracket.is_bg();
-        let mut emitted_followup = false;
-        if verified_arena {
-            for t in &removed_trinkets {
-                if let Some(c) = r
-                    .control
-                    .iter()
-                    .find(|c| c.at_ms > t.at_ms && c.at_ms - t.at_ms <= MEDALLION_FOLLOWUP_MS)
-                {
-                    let removed = t.removed.join(", ");
-                    let tip = format!(
-                        "{TRK_FOLLOWUP_TIP_PREFIX_V7}{} hit you {:.1} s after you broke {removed}.",
-                        c.spell,
-                        (c.at_ms - t.at_ms) as f64 / 1000.
-                    );
-                    add(
-                        t.at_ms,
-                        format!("{removed} ended at Medallion use."),
-                        tip,
-                        "High",
-                        FindingKind::TrinketUse { followup_cc: true },
-                    );
-                    emitted_followup = true;
-                }
-            }
-        }
-        if !emitted_followup {
-            let t = removed_trinkets[0];
-            let removed = t.removed.join(", ");
-            add(
-                t.at_ms,
-                format!("{removed} ended at Medallion use."),
-                String::new(),
-                "High",
-                FindingKind::TrinketUse { followup_cc: false },
-            );
-        }
+    if let Some(t) = removed_trinkets.first() {
+        let removed = t.removed.join(", ");
+        add(
+            t.at_ms,
+            format!("{removed} ended at Medallion use."),
+            String::new(),
+            "High",
+            FindingKind::TrinketUse { followup_cc: false },
+        );
     }
     rows
 }
@@ -1793,12 +1775,13 @@ mod review_tests {
             at_ms: 1102,
             ..Default::default()
         });
-        assert!(
-            findings(&r, &[])[0]
-                .tip
-                .contains("Mortal Coil hit you 0.1 s after you broke Maim")
+        // F2: `trk.followup` is retired; follow-up CC after Medallion never emits a mistake tip.
+        let after = findings(&r, &[]);
+        assert!(after[0].tip.is_empty());
+        assert_eq!(
+            after[0].kind,
+            Some(FindingKind::TrinketUse { followup_cc: false })
         );
-        // Unverified build gates `trk.followup` mistake emission (ADR-0001).
         r.replay.build = "12.9.9".into();
         let unverified = findings(&r, &[]);
         assert!(unverified[0].tip.is_empty());
@@ -1809,7 +1792,7 @@ mod review_tests {
     }
 
     #[test]
-    fn p4_medallion_followup_uses_six_second_window() {
+    fn f2_medallion_followup_rule_is_retired_and_never_emits_mistakes() {
         let mut r_within = Round {
             replay: Replay {
                 build: SUPPORTED_BUILD.into(),
@@ -1826,86 +1809,17 @@ mod review_tests {
             }],
             ..Default::default()
         };
+        r_within.all_findings = findings_untruncated(&r_within, &[]);
         r_within.findings = findings(&r_within, &[]);
         assert!(
-            r_within.findings[0]
-                .tip
-                .contains("Blind hit you 3.0 s after you broke Kidney Shot"),
-            "control at +3s must populate Medallion tip: {:?}",
+            r_within.findings[0].tip.is_empty(),
+            "retired trk.followup must NOT populate backwards tip: {:?}",
             r_within.findings
         );
-        assert_eq!(
-            crate::actionable_mistakes(&r_within)
-                .iter()
-                .filter(|m| m.kind == "Medallion, then new control")
-                .count(),
-            1
-        );
-
-        let mut r_far = Round {
-            replay: Replay {
-                build: SUPPORTED_BUILD.into(),
-                ..Default::default()
-            },
-            trinkets: vec![Trinket {
-                at_ms: 10_000,
-                removed: vec!["Kidney Shot".into()],
-            }],
-            control: vec![Control {
-                spell: "Blind".into(),
-                at_ms: 100_000, // +90s
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        r_far.findings = findings(&r_far, &[]);
         assert!(
-            r_far.findings[0].tip.is_empty(),
-            "control at +90s must NOT populate Medallion tip: {:?}",
-            r_far.findings
+            crate::round_mistakes(&r_within, false).is_empty(),
+            "retired trk.followup must emit zero mistakes"
         );
-        assert_eq!(
-            crate::actionable_mistakes(&r_far)
-                .iter()
-                .filter(|m| m.kind == "Medallion, then new control")
-                .count(),
-            0
-        );
-
-        // Exact boundary: +6.0s counts, +6.001s does not.
-        r_far.control[0].at_ms = 16_000;
-        assert!(!findings(&r_far, &[])[0].tip.is_empty());
-        r_far.control[0].at_ms = 16_001;
-        assert!(findings(&r_far, &[])[0].tip.is_empty());
-
-        // Second Medallion use in a long round is also checked for follow-up control.
-        let mut r_two = Round {
-            replay: Replay {
-                build: SUPPORTED_BUILD.into(),
-                ..Default::default()
-            },
-            trinkets: vec![
-                Trinket {
-                    at_ms: 10_000,
-                    removed: vec!["Kidney Shot".into()],
-                },
-                Trinket {
-                    at_ms: 140_000,
-                    removed: vec!["Polymorph".into()],
-                },
-            ],
-            control: vec![Control {
-                spell: "Fear".into(),
-                at_ms: 143_000,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        r_two.all_findings = findings_untruncated(&r_two, &[]);
-        let ms = crate::round_mistakes(&r_two, false);
-        assert_eq!(ms.len(), 1);
-        assert_eq!(ms[0].rule_slug, "trk.followup");
-        assert_eq!(ms[0].at_ms, 140_000);
     }
 
     #[test]
@@ -2259,7 +2173,7 @@ mod review_tests {
                 name: "Counter Shot".into(),
                 ..Default::default()
             },
-            // Medallion clearing Kidney Shot, followed 2s later by Fear
+            // Medallion clearing Kidney Shot while healthy & calm -> trk.calm
             Event {
                 at: 20_000,
                 kind: EventKind::SpellAuraApplied,
@@ -2267,6 +2181,13 @@ mod review_tests {
                 dst: me,
                 id: 408,
                 name: "Kidney Shot".into(),
+                ..Default::default()
+            },
+            Event {
+                at: 20_500,
+                kind: EventKind::None,
+                adv_unit: me,
+                health: Some((100, 100)),
                 ..Default::default()
             },
             Event {
@@ -2362,7 +2283,7 @@ mod review_tests {
         assert!(
             mistakes
                 .iter()
-                .any(|m| m.kind == "Medallion, then new control")
+                .any(|m| m.kind == "Medallion in a quiet moment")
         );
         assert!(mistakes.iter().any(|m| m.kind.ends_with(" unused")));
     }

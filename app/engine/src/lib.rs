@@ -16,9 +16,11 @@ mod ledger;
 mod parse;
 pub mod replay;
 mod slips;
+mod timeline_data;
 pub use history::*;
 pub use insights::*;
 pub use slips::slip_title;
+pub use timeline_data::*;
 pub const VERIFIED_BUILDS: &[&str] = &["12.1.7"];
 #[cfg(test)]
 const SUPPORTED_BUILD: &str = VERIFIED_BUILDS[0];
@@ -43,7 +45,7 @@ pub fn spell_cast_matcher(spell_id: u32) -> (Vec<u32>, bool) {
 pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retail_\Logs";
-pub const RULE_VERSION: i32 = 7;
+pub const RULE_VERSION: i32 = 9;
 /// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
 /// The window reads the logs it still has again; rounds whose logs are gone stay visible.
 pub const DATA_REVISION: u32 = 5;
@@ -289,6 +291,9 @@ pub struct Round {
     /// Untruncated owner findings persisted for Review counts and Trends insights.
     #[serde(default)]
     pub all_findings: Vec<Finding>,
+    /// Compact persisted 4-track timeline summary (`RULE_VERSION >= 8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<TimelineSummary>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct Match {
@@ -821,10 +826,10 @@ pub const COACH_RULES: &[RuleDescriptor] = &[
         summary: "Medallion spent while team was healthy with no burst active.",
     },
     RuleDescriptor {
-        slug: "trk.followup",
+        slug: "trk.held",
         group: RuleGroup::Trinket,
-        label: "Medallion into follow-up CC",
-        summary: "New crowd control landed within 6 s after Medallion.",
+        label: "Held Medallion through fatal CC",
+        summary: "Died (or ally died while healing) in hard CC with Medallion and a save ready.",
     },
     // Pressure (4)
     RuleDescriptor {

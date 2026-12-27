@@ -17,12 +17,41 @@ use std::{
 pub const AROUND_MS: u32 = 3000;
 /// Upper bound for a single round or match slice. A larger range means the file changed.
 pub const MAX_SLICE_BYTES: u64 = 256 << 20;
+/// Allowed server/client rounding skew (seconds) on Shuffle `ARENA_MATCH_END` `duration_sec`.
+const SHUFFLE_DURATION_SKEW_SEC: u32 = 2;
+/// Allowed non-monotonic tail timestamp jitter (ms) on the final line of a round slice.
+const TAIL_TIMESTAMP_JITTER_MS: u32 = 100;
 
 /// Errors returned by replay snapshot loading and match-slice extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayError {
-    MissingSnapshot { path: PathBuf },
-    MissingLog,
+    MissingSnapshot {
+        path: PathBuf,
+    },
+    FileNotFound {
+        path: PathBuf,
+    },
+    OffsetOutOfRange {
+        path: PathBuf,
+        start: u64,
+        end: u64,
+        file_len: u64,
+    },
+    ValidationMismatch {
+        path: PathBuf,
+        reason: String,
+    },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+}
+
+fn display_filename(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 impl fmt::Display for ReplayError {
@@ -34,7 +63,35 @@ impl fmt::Display for ReplayError {
                 path.file_name().unwrap_or_default().to_string_lossy(),
                 path.parent().unwrap_or(path).display()
             ),
-            Self::MissingLog => write!(f, "original WoW combat log file was moved or deleted."),
+            Self::FileNotFound { path } => {
+                let name = display_filename(path);
+                if name.is_empty() {
+                    write!(f, "original WoW combat log file was moved or deleted.")
+                } else {
+                    write!(
+                        f,
+                        "original WoW combat log file '{name}' was moved or deleted."
+                    )
+                }
+            }
+            Self::OffsetOutOfRange {
+                path,
+                start,
+                end,
+                file_len,
+            } => write!(
+                f,
+                "recorded slice ({start}..{end}) is out of range for '{}' (size {file_len} bytes).",
+                display_filename(path)
+            ),
+            Self::ValidationMismatch { path, reason } => write!(
+                f,
+                "combat log slice in '{}' failed validation ({reason}).",
+                display_filename(path)
+            ),
+            Self::Io { path, message } => {
+                write!(f, "could not read '{}': {message}", display_filename(path))
+            }
         }
     }
 }
@@ -236,7 +293,9 @@ impl RoundSnapshot {
                 && !dst_guid.is_empty()
             {
                 let pet_uid = guids.intern(dst_guid);
-                owners.insert(pet_uid, owner_idx);
+                if pet_uid != parse::NO_UNIT {
+                    owners.insert(pet_uid, owner_idx);
+                }
             }
             let base = if kind.starts_with("SWING") { 9 } else { 12 };
             if ranges.len() >= base + 17 {
@@ -353,6 +412,13 @@ impl RoundSnapshot {
 
     fn my_team(&self) -> u32 {
         self.me.map_or(0, |i| self.players[i].team)
+    }
+
+    /// Owner HP trajectory `(at_ms, ratio)` (`0.0..=1.0`) for legacy `timeline: None` fallback.
+    pub fn owner_hp_curve(&self) -> Option<&[(u32, f32)]> {
+        let idx = self.me?;
+        let series = self.health.get(idx)?;
+        (!series.is_empty()).then_some(series.as_slice())
     }
 
     /// All players, the owner's team first and the owner at its head.
@@ -565,32 +631,56 @@ fn validate_round_start_line(line: &str, r: &Round) -> Option<i64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ArenaMatchEnd {
     winner: u32,
-    duration_sec: u32,
-    mmr0: u32,
-    mmr1: u32,
+    duration_sec: Option<u32>,
+    mmr: Option<[u32; 2]>,
 }
 
+/// Parse `ARENA_MATCH_END` aligned with `parse.rs`: accepts 3..=5 fields, validates winner
+/// (`0 | 1 | 255`), allows signed/zero MMR (storing `Some([a, b])` only when both `> 0`), and
+/// rejects garbage tokens or trailing extra commas.
 fn parse_arena_match_end(body: &str) -> Option<ArenaMatchEnd> {
     let mut f = body.split(',');
     if f.next()? != "ARENA_MATCH_END" {
         return None;
     }
     let winner: u32 = f.next()?.parse().ok()?;
-    let duration_sec: u32 = f.next()?.parse().ok()?;
-    let mmr0: u32 = f.next()?.parse().ok()?;
-    let mmr1: u32 = f.next()?.parse().ok()?;
-    if f.next().is_some() {
-        return None;
-    }
     if !matches!(winner, 0 | 1 | 255) {
         return None;
     }
-    duration_sec.checked_mul(1000)?;
+    let dur_str = f.next()?;
+    let duration_sec = if dur_str.is_empty() {
+        None
+    } else {
+        let d: u32 = dur_str.parse().ok()?;
+        d.checked_mul(1000)?;
+        Some(d)
+    };
+    let mmr0_raw = f.next();
+    let mmr1_raw = f.next();
+    if f.next().is_some() {
+        return None;
+    }
+    let parse_mmr = |opt: Option<&str>| -> Option<Option<u32>> {
+        match opt {
+            None => Some(None),
+            Some(s) => {
+                let v: i64 = s.parse().ok()?;
+                if v > 0 {
+                    Some(u32::try_from(v).ok())
+                } else {
+                    Some(None)
+                }
+            }
+        }
+    };
+    let mmr = match (parse_mmr(mmr0_raw)?, parse_mmr(mmr1_raw)?) {
+        (Some(a), Some(b)) => Some([a, b]),
+        _ => None,
+    };
     Some(ArenaMatchEnd {
         winner,
         duration_sec,
-        mmr0,
-        mmr1,
+        mmr,
     })
 }
 
@@ -639,105 +729,288 @@ fn read_last_line_bounded(file: &mut File, start: u64, end: u64) -> Option<Strin
     String::from_utf8(buf[line_start..].to_vec()).ok()
 }
 
-fn verify_round_boundaries_fast(r: &Round) -> bool {
+fn verify_round_boundaries_at(
+    path: &Path,
+    start: u64,
+    end: u64,
+    r: &Round,
+) -> std::result::Result<(), ReplayError> {
     const MAX_HEAD: u64 = 64 * 1024;
-    let path = &r.replay.file;
-    let (start, end) = (r.replay.start, r.replay.end);
-    if path.as_os_str().is_empty() || end <= start || end - start > MAX_SLICE_BYTES {
-        return false;
+    if path.as_os_str().is_empty() {
+        return Err(ReplayError::FileNotFound {
+            path: path.to_path_buf(),
+        });
     }
     let Some(len) = file_len(path) else {
-        return false;
+        return Err(ReplayError::FileNotFound {
+            path: path.to_path_buf(),
+        });
     };
-    if end > len {
-        return false;
+    if end <= start || end - start > MAX_SLICE_BYTES || end > len {
+        return Err(ReplayError::OffsetOutOfRange {
+            path: path.to_path_buf(),
+            start,
+            end,
+            file_len: len,
+        });
     }
-    let Ok(mut file) = File::open(path) else {
-        return false;
+    let mut file = File::open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ReplayError::FileNotFound {
+                path: path.to_path_buf(),
+            }
+        } else {
+            ReplayError::Io {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            }
+        }
+    })?;
+    let mismatch = |reason: &str| ReplayError::ValidationMismatch {
+        path: path.to_path_buf(),
+        reason: reason.to_string(),
     };
     if !is_start_on_line_boundary(&mut file, start) {
-        return false;
+        return Err(mismatch("slice start is not on a line boundary"));
     }
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
-    }
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| ReplayError::Io {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
     let head_cap = (end - start).min(MAX_HEAD);
     let mut reader = BufReader::new((&mut file).take(head_cap));
     let mut first_buf = Vec::new();
-    let Ok(first_n) = reader.read_until(b'\n', &mut first_buf) else {
-        return false;
-    };
+    let first_n = reader
+        .read_until(b'\n', &mut first_buf)
+        .map_err(|e| ReplayError::Io {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
     if first_n == 0 || !first_buf.ends_with(b"\n") {
-        return false;
+        return Err(mismatch("start line is truncated"));
     }
-    let Ok(first_line) = std::str::from_utf8(&first_buf) else {
-        return false;
-    };
+    let first_line =
+        std::str::from_utf8(&first_buf).map_err(|_| mismatch("start line is not valid UTF-8"))?;
     let Some(start_ms) = validate_round_start_line(first_line, r) else {
-        return false;
+        return Err(mismatch("ARENA_MATCH_START header does not match round"));
     };
 
     let single_line = start + first_n as u64 == end;
     let last_line = if single_line {
         first_line.to_string()
     } else {
-        let Some(line) = read_last_line_bounded(&mut file, start, end) else {
-            return false;
-        };
-        line
+        read_last_line_bounded(&mut file, start, end)
+            .ok_or_else(|| mismatch("trailing line is truncated or missing newline"))?
     };
     let Some((date, body)) = last_line.trim_end().split_once("  ") else {
-        return false;
+        return Err(mismatch("trailing line is missing timestamp separator"));
     };
     let Some(end_ms) = parse::stamp(date) else {
-        return false;
+        return Err(mismatch("trailing line has invalid timestamp"));
     };
     let Some(elapsed_ms) = end_ms
         .checked_sub(start_ms)
         .and_then(|d| u32::try_from(d).ok())
     else {
-        return false;
+        return Err(mismatch("trailing timestamp precedes round start"));
     };
 
     let shuffle = r.bracket.is_shuffle();
     if r.has_end {
         let Some(end_info) = parse_arena_match_end(body) else {
-            return false;
+            return Err(mismatch("malformed ARENA_MATCH_END line"));
         };
         if shuffle {
-            return elapsed_ms >= r.duration_ms && end_info.duration_sec >= r.duration_ms / 1000;
+            let dur_ok = end_info.duration_sec.is_none_or(|sec| {
+                sec.saturating_add(SHUFFLE_DURATION_SKEW_SEC) >= r.duration_ms / 1000
+            });
+            if elapsed_ms.saturating_add(TAIL_TIMESTAMP_JITTER_MS) < r.duration_ms || !dur_ok {
+                return Err(mismatch("Shuffle ARENA_MATCH_END duration mismatch"));
+            }
+            return Ok(());
         }
-        if end_info.duration_sec.checked_mul(1000) != Some(r.duration_ms) {
-            return false;
+        let expected_ms = end_info
+            .duration_sec
+            .and_then(|d| d.checked_mul(1000))
+            .unwrap_or(elapsed_ms);
+        if expected_ms.abs_diff(r.duration_ms) > TAIL_TIMESTAMP_JITTER_MS {
+            return Err(mismatch("ARENA_MATCH_END duration mismatch"));
         }
         if let Some([a, b]) = r.team_mmr {
-            let mmr_matches = (end_info.mmr0 == a && end_info.mmr1 == b)
-                || (end_info.mmr0 == b && end_info.mmr1 == a);
+            let mmr_matches = end_info
+                .mmr
+                .is_some_and(|[m0, m1]| (m0 == a && m1 == b) || (m0 == b && m1 == a));
             if !mmr_matches {
-                return false;
+                return Err(mismatch("ARENA_MATCH_END MMR mismatch"));
             }
         }
-        true
+        Ok(())
     } else if single_line {
-        r.duration_ms == 0
+        if r.duration_ms == 0 {
+            Ok(())
+        } else {
+            Err(mismatch("single-line slice has non-zero duration"))
+        }
     } else if is_boundary_event_line(&last_line) {
-        false
+        Err(mismatch("slice ends on unexpected boundary event"))
     } else if shuffle {
-        elapsed_ms >= r.duration_ms && (r.complete || elapsed_ms == r.duration_ms)
+        if elapsed_ms.saturating_add(TAIL_TIMESTAMP_JITTER_MS) >= r.duration_ms
+            && (r.complete || elapsed_ms.abs_diff(r.duration_ms) <= TAIL_TIMESTAMP_JITTER_MS)
+        {
+            Ok(())
+        } else {
+            Err(mismatch(
+                "Shuffle tail timestamp does not match round duration",
+            ))
+        }
+    } else if elapsed_ms.abs_diff(r.duration_ms) <= TAIL_TIMESTAMP_JITTER_MS {
+        Ok(())
     } else {
-        elapsed_ms == r.duration_ms
+        Err(mismatch("tail timestamp does not match round duration"))
     }
 }
 
-/// Fast O(1) boundary check for whether every round's source combat log is still present
-/// and matches its recorded start and end boundary lines.
-pub fn quick_check_match_slice(m: &Match) -> bool {
+/// Scan a candidate combat log file for a round matching `r.date`, `r.map_id`, and `r.bracket`,
+/// returning its half-open byte range `(start, end)` if found and boundary-valid.
+fn scan_file_for_round(path: &Path, r: &Round) -> Option<(u64, u64)> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
+    let mut buf = Vec::with_capacity(512);
+    let mut offset = 0u64;
+    let mut found_start: Option<u64> = None;
+    let mut found_end: Option<u64> = None;
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            if found_start.is_some() {
+                found_end = Some(offset);
+            }
+            break;
+        }
+        let line_begin = offset;
+        offset += n as u64;
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        if let Some(start) = found_start {
+            if offset.saturating_sub(start) > MAX_SLICE_BYTES {
+                return None;
+            }
+            let kind = line
+                .trim_end()
+                .split_once("  ")
+                .and_then(|(_, body)| body.split(',').next())
+                .unwrap_or("");
+            if kind == "ARENA_MATCH_END" {
+                found_end = Some(if r.has_end { offset } else { line_begin });
+                break;
+            }
+            if matches!(
+                kind,
+                "ARENA_MATCH_START" | "ZONE_CHANGE" | "COMBAT_LOG_VERSION"
+            ) {
+                found_end = Some(line_begin);
+                break;
+            }
+        } else if line.contains("ARENA_MATCH_START") && validate_round_start_line(line, r).is_some()
+        {
+            found_start = Some(line_begin);
+        }
+    }
+
+    let (start, end) = (found_start?, found_end?);
+    if end <= start || end - start > MAX_SLICE_BYTES {
+        return None;
+    }
+    verify_round_boundaries_at(path, start, end, r)
+        .ok()
+        .map(|()| (start, end))
+}
+
+fn fallback_candidate_paths(original: &Path, logs_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p != original && !candidates.contains(&p) && p.is_file() {
+            candidates.push(p);
+        }
+    };
+
+    // 1. Sibling `Archive-<filename>` (or un-archived `<filename>`) in the same directory.
+    if let (Some(parent), Some(fname)) = (original.parent(), original.file_name()) {
+        let name = fname.to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("archive-") {
+            if let Some(stripped) = name.get(8..) {
+                push_unique(parent.join(stripped));
+            }
+        } else {
+            push_unique(parent.join(format!("Archive-{name}")));
+        }
+    }
+
+    // 2. Scan configured `logs_dir` and original parent directory via `list_combat_logs`.
+    let mut search_dirs: Vec<&Path> = Vec::new();
+    if let Some(dir) = logs_dir
+        && dir.is_dir()
+    {
+        search_dirs.push(dir);
+    }
+    if let Some(parent) = original.parent()
+        && parent.is_dir()
+        && !search_dirs.contains(&parent)
+    {
+        search_dirs.push(parent);
+    }
+    for dir in search_dirs {
+        if let Ok(files) = crate::list_combat_logs(dir) {
+            for f in files {
+                push_unique(f.path);
+            }
+        }
+    }
+    candidates
+}
+
+/// Resolve a round's `(path, start, end)` on disk. When `r.replay.file` is missing,
+/// searches sibling `Archive-<filename>` and configured `logs_dir` (via `list_combat_logs`)
+/// before returning `ReplayError::FileNotFound`.
+fn resolve_round_source(
+    r: &Round,
+    logs_dir: Option<&Path>,
+) -> std::result::Result<(PathBuf, u64, u64), ReplayError> {
+    let orig = &r.replay.file;
+    match verify_round_boundaries_at(orig, r.replay.start, r.replay.end, r) {
+        Ok(()) => return Ok((orig.clone(), r.replay.start, r.replay.end)),
+        Err(ReplayError::FileNotFound { .. }) => {}
+        Err(err) => return Err(err),
+    }
+
+    for cand in fallback_candidate_paths(orig, logs_dir) {
+        if verify_round_boundaries_at(&cand, r.replay.start, r.replay.end, r).is_ok() {
+            return Ok((cand, r.replay.start, r.replay.end));
+        }
+        if let Some((start, end)) = scan_file_for_round(&cand, r) {
+            return Ok((cand, start, end));
+        }
+    }
+
+    Err(ReplayError::FileNotFound { path: orig.clone() })
+}
+
+/// Fast boundary check for whether every round's source combat log is still present
+/// (or resolvable via `Archive-*` / `logs_dir`) and matches its recorded boundary lines.
+pub fn quick_check_match_slice_with_logs(m: &Match, logs_dir: Option<&Path>) -> bool {
     if m.rounds.is_empty() {
         return false;
     }
     let mut total: u64 = 0;
     for r in &m.rounds {
-        let (start, end) = (r.replay.start, r.replay.end);
+        let Ok((_, start, end)) = resolve_round_source(r, logs_dir) else {
+            return false;
+        };
         if end <= start {
             return false;
         }
@@ -745,26 +1018,35 @@ pub fn quick_check_match_slice(m: &Match) -> bool {
         if total > MAX_SLICE_BYTES {
             return false;
         }
-        if !verify_round_boundaries_fast(r) {
-            return false;
-        }
     }
     true
 }
 
-fn validate_round_slice(bytes: &[u8], r: &Round) -> bool {
+/// Fast O(1) boundary check (checking sibling `Archive-*` and parent directory on missing file).
+pub fn quick_check_match_slice(m: &Match) -> bool {
+    quick_check_match_slice_with_logs(m, None)
+}
+
+fn validate_round_slice(
+    bytes: &[u8],
+    r: &Round,
+    path: &Path,
+) -> std::result::Result<(), ReplayError> {
+    let mismatch = |reason: &str| ReplayError::ValidationMismatch {
+        path: path.to_path_buf(),
+        reason: reason.to_string(),
+    };
     if !bytes.ends_with(b"\n") {
-        return false;
+        return Err(mismatch("slice does not end with a newline"));
     }
     let mut line_slices = bytes.split_inclusive(|&b| b == b'\n');
     let Some(first_raw) = line_slices.next() else {
-        return false;
+        return Err(mismatch("slice is empty"));
     };
-    let Ok(first_line) = std::str::from_utf8(first_raw) else {
-        return false;
-    };
+    let first_line =
+        std::str::from_utf8(first_raw).map_err(|_| mismatch("first line is not valid UTF-8"))?;
     let Some(start_ms) = validate_round_start_line(first_line, r) else {
-        return false;
+        return Err(mismatch("ARENA_MATCH_START header does not match round"));
     };
 
     let mut seg = Segment::new_for_validation(&r.bracket, start_ms);
@@ -776,7 +1058,7 @@ fn validate_round_slice(bytes: &[u8], r: &Round) -> bool {
             && let Ok(mid_line) = std::str::from_utf8(prev_raw)
         {
             if is_boundary_event_line(mid_line) {
-                return false;
+                return Err(mismatch("unexpected boundary event inside round slice"));
             }
             if let Some((date, body)) = mid_line.trim_end().split_once("  ") {
                 seg.line_with(date, body, 0, &mut ranges);
@@ -786,133 +1068,245 @@ fn validate_round_slice(bytes: &[u8], r: &Round) -> bool {
         line_count += 1;
     }
 
-    let Ok(last_line) = std::str::from_utf8(prev_raw) else {
-        return false;
-    };
+    let last_line =
+        std::str::from_utf8(prev_raw).map_err(|_| mismatch("last line is not valid UTF-8"))?;
     let Some((date, body)) = last_line.trim_end().split_once("  ") else {
-        return false;
+        return Err(mismatch("last line is missing timestamp separator"));
     };
     let Some(end_ms) = parse::stamp(date) else {
-        return false;
+        return Err(mismatch("last line has invalid timestamp"));
     };
     let Some(elapsed_ms) = end_ms
         .checked_sub(start_ms)
         .and_then(|d| u32::try_from(d).ok())
     else {
-        return false;
+        return Err(mismatch("last line timestamp precedes round start"));
     };
 
     let single_line = line_count == 1;
     let shuffle = r.bracket.is_shuffle();
     if r.has_end {
         let Some(end_info) = parse_arena_match_end(body) else {
-            return false;
+            return Err(mismatch("malformed ARENA_MATCH_END line"));
         };
         if shuffle {
-            if elapsed_ms < r.duration_ms || end_info.duration_sec < r.duration_ms / 1000 {
-                return false;
+            let dur_ok = end_info.duration_sec.is_none_or(|sec| {
+                sec.saturating_add(SHUFFLE_DURATION_SKEW_SEC) >= r.duration_ms / 1000
+            });
+            if elapsed_ms.saturating_add(TAIL_TIMESTAMP_JITTER_MS) < r.duration_ms || !dur_ok {
+                return Err(mismatch("Shuffle ARENA_MATCH_END duration mismatch"));
             }
-        } else if end_info.duration_sec.checked_mul(1000) != Some(r.duration_ms) {
-            return false;
+        } else {
+            let expected_ms = end_info
+                .duration_sec
+                .and_then(|d| d.checked_mul(1000))
+                .unwrap_or(elapsed_ms);
+            if expected_ms.abs_diff(r.duration_ms) > TAIL_TIMESTAMP_JITTER_MS {
+                return Err(mismatch("ARENA_MATCH_END duration mismatch"));
+            }
         }
         seg.line_with(date, body, 0, &mut ranges);
         seg.resolve_metadata();
         if shuffle {
-            seg.r.duration_ms == r.duration_ms
+            if seg.r.duration_ms.abs_diff(r.duration_ms) <= TAIL_TIMESTAMP_JITTER_MS
                 && seg.r.own.id == r.own.id
                 && seg.r.complete == r.complete
                 && seg.r.result == r.result
+            {
+                Ok(())
+            } else {
+                Err(mismatch(
+                    "Shuffle round metadata does not match recorded round",
+                ))
+            }
+        } else if seg.r.own.id == r.own.id
+            && seg.r.complete == r.complete
+            && seg.r.result == r.result
+            && seg.r.team_mmr == r.team_mmr
+        {
+            Ok(())
         } else {
-            seg.r.own.id == r.own.id
-                && seg.r.complete == r.complete
-                && seg.r.result == r.result
-                && seg.r.team_mmr == r.team_mmr
+            Err(mismatch(
+                "round result or MMR does not match recorded round",
+            ))
         }
     } else {
         if single_line {
             let kind = body.split(',').next().unwrap_or("");
             if kind != "ARENA_MATCH_START" || r.duration_ms != 0 {
-                return false;
+                return Err(mismatch("single-line slice does not match round start"));
             }
         } else {
             if is_boundary_event_line(last_line) {
-                return false;
+                return Err(mismatch("slice ends on unexpected boundary event"));
             }
             seg.line_with(date, body, 0, &mut ranges);
         }
         seg.resolve_metadata();
         if shuffle {
-            elapsed_ms >= r.duration_ms
-                && (r.complete || elapsed_ms == r.duration_ms)
-                && seg.r.duration_ms == r.duration_ms
+            if elapsed_ms.saturating_add(TAIL_TIMESTAMP_JITTER_MS) >= r.duration_ms
+                && (r.complete || elapsed_ms.abs_diff(r.duration_ms) <= TAIL_TIMESTAMP_JITTER_MS)
+                && seg.r.duration_ms.abs_diff(r.duration_ms) <= TAIL_TIMESTAMP_JITTER_MS
                 && seg.r.own.id == r.own.id
                 && seg.r.complete == r.complete
                 && seg.r.result == r.result
+            {
+                Ok(())
+            } else {
+                Err(mismatch("Shuffle round slice metadata mismatch"))
+            }
+        } else if elapsed_ms.abs_diff(r.duration_ms) <= TAIL_TIMESTAMP_JITTER_MS
+            && seg.r.own.id == r.own.id
+            && !r.complete
+            && r.result == Outcome::Unknown
+            && r.team_mmr.is_none()
+        {
+            Ok(())
         } else {
-            elapsed_ms == r.duration_ms
-                && seg.r.own.id == r.own.id
-                && !r.complete
-                && r.result == Outcome::Unknown
-                && r.team_mmr.is_none()
+            Err(mismatch("incomplete round slice metadata mismatch"))
         }
     }
 }
 
-fn read_validated_round_slice(r: &Round) -> std::result::Result<Vec<u8>, ReplayError> {
-    let path = &r.replay.file;
-    let (start, end) = (r.replay.start, r.replay.end);
-    if path.as_os_str().is_empty() || end <= start || end - start > MAX_SLICE_BYTES {
-        return Err(ReplayError::MissingLog);
+fn read_validated_round_slice(
+    r: &Round,
+    logs_dir: Option<&Path>,
+) -> std::result::Result<Vec<u8>, ReplayError> {
+    let (path, start, end) = resolve_round_source(r, logs_dir)?;
+    let len = file_len(&path).ok_or_else(|| ReplayError::FileNotFound { path: path.clone() })?;
+    if end <= start || end - start > MAX_SLICE_BYTES || end > len {
+        return Err(ReplayError::OffsetOutOfRange {
+            path,
+            start,
+            end,
+            file_len: len,
+        });
     }
-    let len = file_len(path).ok_or(ReplayError::MissingLog)?;
-    if end > len {
-        return Err(ReplayError::MissingLog);
-    }
-    let mut file = File::open(path).map_err(|_| ReplayError::MissingLog)?;
+    let mut file = File::open(&path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ReplayError::FileNotFound { path: path.clone() }
+        } else {
+            ReplayError::Io {
+                path: path.clone(),
+                message: e.to_string(),
+            }
+        }
+    })?;
     if !is_start_on_line_boundary(&mut file, start) {
-        return Err(ReplayError::MissingLog);
+        return Err(ReplayError::ValidationMismatch {
+            path,
+            reason: "slice start is not on a line boundary".into(),
+        });
     }
     file.seek(SeekFrom::Start(start))
-        .map_err(|_| ReplayError::MissingLog)?;
+        .map_err(|e| ReplayError::Io {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
     let want = (end - start) as usize;
     let mut bytes = Vec::with_capacity(want);
     file.take(end - start)
         .read_to_end(&mut bytes)
-        .map_err(|_| ReplayError::MissingLog)?;
-    if bytes.len() != want || !validate_round_slice(&bytes, r) {
-        return Err(ReplayError::MissingLog);
+        .map_err(|e| ReplayError::Io {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+    if bytes.len() != want {
+        return Err(ReplayError::OffsetOutOfRange {
+            path,
+            start,
+            end,
+            file_len: bytes.len() as u64 + start,
+        });
     }
+    validate_round_slice(&bytes, r, &path)?;
     Ok(bytes)
 }
 
-/// Read ONLY the selected match's validated per-round combat-log slices from disk.
-/// Each round is strictly sliced at `[start..end]` and verified using `engine::parse::Segment`
-/// rules so intervening matches or corrupted offsets are never exported.
-pub fn extract_match_slice(m: &Match) -> std::result::Result<Vec<u8>, ReplayError> {
-    if m.rounds.is_empty() {
-        return Err(ReplayError::MissingLog);
+/// Synthesize a leading `COMBAT_LOG_VERSION` header line dated at round 1's timestamp whenever
+/// `r.replay.build` is non-empty, so exported slices retain full build verification on re-import.
+pub fn build_version_header(m: &Match, use_crlf: bool) -> Option<String> {
+    let build = m.rounds.iter().find_map(|r| {
+        let b: String = r
+            .replay
+            .build
+            .trim()
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | ','))
+            .collect();
+        (!b.is_empty()).then_some(b)
+    })?;
+    let date = m
+        .rounds
+        .first()
+        .map(|r| r.date.trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| m.date.trim());
+    if date.is_empty() {
+        return None;
     }
+    let eol = if use_crlf { "\r\n" } else { "\n" };
+    Some(format!(
+        "{date}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,{build}{eol}"
+    ))
+}
+
+/// Read ONLY the selected match's validated per-round combat-log slices from disk, resolving
+/// missing files via sibling `Archive-<filename>` and `logs_dir` fallback, and prepending a
+/// valid `COMBAT_LOG_VERSION` header when `replay.build` is non-empty.
+pub fn extract_match_slice_with_logs(
+    m: &Match,
+    logs_dir: Option<&Path>,
+) -> std::result::Result<Vec<u8>, ReplayError> {
+    if m.rounds.is_empty() {
+        return Err(ReplayError::ValidationMismatch {
+            path: PathBuf::new(),
+            reason: "match contains no rounds".into(),
+        });
+    }
+    let mut chunks = Vec::with_capacity(m.rounds.len());
     let mut total: u64 = 0;
     for r in &m.rounds {
-        let (start, end) = (r.replay.start, r.replay.end);
-        if end <= start {
-            return Err(ReplayError::MissingLog);
-        }
-        total = total.saturating_add(end - start);
+        let chunk = read_validated_round_slice(r, logs_dir)?;
+        total = total.saturating_add(chunk.len() as u64);
         if total > MAX_SLICE_BYTES {
-            return Err(ReplayError::MissingLog);
+            return Err(ReplayError::OffsetOutOfRange {
+                path: r.replay.file.clone(),
+                start: r.replay.start,
+                end: r.replay.end,
+                file_len: total,
+            });
         }
+        chunks.push(chunk);
     }
-    let mut out = Vec::with_capacity(total as usize);
-    for r in &m.rounds {
-        let chunk = read_validated_round_slice(r)?;
+    let use_crlf = chunks
+        .first()
+        .is_some_and(|c| c.windows(2).any(|w| w == b"\r\n"));
+    let header = build_version_header(m, use_crlf);
+    let header_len = header.as_ref().map_or(0, String::len);
+    let mut out = Vec::with_capacity(total as usize + header_len);
+    if let Some(h) = header {
+        out.extend_from_slice(h.as_bytes());
+    }
+    for chunk in chunks {
         if !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
         }
         out.extend_from_slice(&chunk);
     }
     if out.is_empty() {
-        return Err(ReplayError::MissingLog);
+        return Err(ReplayError::ValidationMismatch {
+            path: PathBuf::new(),
+            reason: "extracted match slice is empty".into(),
+        });
     }
     Ok(out)
+}
+
+/// Read ONLY the selected match's validated per-round combat-log slices from disk.
+/// Each round is strictly sliced at `[start..end]` (with sibling `Archive-*` and parent-directory
+/// fallback on missing file), verified using `engine::parse::Segment` rules, and prefixed with
+/// a `COMBAT_LOG_VERSION` header whenever `replay.build` is known.
+pub fn extract_match_slice(m: &Match) -> std::result::Result<Vec<u8>, ReplayError> {
+    extract_match_slice_with_logs(m, None)
 }

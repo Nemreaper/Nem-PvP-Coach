@@ -213,7 +213,7 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
 
     let report = engine::load(&db).unwrap();
     assert_eq!(report.matches.len(), 2);
-    // Under RULE_VERSION = 7, both v5 and v6 fallback rows are shown as older rules.
+    // Under RULE_VERSION = 8, both v5 and v6 fallback rows are shown as older rules.
     assert_eq!(report.older_shown_rounds, 2);
     assert_eq!(report.older_hidden_rounds, 1);
     assert!(
@@ -285,13 +285,10 @@ fn hand_authored_legacy_v5_and_v6_sqlite_rows_resolve_typed_kicks_mistakes_and_w
     assert_eq!(r_v6.kicks[0].resolved_outcome(), KickOutcome::Immune);
     assert_eq!(r_v6.kicks[1].resolved_outcome(), KickOutcome::TeammateFirst);
     let m_v6 = round_mistakes(r_v6, false);
-    assert_eq!(
-        m_v6.len(),
-        1,
-        "v7 projection keeps trinket follow-up and drops Immune + TeammateFirst cards"
+    assert!(
+        m_v6.is_empty(),
+        "v9 projection retires trk.followup and drops Immune + TeammateFirst cards"
     );
-    assert_eq!(m_v6[0].category, MistakeCategory::Trinket);
-    assert_eq!(m_v6[0].rule_slug, "trk.followup");
     assert_eq!(m_v6.len(), actionable_mistakes(r_v6).len());
 
     let _ = fs::remove_dir_all(&dir);
@@ -451,23 +448,22 @@ fn typed_round_mistakes_uses_structured_kinds_even_when_prose_wording_changes() 
     };
 
     let owner_only = round_mistakes(&r, false);
-    assert_eq!(owner_only.len(), 5);
+    assert_eq!(owner_only.len(), 4);
     assert_eq!(owner_only.len(), actionable_mistakes(&r).len());
     assert_eq!(owner_only[0].rule_slug, "death.d2");
     assert_eq!(owner_only[0].actor, None);
     assert_eq!(owner_only[1].rule_slug, "cd.unused");
     assert_eq!(owner_only[1].spell.as_deref(), Some("Scatter Shot"));
-    assert_eq!(owner_only[2].rule_slug, "trk.followup");
-    assert_eq!(owner_only[3].rule_slug, "kick.miss");
-    assert_eq!(owner_only[3].short_tag, "LATE 45ms · PRECOG");
-    assert_eq!(owner_only[4].rule_slug, "ctl.walled");
-    assert_eq!(owner_only[4].short_tag, "WALLED");
+    assert_eq!(owner_only[2].rule_slug, "kick.miss");
+    assert_eq!(owner_only[2].short_tag, "LATE 45ms · PRECOG");
+    assert_eq!(owner_only[3].rule_slug, "ctl.walled");
+    assert_eq!(owner_only[3].short_tag, "WALLED");
 
     let with_lobby = round_mistakes(&r, true);
-    assert_eq!(with_lobby.len(), 6);
-    assert_eq!(with_lobby[5].rule_slug, "death.d1");
+    assert_eq!(with_lobby.len(), 5);
+    assert_eq!(with_lobby[4].rule_slug, "death.d1");
     assert_eq!(
-        with_lobby[5].actor.as_ref().map(|p| p.side),
+        with_lobby[4].actor.as_ref().map(|p| p.side),
         Some(Side::Ally)
     );
 }

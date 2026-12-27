@@ -2356,3 +2356,404 @@ fn f5_deaths_tab_excludes_defensive_cd_rules_when_no_death() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn t04_moment_chips_bracket_hotkeys_overlay_pins_any_focus_and_bg_timeline() {
+    use crate::timeline::{
+        KeyMomentKind, OverlayPin, activate_key_moment, step_moment, timeline_step_moments,
+    };
+    use engine::{
+        Bracket, Finding, FindingKind, GoodTrade, Kick, KickOutcome, Spec, TimelineBand,
+        TimelineCc, TimelineDefensive, TimelineDefensiveKind, TimelineSummary,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "nem-t04-timeline-chips-hotkeys-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        data_dir: Some(dir.clone()),
+        logs: Some(logs),
+        no_detect: true,
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    wait_db(&mut app);
+
+    let own = Spec {
+        id: 71,
+        class: "Warrior".into(),
+        name: "Arms".into(),
+    };
+    let arena_round = engine::Round {
+        id: "r-t04-arena".into(),
+        date: "12/26/2026 12:00:00.000-8".into(),
+        bracket: Bracket::Arena3v3,
+        map: "Nagrand Arena".into(),
+        duration_ms: 120_000,
+        active_ms: 110_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Loss,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        kicks: vec![Kick {
+            at_ms: 55_000,
+            spell: "Pummel".into(),
+            target: Spec {
+                id: 256,
+                class: "Priest".into(),
+                name: "Discipline".into(),
+            },
+            landed: false,
+            reason: "The kick was late by 80 ms after Fear completed.".into(),
+            precognition: false,
+            outcome: Some(KickOutcome::Late {
+                spell: "Fear".into(),
+                late_ms: 80,
+            }),
+        }],
+        all_findings: vec![Finding {
+            round: 1,
+            at_ms: 55_000,
+            fact:
+                "You used Pummel on Disc Priest. The kick was late by 80 ms after Fear completed."
+                    .into(),
+            confidence: "Medium".into(),
+            tip: "Kick earlier.".into(),
+            kind: Some(FindingKind::KickMiss {
+                spell: "Pummel".into(),
+            }),
+        }],
+        death: Some(engine::Death {
+            at_ms: 105_000,
+            ..Default::default()
+        }),
+        timeline: Some(TimelineSummary {
+            owner_deaths: vec![105_000],
+            enemy_offensives: vec![TimelineBand {
+                start_ms: 20_000,
+                end_ms: 40_000,
+                spell_id: 31884,
+                spell_name: "Avenging Wrath".into(),
+                caster_class: "Paladin".into(),
+                caster_spec_id: 70,
+            }],
+            player_defensives: vec![TimelineDefensive {
+                at_ms: 21_500,
+                end_ms: Some(29_500),
+                spell_id: 118038,
+                spell_name: "Die by the Sword".into(),
+                kind: TimelineDefensiveKind::Defense,
+            }],
+            cc_windows: vec![TimelineCc {
+                start_ms: 42_000,
+                end_ms: 48_000,
+                spell_name: "Polymorph".into(),
+                category: "incapacitate".into(),
+                dr_step: 0,
+                on_healer: true,
+                broken: false,
+            }],
+            owner_hp_curve: vec![(0, 100), (50_000, 74), (103_000, 5)],
+            good_trades: vec![GoodTrade {
+                at_ms: 21_500,
+                reaction_ms: 1_500,
+                defensive_spell: "Die by the Sword".into(),
+                enemy_spells: vec!["Avenging Wrath".into()],
+            }],
+        }),
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        ..Default::default()
+    };
+
+    let bg_round = engine::Round {
+        id: "r-t04-bg".into(),
+        date: "12/26/2026 12:30:00.000-8".into(),
+        bracket: Bracket::Blitz,
+        map: "Arathi Basin".into(),
+        duration_ms: 900_000,
+        active_ms: 880_000,
+        complete: true,
+        has_end: true,
+        result: Outcome::Win,
+        own: own.clone(),
+        replay: engine::Replay {
+            build: engine::VERIFIED_BUILDS[0].into(),
+            ..Default::default()
+        },
+        timeline: Some(TimelineSummary {
+            owner_deaths: vec![180_000, 720_000],
+            enemy_offensives: vec![TimelineBand {
+                start_ms: 60_000,
+                end_ms: 80_000,
+                spell_id: 31884,
+                spell_name: "Avenging Wrath".into(),
+                caster_class: "Paladin".into(),
+                caster_spec_id: 70,
+            }],
+            player_defensives: vec![TimelineDefensive {
+                at_ms: 61_000,
+                end_ms: Some(69_000),
+                spell_id: 118038,
+                spell_name: "Die by the Sword".into(),
+                kind: TimelineDefensiveKind::Defense,
+            }],
+            cc_windows: vec![],
+            owner_hp_curve: vec![
+                (0, 100),
+                (178_000, 4),
+                (450_000, 92),
+                (718_000, 2),
+                (900_000, 88),
+            ],
+            good_trades: vec![GoodTrade {
+                at_ms: 61_000,
+                reaction_ms: 1_000,
+                defensive_spell: "Die by the Sword".into(),
+                enemy_spells: vec!["Avenging Wrath".into()],
+            }],
+        }),
+        rules: (engine::RULE_VERSION, engine::DATA_REVISION),
+        ..Default::default()
+    };
+
+    let arena_match = Match {
+        id: "m-t04-arena".into(),
+        date: arena_round.date.clone(),
+        bracket: Bracket::Arena3v3,
+        map: arena_round.map.clone(),
+        own: own.clone(),
+        complete: true,
+        result: Outcome::Loss,
+        rounds: vec![arena_round.clone()],
+        ..Default::default()
+    };
+    let bg_match = Match {
+        id: "m-t04-bg".into(),
+        date: bg_round.date.clone(),
+        bracket: Bracket::Blitz,
+        map: bg_round.map.clone(),
+        own,
+        complete: true,
+        result: Outcome::Win,
+        rounds: vec![bg_round.clone()],
+        ..Default::default()
+    };
+
+    app.report.matches = vec![arena_match.into(), bg_match.into()];
+    app.report.records = engine::records(&app.report.matches);
+    app.caches.bump_report();
+    app.open(0);
+
+    // 1. Render Arena review at 1180x720 (both collapsed and expanded) — chips & 4 tracks render.
+    let min_size = egui::vec2(1180.0, 720.0);
+    let txt_collapsed = frame(&mut app, &ctx, min_size);
+    assert!(
+        txt_collapsed.contains("Enemy Offensives"),
+        "{txt_collapsed}"
+    );
+    assert!(
+        txt_collapsed.contains("Your Defensives & Kicks"),
+        "{txt_collapsed}"
+    );
+    assert!(txt_collapsed.contains("CC / DR Windows"), "{txt_collapsed}");
+    assert!(txt_collapsed.contains("Your HP %"), "{txt_collapsed}");
+    assert!(txt_collapsed.contains("Good Trade"), "{txt_collapsed}");
+    app.timeline_expanded = true;
+    let txt_expanded = frame(&mut app, &ctx, min_size);
+    assert!(txt_expanded.contains("Enemy Offensives"), "{txt_expanded}");
+
+    // 2. Chip sync via `activate_key_moment` -> `app.pick_finding` by `(at_ms, rule, text)` + pan centering.
+    let filter = app.mistake_filter();
+    let engine_mistakes = engine::round_mistakes_filtered(&arena_round, false, &filter);
+    let ui_mistakes = crate::model::mistakes_filtered(&arena_round, false, &filter);
+    let extra_pins = vec![OverlayPin {
+        at_ms: 10_000,
+        label: "Call: Swap".into(),
+        text: "Swap healer".into(),
+    }];
+    let moments = timeline_step_moments(&arena_round, &engine_mistakes, &extra_pins);
+    assert_eq!(
+        moments.len(),
+        5,
+        "OverlayPin + GoodTrade + HealerCc + Mistake + Death"
+    );
+
+    app.timeline_zoom = 4.0; // visible span = 30s
+    app.sync_timeline_pan(&arena_round.id, arena_round.duration_ms);
+    app.timeline_pan_start_ms = 0; // visible [0..30s]
+    let mistake_moment = moments
+        .iter()
+        .find(|m| matches!(m.kind, KeyMomentKind::Mistake { .. }))
+        .expect("mistake moment present");
+    activate_key_moment(&mut app, &arena_round, 0, mistake_moment, &ui_mistakes, 1.0);
+    let f = app.focus.as_ref().expect("focus set by chip activation");
+    assert_eq!(f.at_ms, 55_000);
+    assert_eq!(f.pick, Some(ui_mistakes[0].key()));
+    assert_eq!(f.pick_identity, Some(ui_mistakes[0].identity()));
+    assert!(
+        app.timeline_pan_start_ms > 0 && app.timeline_pan_start_ms <= 55_000,
+        "activating off-screen chip must center pan: {}",
+        app.timeline_pan_start_ms
+    );
+
+    // 3. Function-level `[` / `]` stepping over OverlayPin and all moment kinds (DN3 / MT-F11).
+    app.set_focus(0, 10_000, 1.0);
+    let s1 = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        1,
+        2.0,
+    )
+    .unwrap();
+    assert_eq!(s1.kind, KeyMomentKind::GoodTrade);
+    let s2 = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        1,
+        3.0,
+    )
+    .unwrap();
+    assert_eq!(s2.kind, KeyMomentKind::HealerCc);
+    let s3 = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        1,
+        4.0,
+    )
+    .unwrap();
+    assert!(matches!(s3.kind, KeyMomentKind::Mistake { .. }));
+    assert_eq!(
+        app.focus.as_ref().and_then(|f| f.pick_identity.clone()),
+        Some(ui_mistakes[0].identity())
+    );
+    let s4 = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        1,
+        5.0,
+    )
+    .unwrap();
+    assert_eq!(s4.kind, KeyMomentKind::Death);
+    // Step back all the way to OverlayPin at 10_000 ms.
+    let _ = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        -1,
+        6.0,
+    );
+    let _ = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        -1,
+        7.0,
+    );
+    let _ = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        -1,
+        8.0,
+    );
+    let back_to_pin = step_moment(
+        &mut app,
+        &arena_round,
+        0,
+        &engine_mistakes,
+        &ui_mistakes,
+        &extra_pins,
+        -1,
+        9.0,
+    )
+    .unwrap();
+    assert_eq!(back_to_pin.kind, KeyMomentKind::OverlayPin);
+    assert_eq!(back_to_pin.at_ms, 10_000);
+
+    // 4. `App::keyboard` `[` / `]` hotkeys + `!any_focus` suppression (MT-F8).
+    app.set_focus(0, 21_500, 10.0);
+    press(&mut app, &ctx, Key::CloseBracket);
+    assert_eq!(app.focus.as_ref().map(|f| f.at_ms), Some(42_000));
+    press(&mut app, &ctx, Key::OpenBracket);
+    assert_eq!(app.focus.as_ref().map(|f| f.at_ms), Some(21_500));
+
+    // When a widget has keyboard focus (`any_focus == true`), `[` / `]` must be suppressed!
+    let focus_id = egui::Id::unique("test_focused_input");
+    ctx.memory_mut(|m| m.request_focus(focus_id));
+    press(&mut app, &ctx, Key::CloseBracket);
+    assert_eq!(
+        app.focus.as_ref().map(|f| f.at_ms),
+        Some(21_500),
+        "MT-F8: ] must be suppressed when any_focus is true"
+    );
+    ctx.memory_mut(|m| m.surrender_focus(focus_id));
+
+    // 5. Switching to BG round resets pan to 0 (MT-N6), renders 4-track timeline + chips + BG banner,
+    //    while Arena coaching rules stay suppressed and Trends excludes BG (MT-N1).
+    assert!(app.timeline_pan_start_ms > 0);
+    app.open(1);
+    let bg_txt = frame(&mut app, &ctx, min_size);
+    assert_eq!(
+        app.timeline_pan_start_ms, 0,
+        "MT-N6: switching to another round.id resets timeline pan to 0"
+    );
+    assert!(
+        bg_txt.contains("Battleground auto-log only."),
+        "MT-N1: BG banner must remain intact: {bg_txt}"
+    );
+    assert!(bg_txt.contains("Enemy Offensives"), "{bg_txt}");
+    assert!(bg_txt.contains("Good Trade"), "{bg_txt}");
+    assert!(
+        engine::round_mistakes_filtered(&bg_round, false, &filter).is_empty(),
+        "Arena coaching rules must stay suppressed on BG"
+    );
+    let trends = app.ensure_trends_cache(0);
+    assert!(
+        trends
+            .filtered_indices
+            .iter()
+            .all(|&idx| !app.report.matches[idx].bracket.is_bg()),
+        "Trends must continue excluding BG matches"
+    );
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -48,6 +48,7 @@ pub fn slip_title(rule: &str) -> Option<&'static str> {
         "brst.bounce" => Some("Your cast came back"),
         "ctl.stacked" => Some("Control on top of control"),
         "trk.calm" => Some("Medallion in a quiet moment"),
+        "trk.held" => Some("Held Medallion through fatal CC"),
         "clr.linger" => Some("Partner left in removable control"),
         "clr.slow" => Some("Slow cleanse"),
         "brst.evade" => Some("Melee hits into avoidance"),
@@ -213,6 +214,7 @@ pub(crate) fn detect(
     // Wave 2 (Tier 2 + R4 overlap)
     detect_stacked(s, ledger, owner_team, &mut slips);
     detect_calm_trinket(s, ledger, owner_team, &mut slips);
+    detect_held_trinket(s, ledger, me, owner_team, &mut slips);
     detect_dispels(s, ledger, me, owner_team, &mut slips);
     detect_avoided_melee(s, ledger, owner_team, &mut slips);
     detect_low_hp_save_held(s, ledger, me, owner_team, death_findings, &mut slips);
@@ -288,7 +290,9 @@ fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         if step < 2 || contradicted {
             continue;
         }
-        if ledger.has_control_immunity(e.dst, e.at, e.school) {
+        if ledger.has_control_immunity(e.dst, e.at, e.school)
+            || (meta.dr == DrCategory::Silence && ledger.has_silence_immunity(e.dst, e.at))
+        {
             continue;
         }
         if !seen.insert((e.at / 250, e.id, e.dst)) {
@@ -691,12 +695,34 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
         }
 
         // Fail-closed: every living teammate must have a fresh (<= 2 s) health sample >= 80%.
+        let mut min_hp_pct = 100u32;
         let all_healthy_and_fresh = living_allies.iter().all(|&(uid, _)| {
             ledger
                 .health_at(uid, e.at, HEALTH_FRESH_MS)
-                .is_some_and(|(_, cur, max)| u64::from(cur) * 100 >= u64::from(max) * 80)
+                .is_some_and(|(_, cur, max)| {
+                    if max == 0 {
+                        return false;
+                    }
+                    let pct = ((u64::from(cur) * 100) / u64::from(max)).min(100) as u32;
+                    min_hp_pct = min_hp_pct.min(pct);
+                    pct >= 80
+                })
         });
         if !all_healthy_and_fresh {
+            continue;
+        }
+
+        // Suppress intentional offensive/tempo trinkets when an enemy is already below 60% HP.
+        let enemy_pressured = s.players.iter().any(|(&uid, p)| {
+            p.team == enemy_team
+                && ledger.alive_at(uid, e.at)
+                && ledger
+                    .health_at(uid, e.at, HEALTH_FRESH_MS)
+                    .is_some_and(|(_, cur, max)| {
+                        max > 0 && u64::from(cur) * 100 < u64::from(max) * 60
+                    })
+        });
+        if enemy_pressured {
             continue;
         }
 
@@ -741,12 +767,459 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
             spell_id: 336126,
             target: None,
             fact: format!(
-                "Medallion cleared {} while the team was above 80% health and no enemy burst was active.",
+                "Medallion cleared {} while the team was healthy (lowest ally {min_hp_pct}% HP, no enemy burst active, and nobody dropped below 50% in the next 4 s).",
                 removed.spell_name
             ),
-            tip: "Team was above 80% health with no enemy burst active -> hold Medallion for lethal pressure or enemy cooldowns."
-                .into(),
+            tip: format!(
+                "Holding Medallion was safe here (all allies >= {min_hp_pct}% HP, no enemy burst active, and no <50% drop in the next 4 s) -> save Medallion for lethal pressure or enemy cooldowns."
+            ),
         });
+    }
+}
+
+const HELD_TRINKET_REACTION_MS: u32 = 750;
+const HELD_TRINKET_HEALER_MIN_CC_MS: u32 = 2_500;
+const HELD_TRINKET_CHAIN_GAP_MS: u32 = 400;
+
+fn is_medallion_clearable_cc(cat: DrCategory) -> bool {
+    matches!(
+        cat,
+        DrCategory::Stun | DrCategory::Incapacitate | DrCategory::Disorient
+    )
+}
+
+/// Major healer throughput/external CDs (beyond `DeathRule::D3`) that can save a dying ally
+/// once the healer breaks CC with Gladiator's Medallion.
+fn is_healer_ally_save_cd(spell_id: u32) -> bool {
+    matches!(
+        spell_id,
+        // Holy Priest: Spirit of Redemption, Apotheosis, Divine Hymn, Holy Word: Serenity
+        215769 | 200183 | 64843 | 2050
+        // Discipline Priest: Ultimate Penitence, Evangelism
+        | 421453 | 472433
+        // Holy Paladin: Aura Mastery, Avenging Wrath
+        | 31821 | 31884
+        // Restoration Druid: Tranquility, Incarnation: Tree of Life, Convoke, Overgrowth, Nature's Swiftness
+        | 740 | 33891 | 391528 | 203651 | 132158
+        // Restoration Shaman: Healing Tide Totem, Ascendance, Ancestral Protection Totem
+        | 108280 | 114052 | 207399
+        // Mistweaver Monk: Revival, Restoral
+        | 115310 | 388615
+        // Preservation Evoker: Rewind, Emerald Communion, Stasis
+        | 363534 | 370960 | 370537
+    )
+}
+
+fn save_is_ready_with_reaction(
+    save: &classes::DeathSave,
+    p: &parse::Player,
+    events: &[parse::Event],
+    actor: UnitId,
+    at_ms: u32,
+) -> bool {
+    let cd = if save.modifier != 0 && p.entries.contains(&save.modifier) {
+        save.adjusted_ms
+    } else {
+        save.cd_ms
+    };
+    let charges = if save.second != 0 && p.entries.contains(&save.second) {
+        2
+    } else {
+        1
+    };
+    let mut timeline_events = Vec::new();
+    for e in events
+        .iter()
+        .filter(|e| e.at <= at_ms && e.src == actor && e.cast())
+    {
+        if save.reset != 0 && e.id == save.reset {
+            timeline_events.push(crate::cooldown::CooldownEvent::Reset(e.at));
+            continue;
+        }
+        if save.matches_cast(e.id) {
+            timeline_events.push(crate::cooldown::CooldownEvent::Use(e.at));
+        }
+    }
+    timeline_events.extend(classes::extra_cooldown_events(save.id, p, events, actor));
+    crate::cooldown::CooldownTimeline::from_events(cd, charges, timeline_events)
+        .is_ready_with_reaction(at_ms, HELD_TRINKET_REACTION_MS)
+}
+
+/// Option B (`trk.held`): primary trinket coaching rule replacing `trk.followup`.
+/// Fires in two high-signal lethal cases:
+/// 1. Personal death in CC: owner died while hard-CC'd with Gladiator's Medallion (336126) AND
+///    a CC-blocked life-saving D1/D2 defensive ready.
+/// 2. Healer ally-death in CC: owner is a healer and an ally died while owner sat >= 2.5 s of
+///    blocking CC during lethal pressure with Gladiator's Medallion AND a major external/healing CD ready.
+fn detect_held_trinket(
+    s: &Segment,
+    ledger: &Ledger,
+    me: &parse::Player,
+    owner_team: u32,
+    out: &mut Vec<Slip>,
+) {
+    if !s.r.complete {
+        return;
+    }
+    let Some(medallion) = classes::find_spell_by_cast(336126) else {
+        return;
+    };
+    let medallion_times: Vec<u32> = s
+        .events
+        .iter()
+        .filter(|e| e.cast() && e.src == s.me && medallion.matches_cast(e.id))
+        .map(|e| e.at)
+        .collect();
+    if !classes::spell_eligible(medallion, me, true, medallion_times.len()) {
+        return;
+    }
+    let (medallion_cd, _) = classes::resolve_cooldown(medallion, me, true);
+    let medallion_tl =
+        crate::cooldown::CooldownTimeline::from_uses(medallion_cd, 1, &medallion_times);
+    let owner_is_healer = classes::is_healer_spec(me.spec);
+
+    let mut dead = BTreeSet::new();
+    for (index, death) in s.events.iter().enumerate().filter(|(_, e)| e.player_death) {
+        let victim = death.dst;
+        if !dead.insert(victim) {
+            continue;
+        }
+        if s.r.bracket.is_shuffle() && dead.len() > 1 {
+            break;
+        }
+        if s.players.get(&victim).is_none_or(|p| p.team != owner_team) {
+            continue;
+        }
+        if victim != s.me && !owner_is_healer {
+            continue;
+        }
+
+        let prior_events = &s.events[..index];
+        let mut hits = prior_events.iter().rev().filter(|e| {
+            e.dst == victim
+                && e.damage.is_some_and(|n| n > 0)
+                && e.at <= death.at
+                && death.at.saturating_sub(e.at) <= 1_000
+        });
+        let Some(hit) = hits
+            .clone()
+            .find(|e| e.overkill > 0)
+            .or_else(|| hits.next())
+        else {
+            continue;
+        };
+        let at = hit.at;
+        let pressure: Vec<&parse::Event> = prior_events
+            .iter()
+            .filter(|e| {
+                e.dst == victim
+                    && e.damage.is_some_and(|n| n > 0)
+                    && e.at <= at
+                    && at.saturating_sub(e.at) <= 3_000
+            })
+            .collect();
+        if !pressure
+            .iter()
+            .any(|e| at.saturating_sub(e.at) >= HELD_TRINKET_REACTION_MS)
+        {
+            continue;
+        }
+        if !medallion_tl.is_ready_with_reaction(at, HELD_TRINKET_REACTION_MS) {
+            continue;
+        }
+
+        // Active/just-ended auras on victim for untargetable, lock, and already-active checks.
+        let victim_auras = unit_aura_intervals(prior_events, victim, at);
+        let victim_has_aura = |pred: &dyn Fn(u32) -> bool| {
+            victim_auras.iter().any(|&(id, start, end)| {
+                pred(id) && start <= at && end >= at.saturating_sub(HELD_TRINKET_REACTION_MS)
+            })
+        };
+        if victim_has_aura(&classes::is_untargetable) {
+            continue;
+        }
+
+        if victim == s.me {
+            // Case 1: Personal death while hard-CC'd with Medallion + CC-blocked D1/D2 save ready.
+            // Merge contiguous Medallion-clearable CC intervals covering `at` (or ending within
+            // reaction window) and require the CC chain to have started >= HELD_TRINKET_REACTION_MS
+            // (750 ms) before the lethal hit so players are never blamed for late stuns landing
+            // 0-749 ms before death.
+            let mut own_ccs: Vec<&ledger::ControlInterval> = ledger
+                .control_intervals
+                .iter()
+                .filter(|c| {
+                    c.target == s.me && is_medallion_clearable_cc(c.category) && c.start_ms <= at
+                })
+                .collect();
+            own_ccs.sort_by_key(|c| (c.start_ms, c.end_ms));
+            let mut chains: Vec<(u32, u32, Vec<&ledger::ControlInterval>)> = Vec::new();
+            for c in own_ccs {
+                let c_end = c.end_ms.min(at);
+                if let Some(prev) = chains.last_mut()
+                    && c.start_ms <= prev.1.saturating_add(HELD_TRINKET_CHAIN_GAP_MS)
+                {
+                    prev.1 = prev.1.max(c_end);
+                    prev.2.push(c);
+                } else {
+                    chains.push((c.start_ms, c_end, vec![c]));
+                }
+            }
+            let Some((chain_start, _, chain_ccs)) = chains
+                .into_iter()
+                .rev()
+                .find(|&(_, end, _)| end >= at.saturating_sub(HELD_TRINKET_REACTION_MS))
+            else {
+                continue;
+            };
+            if at.saturating_sub(chain_start) < HELD_TRINKET_REACTION_MS {
+                continue;
+            }
+            let active_ccs: Vec<&ledger::ControlInterval> = chain_ccs
+                .into_iter()
+                .filter(|c| c.end_ms >= at.saturating_sub(HELD_TRINKET_REACTION_MS))
+                .collect();
+            if active_ccs.is_empty() {
+                continue;
+            }
+            let mut ready_saves: Vec<&classes::DeathSave> = classes::all_death_saves()
+                .iter()
+                .filter(|save| {
+                    matches!(save.rule, DeathRule::D1 | DeathRule::D2)
+                        && save.known(me)
+                        && save.relevant(hit)
+                        && (save.lock == 0 || !victim_has_aura(&|id| id == save.lock))
+                        && !victim_has_aura(&|id| save.matches_aura(id))
+                        && active_ccs.iter().any(|c| death::blocked(c.spell_id, save))
+                        && save_is_ready_with_reaction(save, me, prior_events, s.me, at)
+                })
+                .filter(|save| {
+                    if save.reduction == 0 {
+                        return true;
+                    }
+                    let incoming: u64 = pressure
+                        .iter()
+                        .filter(|e| save.relevant(e))
+                        .map(|e| e.damage.unwrap_or(0))
+                        .sum();
+                    incoming.saturating_mul(save.reduction) > hit.overkill.saturating_mul(100)
+                })
+                .collect();
+            if ready_saves.is_empty() {
+                continue;
+            }
+            ready_saves.sort_by_key(|sv| {
+                (
+                    sv.uncertain,
+                    sv.rule,
+                    std::cmp::Reverse(sv.reduction),
+                    std::cmp::Reverse(sv.cd_ms),
+                    sv.id,
+                )
+            });
+            let mut cc_names: Vec<&str> = Vec::new();
+            for c in &active_ccs {
+                if !c.spell_name.is_empty() && !cc_names.contains(&c.spell_name.as_str()) {
+                    cc_names.push(c.spell_name.as_str());
+                }
+            }
+            let cc_label = if cc_names.is_empty() {
+                "crowd control".to_string()
+            } else {
+                cc_names.join(" / ")
+            };
+            let mut save_names: Vec<&str> = Vec::new();
+            for sv in &ready_saves {
+                if !save_names.contains(&sv.name) {
+                    save_names.push(sv.name);
+                }
+                if save_names.len() == 2 {
+                    break;
+                }
+            }
+            let primary_save = ready_saves[0];
+            let saves_label = save_names.join(" / ");
+            let confidence = if !primary_save.uncertain && hit.overkill > 0 {
+                "High"
+            } else {
+                "Medium"
+            };
+            out.push(Slip {
+                rule: "trk.held".into(),
+                at_ms: death.at,
+                impact: MistakeImpact::Critical,
+                confidence: confidence.into(),
+                spell_id: 336126,
+                target: None,
+                fact: format!(
+                    "You died in {cc_label} with Gladiator's Medallion and {saves_label} ready."
+                ),
+                tip: format!(
+                    "You were held in {cc_label} during lethal {} pressure with Gladiator's Medallion and {saves_label} ready -> trinket and press {} before lethal damage lands.",
+                    hit.name, primary_save.name
+                ),
+            });
+        } else {
+            // Case 2: Healer ally-death while healer sat >= 2.5 s of blocking CC with Medallion + major save ready.
+            if dead.contains(&s.me) || !ledger.alive_at(s.me, death.at) {
+                continue;
+            }
+            // Respect 40 yd healing range when known (using pre-CC position fallback during long CC chains).
+            if ledger
+                .distance_at_with_cc_fallback(s.me, victim, at, POSITION_FRESH_MS)
+                .is_some_and(|d| d > RANGE_40_YD)
+            {
+                continue;
+            }
+            // Merge contiguous Medallion-clearable CC intervals on the healer up to `at`.
+            let mut owner_ccs: Vec<&ledger::ControlInterval> = ledger
+                .control_intervals
+                .iter()
+                .filter(|c| {
+                    c.target == s.me && is_medallion_clearable_cc(c.category) && c.start_ms <= at
+                })
+                .collect();
+            if owner_ccs.is_empty() {
+                continue;
+            }
+            owner_ccs.sort_by_key(|c| (c.start_ms, c.end_ms));
+
+            struct CcChain<'a> {
+                start_ms: u32,
+                end_ms: u32,
+                items: Vec<&'a ledger::ControlInterval>,
+            }
+            let mut chains: Vec<CcChain<'_>> = Vec::new();
+            for c in owner_ccs {
+                let c_end = c.end_ms.min(at);
+                if let Some(prev) = chains.last_mut()
+                    && c.start_ms <= prev.end_ms.saturating_add(HELD_TRINKET_CHAIN_GAP_MS)
+                {
+                    prev.end_ms = prev.end_ms.max(c_end);
+                    prev.items.push(c);
+                } else {
+                    chains.push(CcChain {
+                        start_ms: c.start_ms,
+                        end_ms: c_end,
+                        items: vec![c],
+                    });
+                }
+            }
+            let Some(chain) = chains
+                .into_iter()
+                .rev()
+                .find(|ch| ch.end_ms >= at.saturating_sub(1_000))
+            else {
+                continue;
+            };
+            let chain_dur_ms = chain.end_ms.saturating_sub(chain.start_ms);
+            if chain_dur_ms < HELD_TRINKET_HEALER_MIN_CC_MS {
+                continue;
+            }
+
+            // Collect ready major external (D3) and healer throughput saves blocked by this CC chain.
+            // Tuple: (tier_rank, Reverse(cd_ms), spell_id, name) where tier 0 = D3 external, 1 = healer CD.
+            let mut ready_saves: Vec<(u8, std::cmp::Reverse<u32>, u32, &'static str)> = Vec::new();
+            for save in classes::all_death_saves() {
+                if save.rule != DeathRule::D3
+                    || !save.known(me)
+                    || !save.relevant(hit)
+                    || (save.lock != 0 && victim_has_aura(&|id| id == save.lock))
+                    || victim_has_aura(&|id| save.matches_aura(id))
+                    || !chain.items.iter().any(|c| death::blocked(c.spell_id, save))
+                    || !save_is_ready_with_reaction(save, me, prior_events, s.me, at)
+                {
+                    continue;
+                }
+                if save.reduction > 0 {
+                    let incoming: u64 = pressure
+                        .iter()
+                        .filter(|e| save.relevant(e))
+                        .map(|e| e.damage.unwrap_or(0))
+                        .sum();
+                    if incoming.saturating_mul(save.reduction) <= hit.overkill.saturating_mul(100) {
+                        continue;
+                    }
+                }
+                ready_saves.push((0, std::cmp::Reverse(save.cd_ms), save.id, save.name));
+            }
+            for spell in classes::spells_for_spec(me.spec) {
+                if !is_healer_ally_save_cd(spell.id) {
+                    continue;
+                }
+                let times: Vec<u32> = prior_events
+                    .iter()
+                    .filter(|e| e.cast() && e.src == s.me && spell.matches_cast(e.id))
+                    .map(|e| e.at)
+                    .collect();
+                if !classes::spell_eligible(spell, me, true, times.len()) {
+                    continue;
+                }
+                let (cd_ms, charges) = classes::resolve_cooldown(spell, me, true);
+                let mut evs: Vec<crate::cooldown::CooldownEvent> = times
+                    .into_iter()
+                    .map(crate::cooldown::CooldownEvent::Use)
+                    .collect();
+                evs.extend(classes::extra_cooldown_events(
+                    spell.id,
+                    me,
+                    prior_events,
+                    s.me,
+                ));
+                if crate::cooldown::CooldownTimeline::from_events(cd_ms, charges, evs)
+                    .is_ready_with_reaction(at, HELD_TRINKET_REACTION_MS)
+                {
+                    ready_saves.push((1, std::cmp::Reverse(cd_ms), spell.id, spell.name));
+                }
+            }
+            if ready_saves.is_empty() {
+                continue;
+            }
+            ready_saves.sort_unstable();
+            let mut save_names: Vec<&str> = Vec::new();
+            for &(_, _, _, name) in &ready_saves {
+                if !save_names.contains(&name) {
+                    save_names.push(name);
+                }
+                if save_names.len() == 2 {
+                    break;
+                }
+            }
+            let primary_save = save_names[0];
+            let saves_label = save_names.join(" / ");
+            let mut chain_names: Vec<&str> = Vec::new();
+            for c in &chain.items {
+                if !c.spell_name.is_empty()
+                    && chain_names.last().copied() != Some(c.spell_name.as_str())
+                {
+                    chain_names.push(c.spell_name.as_str());
+                }
+            }
+            let cc_label = if chain_names.is_empty() {
+                "crowd control".to_string()
+            } else {
+                chain_names.join(" -> ")
+            };
+            let victim_p = death::who(s, victim);
+            let victim_label = victim_p.spec.label();
+            let cc_secs = f64::from(chain_dur_ms) / 1000.0;
+            let confidence = if hit.overkill > 0 { "High" } else { "Medium" };
+            out.push(Slip {
+                rule: "trk.held".into(),
+                at_ms: death.at,
+                impact: MistakeImpact::Critical,
+                confidence: confidence.into(),
+                spell_id: 336126,
+                target: Some(victim_p),
+                fact: format!(
+                    "Ally {victim_label} died while you sat {cc_secs:.1} s of CC ({cc_label}) with Gladiator's Medallion and {saves_label} ready."
+                ),
+                tip: format!(
+                    "You sat {cc_secs:.1} s of CC ({cc_label}) while {victim_label} died to {} with Gladiator's Medallion and {saves_label} ready -> trinket earlier and commit {primary_save} before lethal pressure lands.",
+                    hit.name
+                ),
+            });
+        }
     }
 }
 
@@ -1059,6 +1532,7 @@ fn save_cd_busy_windows(
             timeline_events.push(crate::cooldown::CooldownEvent::Use(e.at));
         }
     }
+    timeline_events.extend(classes::extra_cooldown_events(save.id, p, events, actor));
     crate::cooldown::CooldownTimeline::from_events(cd, charges, timeline_events).busy_windows()
 }
 
@@ -1312,10 +1786,14 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
             continue;
         }
         // Suppress if enemy Grounding Totem was active or target had a control immunity / reflect.
+        let is_silence = dr_meta(e.id).is_some_and(|m| m.dr == DrCategory::Silence);
         if ledger.has_grounding(enemy_team, e.at)
             || ledger.has_grounding(enemy_team, end_win)
             || ledger.has_control_immunity(e.dst, e.at, e.school)
             || ledger.has_control_immunity(e.dst, end_win, e.school)
+            || (is_silence
+                && (ledger.has_silence_immunity(e.dst, e.at)
+                    || ledger.has_silence_immunity(e.dst, end_win)))
             || ledger.active_or_recent_reflect(e.dst, e.at).is_some()
         {
             continue;
@@ -1639,7 +2117,7 @@ fn detect_shelved_cd(
     if !s.r.complete || s.r.active_ms < SHELF_MIN_ACTIVE_MS {
         return;
     }
-    let mut best: Option<(u32, u32, u32, &'static classes::SpellDef, u32)> = None; // (net_ms, rev_prio, cd_ms, spell, at_ms)
+    let mut best: Option<(u32, u32, u32, &'static classes::SpellDef, u32, usize, u32)> = None; // (net_ms, rev_prio, cd_ms, spell, at_ms, uses, first_use)
     for spell in classes::spells_for_spec(me.spec) {
         if !matches!(
             spell.category,
@@ -1652,7 +2130,7 @@ fn detect_shelved_cd(
         {
             continue;
         }
-        let times: Vec<u32> = s
+        let raw_times: Vec<u32> = s
             .events
             .iter()
             .filter(|e| {
@@ -1664,6 +2142,19 @@ fn detect_shelved_cd(
             })
             .map(|e| e.at)
             .collect();
+        let dedup_needed =
+            spell.dedup_cross_target || spell.include_pet_casts || !spell.cast_aliases.is_empty();
+        let mut times: Vec<u32> = Vec::with_capacity(raw_times.len());
+        for t in raw_times {
+            if dedup_needed
+                && times
+                    .last()
+                    .is_some_and(|&prev| t.saturating_sub(prev) <= 250)
+            {
+                continue;
+            }
+            times.push(t);
+        }
         // Zero-use spells are already handled by the existing unused-ability finding.
         if times.is_empty() {
             continue;
@@ -1680,7 +2171,15 @@ fn detect_shelved_cd(
         if net_ms < SHELF_MIN_IDLE_MS || net_ms < cd_ms {
             continue;
         }
-        let cand = (net_ms, u32::MAX - spell.priority, cd_ms, spell, at_ms);
+        let cand = (
+            net_ms,
+            u32::MAX - spell.priority,
+            cd_ms,
+            spell,
+            at_ms,
+            times.len(),
+            times[0],
+        );
         if best
             .as_ref()
             .is_none_or(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2))
@@ -1689,8 +2188,24 @@ fn detect_shelved_cd(
         }
     }
 
-    if let Some((net_ms, _, _, spell, at_ms)) = best {
+    if let Some((net_ms, _, _, spell, at_ms, uses, first_use)) = best {
         let secs = (net_ms + 500) / 1000;
+        let gap_phrase = if uses == 1 {
+            if at_ms == first_use {
+                "before first use"
+            } else {
+                "after first use"
+            }
+        } else if at_ms == first_use {
+            "before first use"
+        } else {
+            "between uses"
+        };
+        let press_phrase = if at_ms == first_use {
+            "press it"
+        } else {
+            "press it again"
+        };
         out.push(Slip {
             rule: "cd.shelf".into(),
             at_ms,
@@ -1699,11 +2214,11 @@ fn detect_shelved_cd(
             spell_id: spell.id,
             target: None,
             fact: format!(
-                "{} sat ready for {secs} s between uses (excluding time controlled).",
+                "{} sat ready for {secs} s {gap_phrase} (excluding time controlled).",
                 spell.name
             ),
             tip: format!(
-                "{} was estimated ready for {secs} s (dynamic CDR not modeled) -> look for an earlier setup window to press it again.",
+                "{} was estimated ready for {secs} s (dynamic CDR not modeled) -> look for an earlier setup window to {press_phrase}.",
                 spell.name
             ),
         });
@@ -1828,7 +2343,7 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
 #[cfg(test)]
 mod tests {
     use crate::classes::test_helpers::*;
-    use crate::{Side, actionable_mistakes, parse};
+    use crate::{MistakeCategory, MistakeImpact, Side, actionable_mistakes, parse};
 
     fn missed(
         t_ms: u32,
@@ -3859,6 +4374,504 @@ mod tests {
                 .iter()
                 .all(|s| s.rule != "ctl.stacked"),
             "unconfirmed Maim overlapped at >= 2s elapsed must be suppressed"
+        );
+    }
+
+    #[test]
+    fn f2_option_b_held_trinket_personal_healer_and_gated_calm_trinket() {
+        let arena_with_medallion = |players: [(u32, &str, &str); 4]| -> String {
+            let mut log = line(0, HEADER) + &line(0, "ARENA_MATCH_START,1505,42,2v2,1");
+            for (i, (spec_id, entries, pvp)) in players.iter().enumerate() {
+                let pvp_list = if pvp.is_empty() { "0" } else { pvp };
+                let gear = if i == 0 { "[(270605,639,())]" } else { "[]" };
+                log += &line(
+                    0,
+                    &format!(
+                        "COMBATANT_INFO,Player-{i},{},{}{spec_id},[{entries}],({pvp_list}),{gear}",
+                        i % 2,
+                        "0,".repeat(22)
+                    ),
+                );
+            }
+            log + &line(
+                1,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,99,\"Test\",1",
+            )
+        };
+
+        // 1. Personal death in stun (Kidney Shot) with Medallion + Aspect of the Turtle ready -> emits trk.held.
+        let hunter_base = arena_with_medallion([
+            (253, "", ""), // BM Hunter (baseline Aspect of the Turtle 186265, blocked by stun)
+            (261, "", ""), // Sub Rogue
+            (257, "", ""),
+            (64, "", ""),
+        ]);
+        let died_in_stun = hunter_base.clone()
+            + &at_ms(
+                8_000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &hit(8, 0, 1)
+            + &hit_dmg(10, 0, 1, 120_000, 10_000)
+            + &died(10, 0)
+            + &end_match(12, 1);
+        let r_personal = run_round(&died_in_stun);
+        let held = r_personal
+            .slips
+            .iter()
+            .find(|s| s.rule == "trk.held")
+            .expect(
+                "expected trk.held when Hunter dies in Kidney Shot with Medallion + Turtle ready",
+            );
+        assert_eq!(held.impact, MistakeImpact::Critical);
+        assert!(held.fact.contains("Kidney Shot"), "fact: {}", held.fact);
+        assert!(
+            held.fact.contains("Aspect of the Turtle"),
+            "fact: {}",
+            held.fact
+        );
+
+        // 2a. Personal death while NOT CC'd -> does NOT emit trk.held.
+        let died_free = hunter_base.clone()
+            + &hit(8, 0, 1)
+            + &hit_dmg(10, 0, 1, 120_000, 10_000)
+            + &died(10, 0)
+            + &end_match(12, 1);
+        assert!(
+            run_round(&died_free)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.held"),
+            "personal death while free must NOT emit trk.held"
+        );
+
+        // 2b. Personal death in stun with Medallion on CD -> does NOT emit trk.held.
+        let medallion_on_cd = hunter_base
+            + &at_ms(
+                3_000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,336126,\"Gladiator's Medallion\",1",
+            )
+            + &at_ms(
+                8_000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+            )
+            + &hit(8, 0, 1)
+            + &hit_dmg(10, 0, 1, 120_000, 10_000)
+            + &died(10, 0)
+            + &end_match(12, 1);
+        assert!(
+            run_round(&medallion_on_cd)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.held"),
+            "personal death with Medallion on CD must NOT emit trk.held"
+        );
+
+        // 3. Healer ally-death after >= 2.5 s blocking CC chain with Medallion + Guardian Spirit / Spirit of Redemption ready -> emits trk.held.
+        let healer_base = arena_with_medallion([
+            (257, "(1,103774,1),(2,103748,1)", "215982"), // Holy Priest w/ GS, Apotheosis, Spirit of the Redeemer
+            (270, "", ""),                                // Enemy MW Monk
+            (269, "", ""),                                // Ally WW Monk
+            (62, "", ""),                                 // Enemy Arcane Mage
+        ]);
+        let ally_died_in_cc = healer_base.clone()
+            + &at_ms(
+                8_385,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,115078,\"Paralysis\",1,DEBUFF",
+            )
+            + &at_ms(
+                10_973,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,198909,\"Song of Chi-Ji\",8,DEBUFF",
+            )
+            + &at_ms(
+                11_486,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,115078,\"Paralysis\",1,DEBUFF",
+            )
+            + &at_ms(
+                16_692,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,119381,\"Leg Sweep\",1,DEBUFF",
+            )
+            + &at_ms(
+                17_009,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,198909,\"Song of Chi-Ji\",8,DEBUFF",
+            )
+            + &at_ms(
+                17_008,
+                "SPELL_DAMAGE,Player-1,nil,0,0,Player-2,nil,0,0,123,\"Crackling Jade Lightning\",8,80000,80000,-1,8",
+            )
+            + &at_ms(
+                19_475,
+                "SPELL_DAMAGE,Player-1,nil,0,0,Player-2,nil,0,0,123,\"Aspect of Harmony\",8,90000,90000,1446,8",
+            )
+            + &at_ms(
+                19_475,
+                "UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Player-2,nil,0x512,0,0",
+            )
+            + &end_match(20, 1);
+        let r_healer = run_round(&ally_died_in_cc);
+        let h_held = r_healer
+            .slips
+            .iter()
+            .find(|s| s.rule == "trk.held")
+            .expect("expected trk.held on healer ally-death after 11.1 s CC chain");
+        assert_eq!(h_held.impact, MistakeImpact::Critical);
+        assert!(
+            h_held
+                .fact
+                .contains("Paralysis -> Song of Chi-Ji -> Leg Sweep"),
+            "fact: {}",
+            h_held.fact
+        );
+        assert!(
+            h_held.fact.contains("Guardian Spirit")
+                && (h_held.fact.contains("Apotheosis")
+                    || h_held.fact.contains("Spirit of Redemption")),
+            "fact: {}",
+            h_held.fact
+        );
+
+        // 4. Justified healer Medallion save during enemy burst + low ally HP, followed by CC 2 s later -> ZERO trinket mistakes!
+        let justified_save = healer_base.clone()
+            + &at_ms(
+                19_000,
+                "SPELL_CAST_SUCCESS,Player-3,nil,0,0,0000000000000000,nil,0x80000000,0x80000000,365350,\"Arcane Surge\",64",
+            )
+            + &at_ms(
+                20_000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &hp_sample(20_500, 0, 95, 100)
+            + &hp_sample(20_500, 2, 42, 100)
+            + &at_ms(
+                21_000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                21_010,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,336126,\"Gladiator's Medallion\",1",
+            )
+            + &at_ms(
+                23_000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,115078,\"Paralysis\",1,DEBUFF",
+            )
+            + &at_ms(
+                24_500,
+                "SPELL_AURA_REMOVED,Player-1,nil,0,0,Player-0,nil,0,0,115078,\"Paralysis\",1,DEBUFF",
+            )
+            + &end_match(40, 0);
+        let r_just = run_round(&justified_save);
+        let just_mistakes = crate::round_mistakes(&r_just, false);
+        assert!(
+            just_mistakes
+                .iter()
+                .all(|m| m.category != MistakeCategory::Trinket),
+            "justified healer Medallion save during burst/low ally HP must emit ZERO trinket mistakes: {just_mistakes:?}"
+        );
+
+        // 5. Gated trk.calm fires ONLY on genuine calm/safe trinket wastes with explicit WHY copy.
+        let calm_waste = healer_base
+            + &at_ms(
+                20_000,
+                "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &hp_sample(20_500, 0, 96, 100)
+            + &hp_sample(20_500, 2, 92, 100)
+            + &hp_sample(20_500, 1, 95, 100)
+            + &hp_sample(20_500, 3, 98, 100)
+            + &at_ms(
+                21_000,
+                "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                21_010,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,336126,\"Gladiator's Medallion\",1",
+            )
+            + &hp_sample(23_000, 0, 94, 100)
+            + &hp_sample(23_000, 2, 90, 100)
+            + &end_match(40, 0);
+        let r_calm = run_round(&calm_waste);
+        let calm = r_calm
+            .slips
+            .iter()
+            .find(|s| s.rule == "trk.calm")
+            .expect("genuine calm trinket waste must emit trk.calm");
+        assert!(
+            calm.fact.contains("lowest ally 92% HP")
+                && calm.fact.contains("no enemy burst active")
+                && calm.fact.contains("below 50%"),
+            "trk.calm fact must explain WHY holding was safe: {}",
+            calm.fact
+        );
+        assert!(
+            calm.tip.contains("Holding Medallion was safe here"),
+            "trk.calm tip must explain WHY holding was safe: {}",
+            calm.tip
+        );
+    }
+
+    #[test]
+    fn f6_cd_shelf_says_before_first_use_when_used_once_late() {
+        let log = arena([
+            (257, "(1,103851,1),(2,103860,1)", ""), // Psychic Scream 30 s CD
+            (260, "", ""),
+            (254, "", ""),
+            (260, "", ""),
+        ]) + &hit(5, 1, 2)
+            + &at_ms(
+                85_000,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,8122,\"Psychic Scream\",32",
+            )
+            + &end_match(95, 0);
+        let r = run_round(&log);
+        let shelf = r
+            .slips
+            .iter()
+            .find(|s| s.rule == "cd.shelf")
+            .expect("expected cd.shelf for late first Psychic Scream");
+        assert!(
+            shelf.fact.contains("before first use"),
+            "uses == 1 late cast must say 'before first use': {}",
+            shelf.fact
+        );
+        assert!(
+            !shelf.fact.contains("between uses"),
+            "uses == 1 must NOT say 'between uses': {}",
+            shelf.fact
+        );
+    }
+
+    #[test]
+    fn f2_f6_trk_held_boundaries_non_healer_calm_enemy_hp_and_silence_immunity() {
+        let arena_with_medallion = |players: [(u32, &str, &str); 4]| -> String {
+            let mut log = line(0, HEADER) + &line(0, "ARENA_MATCH_START,1505,42,2v2,1");
+            for (i, (spec_id, entries, pvp)) in players.iter().enumerate() {
+                let pvp_list = if pvp.is_empty() { "0" } else { pvp };
+                let gear = if i == 0 { "[(270605,639,())]" } else { "[]" };
+                log += &line(
+                    0,
+                    &format!(
+                        "COMBATANT_INFO,Player-{i},{},{}{spec_id},[{entries}],({pvp_list}),{gear}",
+                        i % 2,
+                        "0,".repeat(22)
+                    ),
+                );
+            }
+            log + &line(
+                1,
+                "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,99,\"Test\",1",
+            )
+        };
+
+        // --- F2: Personal death CC reaction boundary (749 ms -> NO trk.held; 750 ms -> EMITS trk.held) ---
+        let hunter = arena_with_medallion([
+            (253, "", ""), // BM Hunter (Turtle blocked by stun)
+            (261, "", ""),
+            (257, "", ""),
+            (64, "", ""),
+        ]);
+        let personal_with_stun_at = |stun_at_ms: u32| {
+            hunter.clone()
+                + &hit(8, 0, 1) // establishes >= 750 ms pressure before 10_000 ms lethal hit
+                + &at_ms(
+                    stun_at_ms,
+                    "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,408,\"Kidney Shot\",1,DEBUFF",
+                )
+                + &hit_dmg(10, 0, 1, 120_000, 10_000)
+                + &died(10, 0)
+                + &end_match(12, 1)
+        };
+        assert!(
+            run_round(&personal_with_stun_at(9_251))
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.held"),
+            "F2: stun landing 749 ms before lethal hit must NOT emit trk.held"
+        );
+        assert!(
+            run_round(&personal_with_stun_at(9_250))
+                .slips
+                .iter()
+                .any(|s| s.rule == "trk.held"),
+            "F2: stun landing 750 ms before lethal hit MUST emit trk.held"
+        );
+
+        // --- F6 #2: Healer ally-death CC chain threshold (2499 ms -> NO trk.held; 2500 ms -> EMITS trk.held) ---
+        let holy = arena_with_medallion([
+            (257, "(1,103774,1),(2,103748,1)", "215982"),
+            (270, "", ""),
+            (269, "", ""),
+            (62, "", ""),
+        ]);
+        let healer_with_cc_at = |cc_start_ms: u32| {
+            holy.clone()
+                + &at_ms(
+                    cc_start_ms,
+                    "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,115078,\"Paralysis\",1,DEBUFF",
+                )
+                + &at_ms(
+                    8_000,
+                    "SPELL_DAMAGE,Player-1,nil,0,0,Player-2,nil,0,0,123,\"Kick\",1,80000,80000,-1,1",
+                )
+                + &at_ms(
+                    10_000,
+                    "SPELL_DAMAGE,Player-1,nil,0,0,Player-2,nil,0,0,123,\"Strike\",1,90000,90000,5000,1",
+                )
+                + &at_ms(
+                    10_000,
+                    "UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Player-2,nil,0x512,0,0",
+                )
+                + &end_match(12, 1)
+        };
+        assert!(
+            run_round(&healer_with_cc_at(7_501))
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.held"),
+            "F6 #2: 2499 ms blocking CC on healer must NOT emit trk.held"
+        );
+        assert!(
+            run_round(&healer_with_cc_at(7_500))
+                .slips
+                .iter()
+                .any(|s| s.rule == "trk.held"),
+            "F6 #2: 2500 ms blocking CC on healer MUST emit trk.held"
+        );
+
+        // --- F6 #3: Non-healer (Ret Paladin with D3 BoP + Medallion) sitting 4 s CC when ally dies -> NO trk.held ---
+        let ret = arena_with_medallion([
+            (70, "(1,102604,1)", ""), // Ret Paladin with Blessing of Protection (D3)
+            (270, "", ""),
+            (269, "", ""),
+            (62, "", ""),
+        ]);
+        let ret_ally_death = ret
+            + &at_ms(
+                6_000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-0,nil,0,0,115078,\"Paralysis\",1,DEBUFF",
+            )
+            + &at_ms(
+                8_000,
+                "SPELL_DAMAGE,Player-1,nil,0,0,Player-2,nil,0,0,123,\"Kick\",1,80000,80000,-1,1",
+            )
+            + &at_ms(
+                10_000,
+                "SPELL_DAMAGE,Player-1,nil,0,0,Player-2,nil,0,0,123,\"Strike\",1,90000,90000,5000,1",
+            )
+            + &at_ms(
+                10_000,
+                "UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Player-2,nil,0x512,0,0",
+            )
+            + &end_match(12, 1);
+        assert!(
+            run_round(&ret_ally_death)
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.held"),
+            "F6 #3: non-healer sitting CC during ally death must NOT emit trk.held"
+        );
+
+        // --- F6 #4: trk.calm enemy < 60% HP boundary (59% -> suppressed; 60% -> emits trk.calm) ---
+        let calm_with_enemy_hp = |enemy_hp: u32| {
+            holy.clone()
+                + &at_ms(
+                    20_000,
+                    "SPELL_AURA_APPLIED,Player-3,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+                )
+                + &hp_sample(20_500, 0, 96, 100)
+                + &hp_sample(20_500, 2, 92, 100)
+                + &hp_sample(20_500, 1, enemy_hp, 100)
+                + &hp_sample(20_500, 3, 98, 100)
+                + &at_ms(
+                    21_000,
+                    "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-0,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+                )
+                + &at_ms(
+                    21_010,
+                    "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,0000000000000000,nil,0x80000000,0x80000000,336126,\"Gladiator's Medallion\",1",
+                )
+                + &hp_sample(23_000, 0, 94, 100)
+                + &hp_sample(23_000, 2, 90, 100)
+                + &end_match(40, 0)
+        };
+        assert!(
+            run_round(&calm_with_enemy_hp(59))
+                .slips
+                .iter()
+                .all(|s| s.rule != "trk.calm"),
+            "F6 #4: enemy at 59% HP (< 60%) must suppress trk.calm as offensive/tempo trinket"
+        );
+        assert!(
+            run_round(&calm_with_enemy_hp(60))
+                .slips
+                .iter()
+                .any(|s| s.rule == "trk.calm"),
+            "F6 #4: enemy at 60% HP (>= 60%) must emit trk.calm"
+        );
+
+        // --- F6 #8 (end-to-end slip): Sanctified Ground (289655) suppresses Silence ctl.walled
+        //     without suppressing Polymorph ctl.walled ---
+        let spriest = arena([(258, "", ""), (257, "", ""), (64, "", ""), (70, "", "")]);
+        let walled_silence_into_sg = spriest.clone()
+            + &at_ms(
+                2_000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,15487,\"Silence\",32,DEBUFF",
+            )
+            + &at_ms(
+                6_000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,15487,\"Silence\",32,DEBUFF",
+            )
+            + &at_ms(
+                7_000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,15487,\"Silence\",32,DEBUFF",
+            )
+            + &at_ms(
+                9_000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,15487,\"Silence\",32,DEBUFF",
+            )
+            + &at_ms(
+                10_000,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,289655,\"Sanctified Ground\",2,BUFF",
+            )
+            + &missed(11_000, 0, 1, 15487, "Silence", 32, "IMMUNE")
+            + &end_match(20, 0);
+        assert!(
+            run_round(&walled_silence_into_sg)
+                .slips
+                .iter()
+                .all(|s| s.rule != "ctl.walled"),
+            "F6 #8: Sanctified Ground (289655) must suppress ctl.walled on Silence"
+        );
+
+        let mage = arena([(64, "", ""), (257, "", ""), (258, "", ""), (70, "", "")]);
+        let walled_poly_into_sg = mage
+            + &at_ms(
+                2_000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                8_000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                9_000,
+                "SPELL_AURA_APPLIED,Player-0,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                12_000,
+                "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,118,\"Polymorph\",64,DEBUFF",
+            )
+            + &at_ms(
+                12_500,
+                "SPELL_AURA_APPLIED,Player-1,nil,0,0,Player-1,nil,0,0,289655,\"Sanctified Ground\",2,BUFF",
+            )
+            + &missed(13_000, 0, 1, 118, "Polymorph", 64, "IMMUNE")
+            + &end_match(20, 0);
+        assert!(
+            run_round(&walled_poly_into_sg)
+                .slips
+                .iter()
+                .any(|s| s.rule == "ctl.walled"),
+            "F6 #8: Sanctified Ground (289655) must NOT suppress ctl.walled on Polymorph"
         );
     }
 }

@@ -288,6 +288,8 @@ struct ProtectionDef {
     damage_school_mask: u32,
     /// Control school mask blocked by this aura (`0` if it does not block control).
     blocks_control_mask: u32,
+    /// True for silence/interrupt-specific immunities (e.g. Sanctified Ground 289655).
+    blocks_silence: bool,
     /// True for Spell Reflection / Nether Ward reflection auras.
     reflect: bool,
 }
@@ -298,6 +300,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Divine Shield",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -305,6 +308,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Ice Block",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -312,6 +316,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Aspect of the Turtle",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -319,6 +324,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Cloak of Shadows",
         damage_school_mask: SCHOOL_MAGIC,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -326,6 +332,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Netherwalk",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -333,6 +340,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Time Stop",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -340,6 +348,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Blessing of Protection",
         damage_school_mask: SCHOOL_PHYSICAL,
         blocks_control_mask: SCHOOL_PHYSICAL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -347,6 +356,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Blessing of Spellwarding",
         damage_school_mask: SCHOOL_MAGIC,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -354,6 +364,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Precognition",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -361,6 +372,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Phase Shift",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -368,6 +380,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Cyclone",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -375,6 +388,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Guardian of the Forgotten Queen",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -382,6 +396,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Guardian of the Forgotten Queen",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -389,6 +404,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Diamond Ice",
         damage_school_mask: SCHOOL_ALL,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -396,6 +412,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Spell Reflection",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: true,
     },
     ProtectionDef {
@@ -403,6 +420,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Mass Spell Reflection",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: true,
     },
     ProtectionDef {
@@ -410,6 +428,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Spell Reflection",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: true,
     },
     ProtectionDef {
@@ -417,6 +436,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Nether Ward",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: true,
     },
     // Control-only immunities (suppress DR-immune false positives, not damage immunities).
@@ -425,6 +445,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Bladestorm",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -432,6 +453,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Bladestorm",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -439,6 +461,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Anti-Magic Shell",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -446,6 +469,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Anti-Magic Shell",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -453,6 +477,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Holy Ward",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -460,6 +485,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Nullifying Shroud",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -467,6 +493,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Lichborne",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_MAGIC,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -474,6 +501,7 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Berserker Rage",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
         reflect: false,
     },
     ProtectionDef {
@@ -481,6 +509,23 @@ const PROTECTIONS: &[ProtectionDef] = &[
         name: "Blessing of Freedom",
         damage_school_mask: 0,
         blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: false,
+        reflect: false,
+    },
+    ProtectionDef {
+        spell_id: 289655,
+        name: "Sanctified Ground",
+        damage_school_mask: 0,
+        blocks_control_mask: 0,
+        blocks_silence: true,
+        reflect: false,
+    },
+    ProtectionDef {
+        spell_id: 215769,
+        name: "Spirit of Redemption",
+        damage_school_mask: SCHOOL_ALL,
+        blocks_control_mask: SCHOOL_ALL,
+        blocks_silence: true,
         reflect: false,
     },
 ];
@@ -557,6 +602,7 @@ pub(crate) struct ProtectionWindow {
     pub end_ms: u32,
     pub damage_school_mask: u32,
     pub blocks_control_mask: u32,
+    pub blocks_silence: bool,
     pub reflect: bool,
 }
 
@@ -936,6 +982,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                         end_ms: e.at,
                         damage_school_mask: def.damage_school_mask,
                         blocks_control_mask: def.blocks_control_mask,
+                        blocks_silence: def.blocks_silence,
                         reflect: def.reflect,
                     });
                 }
@@ -1233,6 +1280,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             end_ms: s.r.duration_ms,
             damage_school_mask: def.damage_school_mask,
             blocks_control_mask: def.blocks_control_mask,
+            blocks_silence: def.blocks_silence,
             reflect: def.reflect,
         });
     }
@@ -1291,6 +1339,16 @@ impl Ledger {
                 && p.start_ms <= at_ms
                 && at_ms <= p.end_ms
                 && school_matches(p.blocks_control_mask, school)
+        })
+    }
+
+    /// True if `target` had an active silence/interrupt immunity (e.g. Sanctified Ground) at `at_ms`.
+    pub(crate) fn has_silence_immunity(&self, target: UnitId, at_ms: u32) -> bool {
+        self.protections.iter().any(|p| {
+            p.target == target
+                && p.start_ms <= at_ms
+                && at_ms <= p.end_ms
+                && (p.blocks_silence || p.blocks_control_mask == SCHOOL_ALL)
         })
     }
 
@@ -1374,6 +1432,75 @@ impl Ledger {
             let idx = pts.partition_point(|&(t, _, _)| t <= at_ms);
             let &(t, x, y) = pts.get(idx.checked_sub(1)?)?;
             (at_ms.saturating_sub(t) <= max_age_ms).then_some((x, y))
+        };
+        let (ax, ay) = pos(a)?;
+        let (bx, by) = pos(b)?;
+        Some((ax - bx).hypot(ay - by))
+    }
+
+    /// Find the start of a continuous non-fear, non-Sleep-Walk immobilizing CC chain on `unit`
+    /// covering `at_ms` (merging consecutive CC intervals with gaps `<= 500 ms` and ending within
+    /// `<= 500 ms` of `at_ms`). Excludes fears and Sleep Walk (`360806`), which walk/displace the unit.
+    pub(crate) fn continuous_immobile_cc_start(&self, unit: UnitId, at_ms: u32) -> Option<u32> {
+        let mut spans: Vec<(u32, u32)> = self
+            .control_intervals
+            .iter()
+            .filter(|c| {
+                c.target == unit
+                    && c.start_ms <= at_ms
+                    && !matches!(c.category, DrCategory::Silence | DrCategory::Disarm)
+                    && !classes::is_fear(c.spell_id)
+                    && c.spell_id != 360806
+            })
+            .map(|c| (c.start_ms, c.end_ms.min(at_ms)))
+            .collect();
+        if spans.is_empty() {
+            return None;
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            if let Some(prev) = merged.last_mut()
+                && s <= prev.1.saturating_add(500)
+            {
+                prev.1 = prev.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        merged
+            .into_iter()
+            .rev()
+            .find(|&(_, end)| at_ms.saturating_sub(end) <= 500)
+            .map(|(start, _)| start)
+    }
+
+    /// Horizontal yard distance between `a` and `b` at `at_ms`, falling back to the last
+    /// pre-CC position (up to `3_000 ms` before the CC chain began) when an actor has been
+    /// continuously immobile/CC'd across a `> 1.5 s` CC chain and therefore emitted no
+    /// fresh advanced-log position updates.
+    pub(crate) fn distance_at_with_cc_fallback(
+        &self,
+        a: UnitId,
+        b: UnitId,
+        at_ms: u32,
+        max_age_ms: u32,
+    ) -> Option<f32> {
+        const PRE_CC_POS_AGE_MS: u32 = 3_000;
+        let pos = |unit: UnitId| {
+            let pts = self.positions.get(&unit)?;
+            let idx = pts.partition_point(|&(t, _, _)| t <= at_ms);
+            let &(t, x, y) = pts.get(idx.checked_sub(1)?)?;
+            if at_ms.saturating_sub(t) <= max_age_ms {
+                return Some((x, y));
+            }
+            if let Some(cc_start) = self.continuous_immobile_cc_start(unit, at_ms)
+                && t <= at_ms
+                && cc_start.saturating_sub(t) <= PRE_CC_POS_AGE_MS
+            {
+                return Some((x, y));
+            }
+            None
         };
         let (ax, ay) = pos(a)?;
         let (bx, by) = pos(b)?;
@@ -2201,5 +2328,136 @@ mod tests {
         assert_eq!(l.dispels.len(), 1);
         assert_eq!(l.dispels[0].caster, p0);
         assert_eq!(l.dispels[0].removed_spell_id, 118);
+    }
+
+    #[test]
+    fn f3_f6_sleep_walk_excluded_from_immobile_fallback_and_sanctified_ground_silence_immunity() {
+        let mut s = Segment::default();
+        s.r.duration_ms = 30_000;
+        let p0 = s.guids.intern("Player-0");
+        let p1 = s.guids.intern("Player-1");
+        let p2 = s.guids.intern("Player-2");
+        s.me = p0;
+        s.players.insert(
+            p0,
+            parse::Player {
+                team: 0,
+                spec: 257,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            p1,
+            parse::Player {
+                team: 1,
+                spec: 1467,
+                ..Default::default()
+            },
+        );
+        s.players.insert(
+            p2,
+            parse::Player {
+                team: 0,
+                spec: 269,
+                ..Default::default()
+            },
+        );
+        let pos = |at: u32, unit: UnitId, x: f32, y: f32| parse::Event {
+            at,
+            kind: EventKind::None,
+            adv_unit: unit,
+            position: Some((x, y)),
+            ..Default::default()
+        };
+        let ev = |at: u32, kind: EventKind, src: UnitId, dst: UnitId, id: u32, name: &str| {
+            parse::Event {
+                at,
+                kind,
+                src,
+                dst,
+                id,
+                name: name.into(),
+                ..Default::default()
+            }
+        };
+        s.events = vec![
+            // Pre-CC position at 5_000 ms (20 yd from ally at 10_000 ms).
+            pos(5_000, p0, 0.0, 0.0),
+            // Sleep Walk (360806) from 6_000..10_000 ms displaces the caster -> must NOT qualify as immobile.
+            ev(
+                6_000,
+                EventKind::SpellAuraApplied,
+                p1,
+                p0,
+                360806,
+                "Sleep Walk",
+            ),
+            pos(10_000, p2, 20.0, 0.0),
+            ev(
+                10_000,
+                EventKind::SpellAuraRemoved,
+                p1,
+                p0,
+                360806,
+                "Sleep Walk",
+            ),
+            // Song of Chi-Ji (198909) from 16_000..20_000 ms immobilizes -> MUST qualify as immobile.
+            pos(15_000, p0, 0.0, 0.0),
+            ev(
+                16_000,
+                EventKind::SpellAuraApplied,
+                p1,
+                p0,
+                198909,
+                "Song of Chi-Ji",
+            ),
+            pos(20_000, p2, 20.0, 0.0),
+            ev(
+                20_000,
+                EventKind::SpellAuraRemoved,
+                p1,
+                p0,
+                198909,
+                "Song of Chi-Ji",
+            ),
+            // Sanctified Ground (289655) active on p0 from 22_000..27_000 ms.
+            ev(
+                22_000,
+                EventKind::SpellAuraApplied,
+                p0,
+                p0,
+                289655,
+                "Sanctified Ground",
+            ),
+            ev(
+                27_000,
+                EventKind::SpellAuraRemoved,
+                p0,
+                p0,
+                289655,
+                "Sanctified Ground",
+            ),
+        ];
+
+        let l = build(&s);
+        // F3: Sleep Walk (360806) excluded from continuous_immobile_cc_start & pre-CC fallback.
+        assert_eq!(l.continuous_immobile_cc_start(p0, 10_000), None);
+        assert_eq!(l.distance_at_with_cc_fallback(p0, p2, 10_000, 1_500), None);
+
+        // Song of Chi-Ji (198909) still qualifies for immobile pre-CC fallback.
+        assert_eq!(l.continuous_immobile_cc_start(p0, 20_000), Some(16_000));
+        let d = l
+            .distance_at_with_cc_fallback(p0, p2, 20_000, 1_500)
+            .expect("Song of Chi-Ji pre-CC distance");
+        assert!((d - 20.0).abs() < 1e-4);
+
+        // F6 #8: Sanctified Ground (289655) grants silence immunity inside [22_000, 27_000] ONLY,
+        // and does NOT falsely claim general magic CC immunity.
+        assert!(!l.has_silence_immunity(p0, 21_999));
+        assert!(l.has_silence_immunity(p0, 22_000));
+        assert!(l.has_silence_immunity(p0, 25_000));
+        assert!(l.has_silence_immunity(p0, 27_000));
+        assert!(!l.has_silence_immunity(p0, 27_001));
+        assert!(!l.has_control_immunity(p0, 25_000, SCHOOL_MAGIC));
     }
 }

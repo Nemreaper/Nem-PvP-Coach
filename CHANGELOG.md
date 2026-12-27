@@ -2,6 +2,20 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.1.0] - 2026-12-27
+
+### Interactive Match Timeline
+- Added a four-track Match Timeline swimlane in Review with a full-duration downsampled HP curve, tightened `GoodTrade` highlights, and legacy SQLite fallback for older rounds.
+- Added Key Moment chips, `[` / `]` bracket-hotkey stepping, synchronized inspector selection, independent zoom/pan controls, and an **Overlay Pin** option.
+
+### Holy Priest & Solo Shuffle Coaching Accuracy (`RULE_VERSION = 9`)
+- Replaced noisy healer trinket false positives with the held-trinket rule (`trk.held`), focusing feedback on deaths where PvP trinket stayed available through fatal crowd control.
+- Fixed self-defensive tracking, Guardian Spirit / Guardian Angel cooldown accuracy, Power Infusion deduplication, and Silence immunity plus Sleep Walk movement handling.
+- Added relocated combat-log lookup during Match Export so archived or moved logs still package cleanly.
+
+### macOS First-Launch Documentation
+- Added prominent macOS Gatekeeper (`xattr -cr "/Applications/Nem PvP Coach.app"`) first-launch instructions to `README.md`.
+
 ## [1.0.0] - 2026-12-26
 
 ### In-App Self-Updater & Windows Installer

@@ -35,6 +35,7 @@ pub(super) enum EventKind {
     SpellAuraRemoved,
     SpellAuraBroken,
     SpellAuraBrokenSpell,
+    SpellHeal,
     UnitDied,
 }
 
@@ -63,6 +64,7 @@ impl EventKind {
             "SPELL_AURA_REMOVED" => Self::SpellAuraRemoved,
             "SPELL_AURA_BROKEN" => Self::SpellAuraBroken,
             "SPELL_AURA_BROKEN_SPELL" => Self::SpellAuraBrokenSpell,
+            "SPELL_HEAL" => Self::SpellHeal,
             "UNIT_DIED" => Self::UnitDied,
             _ => Self::None,
         }
@@ -114,7 +116,7 @@ pub(super) struct GuidInterner {
 
 impl GuidInterner {
     pub(super) fn intern(&mut self, guid: &str) -> UnitId {
-        if guid.is_empty() {
+        if guid.is_empty() || guid == "0000000000000000" {
             return NO_UNIT;
         }
         if let Some(&id) = self.to_id.get(guid) {
@@ -683,7 +685,9 @@ impl Segment {
                 .filter(|uid| self.players.contains_key(uid))
         {
             let dst_uid = self.guids.intern(dst_s);
-            self.owners.insert(dst_uid, src_uid);
+            if dst_uid != NO_UNIT {
+                self.owners.insert(dst_uid, src_uid);
+            }
         }
         let adv_unit_s = get(base);
         if (adv_unit_s.starts_with("Creature-") || adv_unit_s.starts_with("Pet-"))
@@ -732,7 +736,8 @@ impl Segment {
         } else {
             NO_UNIT
         };
-        if damage.is_none() && !kind.is_core() {
+        let retained_heal = kind == EventKind::SpellHeal && id == 48153;
+        if damage.is_none() && !kind.is_core() && !retained_heal {
             if adv_unit != NO_UNIT {
                 self.events.push(Event {
                     at,
@@ -1556,5 +1561,58 @@ mod tests {
                 mb / (m_db / 1000.0)
             );
         }
+    }
+
+    #[test]
+    fn f6_spell_summon_zero_guid_guard_and_gs_proc_heal_retention() {
+        let mut seg = Segment {
+            start: stamp("12/27/2026 11:00:00.000-8").unwrap(),
+            ..Default::default()
+        };
+        seg.line(
+            "12/27/2026 11:00:00.000-8",
+            "COMBATANT_INFO,Player-0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,257,[],(0),[]",
+            100,
+        );
+        // Zero-GUID SPELL_SUMMON must NOT insert NO_UNIT into seg.owners.
+        seg.line(
+            "12/27/2026 11:00:01.000-8",
+            "SPELL_SUMMON,Player-0,\"Healer\",0x511,0x0,0000000000000000,nil,0x80000000,0x80000000,123,\"Summon\",0x2",
+            200,
+        );
+        assert!(
+            !seg.owners.contains_key(&NO_UNIT),
+            "zero-GUID SPELL_SUMMON must never map NO_UNIT in owners"
+        );
+        // Real summoned creature GUID still maps to its player owner.
+        seg.line(
+            "12/27/2026 11:00:02.000-8",
+            "SPELL_SUMMON,Player-0,\"Healer\",0x511,0x0,Creature-0-1-2-3-4-5,\"Psyfiend\",0x2111,0x0,211522,\"Psyfiend\",0x20",
+            300,
+        );
+        let pet_uid = seg.guids.get("Creature-0-1-2-3-4-5").expect("pet interned");
+        assert_eq!(seg.owners.get(&pet_uid), seg.guids.get("Player-0").as_ref());
+
+        // SPELL_HEAL for 48153 (Guardian Spirit proc) is retained; routine SPELL_HEAL (2061) is skipped.
+        seg.line(
+            "12/27/2026 11:00:03.000-8",
+            "SPELL_HEAL,Player-0,\"Healer\",0x511,0x0,Player-0,\"Healer\",0x511,0x0,2061,\"Flash Heal\",0x2,0000000000000000,0000000000000000,0,0,0,0,0,0,0,0,0,0,0,0,0.0,0.0,0,0,0,50000,50000,0,0,nil",
+            400,
+        );
+        seg.line(
+            "12/27/2026 11:00:04.000-8",
+            "SPELL_HEAL,Player-0,\"Healer\",0x511,0x0,Player-0,\"Healer\",0x511,0x0,48153,\"Guardian Spirit\",0x2,0000000000000000,0000000000000000,0,0,0,0,0,0,0,0,0,0,0,0,0.0,0.0,0,0,0,250000,250000,0,0,nil",
+            500,
+        );
+        assert!(
+            seg.events.iter().all(|e| e.id != 2061),
+            "routine SPELL_HEAL 2061 must not be retained as an event"
+        );
+        assert!(
+            seg.events
+                .iter()
+                .any(|e| e.kind == EventKind::SpellHeal && e.id == 48153 && e.at == 4_000),
+            "Guardian Spirit proc SPELL_HEAL 48153 must be retained"
+        );
     }
 }

@@ -113,6 +113,8 @@ fn snapshot_health_control_casts_and_cooldowns_at_a_moment() {
     );
     assert_eq!(snap.readiness(26000, 147362, 24000, 1), Readiness::Ready);
     assert_eq!(snap.readiness(7000, 147362, 24000, 2), Readiness::Ready);
+    assert_eq!(snap.owner_hp_curve(), Some(&[(1000u32, 0.9f32)][..]));
+    assert!(RoundSnapshot::default().owner_hp_curve().is_none());
 }
 
 #[test]
@@ -372,14 +374,22 @@ fn extract_match_slice_isolates_shuffle_and_2v2_and_excludes_intervening_gap() {
         .unwrap();
     assert!(quick_check_match_slice(shuffle));
     let extracted_shf = String::from_utf8(extract_match_slice(shuffle).unwrap()).unwrap();
-    assert_eq!(extracted_shf, format!("{round1}{round2}"));
+    let shf_header = sec_line(
+        100,
+        "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+    );
+    assert_eq!(extracted_shf, format!("{shf_header}{round1}{round2}"));
     assert!(!extracted_shf.contains("InterveningMarker"));
     assert!(!extracted_shf.contains("AfterMarker"));
 
     let m2v2 = report.matches.iter().find(|m| m.bracket == "2v2").unwrap();
     assert!(quick_check_match_slice(m2v2));
     let extracted_2v2 = String::from_utf8(extract_match_slice(m2v2).unwrap()).unwrap();
-    assert_eq!(extracted_2v2, match_after);
+    let v2_header = sec_line(
+        3000,
+        "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+    );
+    assert_eq!(extracted_2v2, format!("{v2_header}{match_after}"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -424,10 +434,14 @@ fn slice_validation_rejects_mutated_ends_malformed_shuffle_and_flipped_2v2_winne
         )
         .unwrap();
         assert!(!quick_check_match_slice(shuffle), "should reject {bad}");
-        assert_eq!(
-            extract_match_slice(shuffle),
-            Err(ReplayError::MissingLog),
-            "extract should reject {bad}"
+        let err = extract_match_slice(shuffle).expect_err("extract should reject mutated end");
+        assert!(
+            matches!(err, ReplayError::ValidationMismatch { .. }),
+            "expected ValidationMismatch for {bad}, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("moved or deleted"),
+            "non-missing validation error must not claim moved or deleted: {err}"
         );
     }
 
@@ -437,7 +451,10 @@ fn slice_validation_rejects_mutated_ends_malformed_shuffle_and_flipped_2v2_winne
     truncated.push('X');
     fs::write(&log_path, &truncated).unwrap();
     assert!(!quick_check_match_slice(shuffle));
-    assert_eq!(extract_match_slice(shuffle), Err(ReplayError::MissingLog));
+    assert!(matches!(
+        extract_match_slice(shuffle),
+        Err(ReplayError::ValidationMismatch { .. })
+    ));
 
     // 3. Equal-length flipped 2v2 winner & swapped MMR rejected; genuine wins/losses accepted.
     let mk_2v2 = |t: u32, own_team: u8, winner: u8, mmr0: u32, mmr1: u32| -> String {
@@ -476,14 +493,20 @@ fn slice_validation_rejects_mutated_ends_malformed_shuffle_and_flipped_2v2_winne
         "ARENA_MATCH_END,1,10,1800,1810",
     );
     fs::write(&log_path, &flipped).unwrap();
-    assert_eq!(extract_match_slice(m), Err(ReplayError::MissingLog));
+    assert!(matches!(
+        extract_match_slice(m),
+        Err(ReplayError::ValidationMismatch { .. })
+    ));
 
     let swapped_mmr = win_log.replace(
         "ARENA_MATCH_END,0,10,1800,1810",
         "ARENA_MATCH_END,0,10,1810,1800",
     );
     fs::write(&log_path, &swapped_mmr).unwrap();
-    assert_eq!(extract_match_slice(m), Err(ReplayError::MissingLog));
+    assert!(matches!(
+        extract_match_slice(m),
+        Err(ReplayError::ValidationMismatch { .. })
+    ));
 
     let multi_log = format!(
         "{header}{}{}{}{}",
@@ -502,10 +525,180 @@ fn slice_validation_rejects_mutated_ends_malformed_shuffle_and_flipped_2v2_winne
 
     fs::remove_file(&log_path).unwrap();
     assert!(!quick_check_match_slice(&multi_rep.matches[0]));
-    assert_eq!(
+    assert!(matches!(
         extract_match_slice(&multi_rep.matches[0]),
-        Err(ReplayError::MissingLog)
+        Err(ReplayError::FileNotFound { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f3_f4_archive_fallback_shuffle_1s_skew_and_build_header_roundtrip() {
+    let dir = temp_dir("f3-f4");
+    let logs = dir.join("Logs");
+    fs::create_dir_all(&logs).unwrap();
+    let log_path = logs.join("WoWCombatLog-2026.txt");
+
+    // Shuffle round lasting 60,000 ms whose server ARENA_MATCH_END reports duration_sec = 59 (1 s skew!).
+    let header = sec_line(
+        0,
+        "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
     );
+    let round1 = shuffle_round_start(100, 0)
+        + &shuffle_death(160, 0, true)
+        + &sec_line(161, "ARENA_MATCH_END,0,59,0,0");
+    fs::write(&log_path, format!("{header}{round1}")).unwrap();
+
+    let report = engine::import(&logs, dir.join("coach.sqlite")).unwrap();
+    assert_eq!(report.matches.len(), 1);
+    let shuffle = &report.matches[0];
+    assert_eq!(shuffle.rounds[0].duration_ms, 60_000);
+    assert!(shuffle.rounds[0].has_end);
+
+    // 1. 1-second server/client skew succeeds in both quick_check and extract_match_slice!
+    assert!(
+        quick_check_match_slice(shuffle),
+        "Shuffle 1 s duration_sec skew must pass quick_check"
+    );
+    let extracted = extract_match_slice(shuffle).expect("Shuffle 1 s skew must extract cleanly");
+
+    // 2. Rename original log to sibling `Archive-WoWCombatLog-2026.txt` -> fallback resolves seamlessly!
+    let archived_path = logs.join("Archive-WoWCombatLog-2026.txt");
+    fs::rename(&log_path, &archived_path).unwrap();
+    assert!(
+        quick_check_match_slice(shuffle),
+        "Archive-<filename> fallback must pass quick_check"
+    );
+    let extracted_archived =
+        extract_match_slice(shuffle).expect("Archive-<filename> fallback must extract cleanly");
+    assert_eq!(extracted_archived, extracted);
+
+    // 3. F4 round-trip: re-importing extracted slice preserves verified build with zero UnsupportedBuild warnings!
+    let reimport_dir = dir.join("Reimport");
+    fs::create_dir_all(&reimport_dir).unwrap();
+    fs::write(reimport_dir.join("WoWCombatLog-exported.txt"), &extracted).unwrap();
+    let reimported = engine::import(&reimport_dir, dir.join("reimport.sqlite")).unwrap();
+    assert_eq!(reimported.matches.len(), 1);
+    assert!(engine::is_verified_build(
+        &reimported.matches[0].rounds[0].replay.build
+    ));
+    assert!(
+        reimported
+            .typed_warnings
+            .iter()
+            .all(|w| !matches!(w, engine::ReportWarning::UnsupportedBuild { .. })),
+        "re-imported slice must have zero UnsupportedBuild warnings: {:?}",
+        reimported.typed_warnings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f6_tail_jitter_100ms_boundary_and_logs_dir_fallback_search() {
+    use engine::replay::{extract_match_slice_with_logs, quick_check_match_slice_with_logs};
+
+    let dir = temp_dir("f6-jitter-logsdir");
+    let orig_logs = dir.join("OriginalLogs");
+    let moved_logs = dir.join("MovedLogs");
+    fs::create_dir_all(&orig_logs).unwrap();
+    fs::create_dir_all(&moved_logs).unwrap();
+
+    let header = sec_line(
+        0,
+        "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+    );
+    // Incomplete 2v2 round lasting 10_000 ms (no ARENA_MATCH_END): final line at 10.000 s.
+    let mut incomplete_2v2 = sec_line(10, "ARENA_MATCH_START,1505,42,2v2,1");
+    for i in 0..4u8 {
+        let team = if i < 2 { 0 } else { 1 };
+        let spec = if i == 0 { 254 } else { 260 };
+        incomplete_2v2 += &sec_line(
+            10,
+            &format!(
+                "COMBATANT_INFO,Player-{i},{team},{}{spec},[],(0),[]",
+                "0,".repeat(22)
+            ),
+        );
+    }
+    // Mid-round line at +10.000 s sets r.duration_ms = 10_000, followed by a tail line whose
+    // timestamp we mutate to test exact 100 ms vs 101 ms jitter tolerance.
+    incomplete_2v2 += &sec_line(
+        20,
+        "SPELL_CAST_SUCCESS,Player-0,\"Self\",0x511,0,Player-2,\"Foe\",0x548,0,19434,\"Aimed Shot\",1",
+    );
+    let tail_line = |ms_str: &str| {
+        format!(
+            "12/1/2026 01:00:{ms_str}-8  SPELL_CAST_SUCCESS,Player-0,\"Self\",0x511,0,Player-2,\"Foe\",0x548,0,19434,\"Aimed Shot\",1\r\n"
+        )
+    };
+    let orig_path = orig_logs.join("WoWCombatLog-orig.txt");
+    let orig_content = format!("{header}{incomplete_2v2}{}", tail_line("20.000"));
+    fs::write(&orig_path, &orig_content).unwrap();
+
+    let report = engine::import(&orig_logs, dir.join("coach.sqlite")).unwrap();
+    assert_eq!(report.matches.len(), 1);
+    let m = &report.matches[0];
+    assert_eq!(m.rounds[0].duration_ms, 10_000);
+    assert!(!m.rounds[0].has_end);
+
+    // 1. F6 #6: Tail jitter == 100 ms (19.900 s vs 20.000 s) PASSES; 101 ms (19.899 s) REJECTED.
+    let jitter_100 = format!("{header}{incomplete_2v2}{}", tail_line("19.900"));
+    assert_eq!(jitter_100.len(), orig_content.len());
+    fs::write(&orig_path, &jitter_100).unwrap();
+    assert!(
+        quick_check_match_slice(m),
+        "100 ms tail jitter must pass quick_check"
+    );
+    assert!(
+        extract_match_slice(m).is_ok(),
+        "100 ms tail jitter must pass extract_match_slice"
+    );
+
+    let jitter_101 = format!("{header}{incomplete_2v2}{}", tail_line("19.899"));
+    assert_eq!(jitter_101.len(), orig_content.len());
+    fs::write(&orig_path, &jitter_101).unwrap();
+    assert!(
+        !quick_check_match_slice(m),
+        "101 ms tail jitter must fail quick_check"
+    );
+    assert!(
+        matches!(
+            extract_match_slice(m),
+            Err(ReplayError::ValidationMismatch { .. })
+        ),
+        "101 ms tail jitter must return ValidationMismatch"
+    );
+
+    // 2. F6 #7: Move log into a separate `logs_dir` under a different filename AND shifted byte offsets.
+    //    Restore valid content first, move it, and delete original.
+    let prefix_padding = sec_line(
+        1,
+        "SPELL_CAST_SUCCESS,Player-99,\"Noise\",0x511,0,0000000000000000,nil,0x80000000,0x80000000,99,\"Pad\",1",
+    );
+    let moved_path = moved_logs.join("WoWCombatLog-relocated.txt");
+    fs::write(&moved_path, format!("{prefix_padding}{orig_content}")).unwrap();
+    fs::remove_file(&orig_path).unwrap();
+
+    // Without logs_dir, original path is gone and parent directory is empty -> FileNotFound.
+    assert!(!quick_check_match_slice(m));
+    assert!(matches!(
+        extract_match_slice(m),
+        Err(ReplayError::FileNotFound { .. })
+    ));
+
+    // With logs_dir pointing at MovedLogs, fallback scan locates the relocated log even with shifted offsets!
+    assert!(
+        quick_check_match_slice_with_logs(m, Some(&moved_logs)),
+        "logs_dir fallback must find moved log in configured logs_dir"
+    );
+    let extracted = extract_match_slice_with_logs(m, Some(&moved_logs))
+        .expect("logs_dir fallback must extract relocated round");
+    let extracted_str = String::from_utf8(extracted).unwrap();
+    assert!(extracted_str.contains("BUILD_VERSION,12.1.7"));
+    assert!(extracted_str.contains("ARENA_MATCH_START,1505,42,2v2,1"));
+    assert!(!extracted_str.contains("Noise"));
 
     let _ = fs::remove_dir_all(&dir);
 }

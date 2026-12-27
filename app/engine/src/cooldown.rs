@@ -8,13 +8,27 @@ use std::collections::VecDeque;
 pub enum CooldownEvent {
     Use(u32),
     Reset(u32),
+    /// Dynamic cooldown reduction (e.g. Guardian Angel reducing remaining GS cooldown to 60 s).
+    ReduceTo {
+        at_ms: u32,
+        remaining_ms: u32,
+    },
 }
 
 impl CooldownEvent {
     #[inline]
     pub const fn at_ms(self) -> u32 {
         match self {
-            Self::Use(t) | Self::Reset(t) => t,
+            Self::Use(t) | Self::Reset(t) | Self::ReduceTo { at_ms: t, .. } => t,
+        }
+    }
+
+    #[inline]
+    const fn sort_order(self) -> u8 {
+        match self {
+            Self::Use(_) => 0,
+            Self::Reset(_) => 1,
+            Self::ReduceTo { .. } => 2,
         }
     }
 }
@@ -39,8 +53,9 @@ impl CooldownTimeline {
         }
     }
 
-    /// Build a timeline from chronological `Use` and `Reset` events.
-    pub fn from_events(cd_ms: u32, charges: u32, events: Vec<CooldownEvent>) -> Self {
+    /// Build a timeline from `Use`, `Reset`, and `ReduceTo` events (sorted chronologically).
+    pub fn from_events(cd_ms: u32, charges: u32, mut events: Vec<CooldownEvent>) -> Self {
+        events.sort_by_key(|ev| (ev.at_ms(), ev.sort_order()));
         Self {
             cd_ms,
             charges,
@@ -63,6 +78,18 @@ impl CooldownTimeline {
             }
             match ev {
                 CooldownEvent::Reset(_) => pending.clear(),
+                CooldownEvent::ReduceTo {
+                    at_ms: t,
+                    remaining_ms,
+                } => {
+                    while pending.front().is_some_and(|&v| v <= t) {
+                        pending.pop_front();
+                    }
+                    let cap = t.saturating_add(remaining_ms);
+                    if let Some(front) = pending.front_mut() {
+                        *front = (*front).min(cap);
+                    }
+                }
                 CooldownEvent::Use(_) => {
                     while pending.front().is_some_and(|&v| v <= t) {
                         pending.pop_front();
@@ -100,7 +127,9 @@ impl CooldownTimeline {
     /// least one charge was ready by `at_ms - reaction_ms`.
     pub fn is_ready_with_reaction(&self, at_ms: u32, reaction_ms: u32) -> bool {
         let cutoff = at_ms.saturating_sub(reaction_ms);
-        if self.events.iter().any(|ev| ev.at_ms() >= cutoff) {
+        if self.events.iter().any(|ev| {
+            matches!(ev, CooldownEvent::Use(_) | CooldownEvent::Reset(_)) && ev.at_ms() >= cutoff
+        }) {
             return false;
         }
         self.is_ready_at(cutoff)
@@ -124,6 +153,23 @@ impl CooldownTimeline {
                         last.1 = t;
                     }
                     pending.clear();
+                }
+                CooldownEvent::ReduceTo {
+                    at_ms: t,
+                    remaining_ms,
+                } => {
+                    while pending.front().is_some_and(|&v| v <= t) {
+                        pending.pop_front();
+                    }
+                    let cap = t.saturating_add(remaining_ms);
+                    if let Some(front) = pending.front_mut() {
+                        *front = (*front).min(cap);
+                        if let Some(last) = busy.last_mut()
+                            && last.1 > *front
+                        {
+                            last.1 = *front;
+                        }
+                    }
                 }
                 CooldownEvent::Use(t) => {
                     while pending.front().is_some_and(|&v| v <= t) {
@@ -179,6 +225,15 @@ impl CooldownTimeline {
             }
             match ev {
                 CooldownEvent::Reset(_) => pending.clear(),
+                CooldownEvent::ReduceTo {
+                    at_ms: t,
+                    remaining_ms,
+                } => {
+                    let cap = t.saturating_add(remaining_ms);
+                    if let Some(front) = pending.front_mut() {
+                        *front = (*front).min(cap);
+                    }
+                }
                 CooldownEvent::Use(_) => {
                     if pending.len() >= max {
                         pending.pop_front();
@@ -240,6 +295,15 @@ impl CooldownTimeline {
             }
             match ev {
                 CooldownEvent::Reset(_) => pending.clear(),
+                CooldownEvent::ReduceTo {
+                    at_ms: t,
+                    remaining_ms,
+                } => {
+                    let cap = t.saturating_add(remaining_ms);
+                    if let Some(front) = pending.front_mut() {
+                        *front = (*front).min(cap);
+                    }
+                }
                 CooldownEvent::Use(_) => {
                     if pending.len() >= max {
                         pending.pop_front();

@@ -441,6 +441,7 @@ pub const SPELLS: &[SpellDef] = &[
         requires: SpellRequires::Entry,
         entries: &[103834],
         priority: 2,
+        dedup_cross_target: true, // Twins of the Sun Priestess logs ally + self casts 16-50 ms apart
         ..SpellDef::DEFAULT
     },
     SpellDef {
@@ -653,6 +654,61 @@ pub const CLASS: ClassDef = ClassDef {
     extra_findings: None,
 };
 
+/// DB2 `TraitNodeEntry.ID` for Holy Priest talent Guardian Angel (SpellID `200209`, 12.1.7.71586).
+pub(crate) const GUARDIAN_ANGEL_ENTRY: u32 = 128315;
+
+/// Guardian Angel (Holy Priest, entry `128315`): when Guardian Spirit (`47788`) expires
+/// naturally without proccing its cheat-death (`48153`), remaining cooldown is reduced to
+/// 60 s (`60_000 ms`). Requires Guardian Angel talented in `player.entries`; any `48153`
+/// proc heal across `applied_at..=remove_at + 500` or target death within `500 ms` of removal
+/// suppresses the reduction so Guardian Spirit stays on its full 180 s cooldown.
+pub(crate) fn guardian_spirit_cdr_events(
+    player: &crate::parse::Player,
+    events: &[crate::parse::Event],
+    actor: crate::parse::UnitId,
+) -> Vec<crate::cooldown::CooldownEvent> {
+    use crate::parse::{EventKind, UnitId};
+    use std::collections::HashMap;
+
+    const GS_FULL_DURATION_MIN_MS: u32 = 9_500;
+    const GUARDIAN_ANGEL_REMAINING_MS: u32 = 60_000;
+
+    if !player.entries.contains(&GUARDIAN_ANGEL_ENTRY) {
+        return Vec::new();
+    }
+
+    let mut open: HashMap<UnitId, u32> = HashMap::new();
+    let mut out = Vec::new();
+    for e in events {
+        if e.id != 47788 || e.src != actor {
+            continue;
+        }
+        if e.apply() {
+            open.insert(e.dst, e.at);
+        } else if e.kind == EventKind::SpellAuraRemoved
+            && let Some(applied_at) = open.remove(&e.dst)
+            && e.at.saturating_sub(applied_at) >= GS_FULL_DURATION_MIN_MS
+        {
+            let proc_end = e.at.saturating_add(500);
+            let target_died_or_procced = events.iter().any(|ev| {
+                ev.dst == e.dst
+                    && ((ev.id == 48153
+                        && matches!(ev.kind, EventKind::SpellHeal | EventKind::SpellCastSuccess)
+                        && ev.at >= applied_at
+                        && ev.at <= proc_end)
+                        || (ev.player_death && ev.at.abs_diff(e.at) <= 500))
+            });
+            if !target_died_or_procced {
+                out.push(crate::cooldown::CooldownEvent::ReduceTo {
+                    at_ms: e.at,
+                    remaining_ms: GUARDIAN_ANGEL_REMAINING_MS,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_helpers::*;
@@ -830,5 +886,193 @@ mod tests {
         assert!(r.kicks[0].landed);
         assert_eq!(r.kicks[0].reason, "Interrupted Fear.");
         assert!(r.cooldowns.iter().any(|c| c.id == 15487 && c.uses == 1));
+    }
+
+    #[test]
+    fn f6_power_infusion_twins_double_cast_dedups_to_one_use() {
+        let log = arena([
+            (257, "(1,103834,1)", ""),
+            (260, "", ""),
+            (254, "", ""),
+            (260, "", ""),
+        ]) + &at_ms(
+            16_749,
+            "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-2,nil,0x512,0,10060,\"Power Infusion\",0x2",
+        ) + &at_ms(
+            16_799,
+            "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-0,nil,0x511,0,10060,\"Power Infusion\",0x2",
+        ) + &end_match(60, 0);
+        let r = run_round(&log);
+        let pi = r
+            .cooldowns
+            .iter()
+            .find(|c| c.id == 10060)
+            .expect("Power Infusion tracked");
+        assert_eq!(
+            pi.uses, 1,
+            "Twins of the Sun Priestess ally+self cast 50 ms apart must dedup to 1 use"
+        );
+        assert_eq!(pi.cast_times, vec![16_749]);
+    }
+
+    #[test]
+    fn f6_guardian_spirit_guardian_angel_60s_cdr_when_expiring_without_proc() {
+        let talented = arena([
+            (257, "(1,103774,1),(2,128315,1)", ""), // Guardian Spirit + Guardian Angel (128315)
+            (260, "", ""),
+            (254, "", ""),
+            (260, "", ""),
+        ]);
+        let untalented = arena([
+            (257, "(1,103774,1)", ""), // Guardian Spirit only — NO Guardian Angel (128315)
+            (260, "", ""),
+            (254, "", ""),
+            (260, "", ""),
+        ]);
+        let gs_heal_proc = |t_ms: u32, dst: u32| {
+            at_ms(
+                t_ms,
+                &format!(
+                    "SPELL_HEAL,Player-0,nil,0x511,0,Player-{dst},nil,0x512,0,48153,\"Guardian Spirit\",0x2,0000000000000000,0000000000000000,0,0,0,0,0,0,0,0,0,0,0,0,0.0,0.0,0,0,0,250000,250000,0,0,nil"
+                ),
+            )
+        };
+
+        // 1. Talented + natural expiration at 22 s (12 s, no proc) -> ready at 82 s -> D3 fires at 90 s.
+        let natural_expire = talented.clone()
+            + &cast_on(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_applied(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_removed(22, 0, 2, 47788, "Guardian Spirit")
+            + &hit(88, 2, 1)
+            + &hit_dmg(90, 2, 1, 100, 50)
+            + &died(90, 2)
+            + &end_match(92, 1);
+        let r_nat = run_round(&natural_expire);
+        assert!(
+            r_nat
+                .death_findings
+                .iter()
+                .any(|d| d.rule == DeathRule::D3 && d.spell_id == 47788),
+            "Guardian Spirit with Guardian Angel (128315) should be ready after 60 s CDR on natural expiration"
+        );
+
+        // 2. Untalented Holy Priest (no Guardian Angel 128315) -> GS stays on full 180 s CD -> NO D3 at 90 s.
+        let untalented_log = untalented
+            + &cast_on(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_applied(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_removed(22, 0, 2, 47788, "Guardian Spirit")
+            + &hit(88, 2, 1)
+            + &hit_dmg(90, 2, 1, 100, 50)
+            + &died(90, 2)
+            + &end_match(92, 1);
+        assert!(
+            run_round(&untalented_log)
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 47788),
+            "Untalented Holy Priest (missing Guardian Angel 128315) must keep full 180 s GS cooldown"
+        );
+
+        // 3. Talented + mid-aura SPELL_HEAL 48153 proc (at 15 s during 10..22 s aura) -> full 180 s CD!
+        let mid_aura_proc = talented.clone()
+            + &cast_on(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_applied(10, 0, 2, 47788, "Guardian Spirit")
+            + &gs_heal_proc(15_000, 2)
+            + &aura_removed(22, 0, 2, 47788, "Guardian Spirit")
+            + &hit(88, 2, 1)
+            + &hit_dmg(90, 2, 1, 100, 50)
+            + &died(90, 2)
+            + &end_match(92, 1);
+        assert!(
+            run_round(&mid_aura_proc)
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 47788),
+            "Mid-aura 48153 cheat-death proc must keep Guardian Spirit on full 180 s cooldown"
+        );
+
+        // 4. Talented + SPELL_HEAL 48153 proc right at removal (22 s) -> full 180 s CD!
+        let removal_proc = talented.clone()
+            + &cast_on(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_applied(10, 0, 2, 47788, "Guardian Spirit")
+            + &gs_heal_proc(22_000, 2)
+            + &aura_removed(22, 0, 2, 47788, "Guardian Spirit")
+            + &hit(88, 2, 1)
+            + &hit_dmg(90, 2, 1, 100, 50)
+            + &died(90, 2)
+            + &end_match(92, 1);
+        assert!(
+            run_round(&removal_proc)
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 47788),
+            "Removal-time 48153 cheat-death proc must keep Guardian Spirit on full 180 s cooldown"
+        );
+
+        // 5. Talented + consumed early at 14 s (4 s duration) -> full 180 s CD!
+        let procced_early = talented
+            + &cast_on(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_applied(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_removed(14, 0, 2, 47788, "Guardian Spirit")
+            + &hit(88, 2, 1)
+            + &hit_dmg(90, 2, 1, 100, 50)
+            + &died(90, 2)
+            + &end_match(92, 1);
+        assert!(
+            run_round(&procced_early)
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 47788),
+            "Guardian Spirit consumed early (cheat-death proc) must keep full 180 s cooldown"
+        );
+
+        // 6. Talented + target dies right as GS removes at 22 s (3v3: Ally-2 dies at 22 s,
+        //    Ally-4 dies at 90 s) -> target death suppresses CDR so GS stays on 180 s CD!
+        let mut log_3v3 = line(0, HEADER) + &line(0, "ARENA_MATCH_START,1505,42,3v3,1");
+        for (i, team, spec_id, entries) in [
+            (0, 0, 257, "(1,103774,1),(2,128315,1)"),
+            (1, 1, 260, ""),
+            (2, 0, 254, ""),
+            (3, 1, 260, ""),
+            (4, 0, 70, ""),
+            (5, 1, 64, ""),
+        ] {
+            log_3v3 += &line(
+                0,
+                &format!(
+                    "COMBATANT_INFO,Player-{i},{team},{}{spec_id},[{entries}],(0),[]",
+                    "0,".repeat(22)
+                ),
+            );
+        }
+        log_3v3 += &line(
+            1,
+            "SPELL_CAST_SUCCESS,Player-0,nil,0x511,0,Player-1,nil,0x548,0,99,\"Test\",1",
+        );
+        log_3v3 += &(cast_on(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_applied(10, 0, 2, 47788, "Guardian Spirit")
+            + &aura_removed(22, 0, 2, 47788, "Guardian Spirit")
+            + &died(22, 2)
+            + &cast_on(87, 4, 1, 35395, "Crusader Strike")
+            + &hit(88, 4, 1)
+            + &hit_dmg(90, 4, 1, 100, 50)
+            + &died(90, 4)
+            + &end_match(92, 1));
+        let r_died_at_rem = run_round(&log_3v3);
+        assert!(
+            r_died_at_rem
+                .death_findings
+                .iter()
+                .all(|d| d.spell_id != 47788),
+            "Target dying at GS removal must suppress Guardian Angel 60 s CDR"
+        );
+    }
+
+    #[test]
+    fn f6_sanctified_ground_spirit_of_redemption_and_benediction_catalog_entries() {
+        assert!(crate::classes::is_immune_aura(289655));
+        assert!(crate::classes::is_immune_aura(215769));
+        assert!(crate::classes::is_untargetable(215769));
+        assert!(crate::classes::is_important_heal(1262763));
     }
 }

@@ -522,6 +522,7 @@ fn slip_round_mistake(r: &Round, sl: &Slip) -> RoundMistake {
         "ctl.stacked" => "STACKED",
         "ctl.empty" => "EMPTY CC",
         "trk.calm" => "CALM TRINKET",
+        "trk.held" => "HELD TRINKET",
         "clr.linger" => "NO CLEANSE",
         "clr.slow" => "SLOW CLEANSE",
         "clr.haven" => "SANCTUARY",
@@ -565,7 +566,7 @@ fn slip_round_mistake(r: &Round, sl: &Slip) -> RoundMistake {
 type DeathGroupKey = (Side, usize, Side, usize, u32);
 
 /// Project unmuted owner death groups (with active saves per group) and non-death owner mistakes
-/// using pre-exclusion, pre-grouping owner-only `triple_count` and post-filter `trk.calm`/`trk.followup` merge.
+/// using pre-exclusion, pre-grouping owner-only `triple_count`.
 fn project_owner_mistakes<'a>(
     r: &'a Round,
     filter: &MistakeFilter,
@@ -586,7 +587,7 @@ fn project_owner_mistakes<'a>(
         })
         .collect();
 
-    // 2. Collect unmuted non-death owner mistake candidates (pre-dismissal, pre-merge).
+    // 2. Collect unmuted non-death owner mistake candidates (pre-dismissal).
     let mut non_death: Vec<RoundMistake> = Vec::new();
     let mut emitted_kicks = vec![false; r.kicks.len()];
     let findings_src = if !r.all_findings.is_empty() {
@@ -599,47 +600,8 @@ fn project_owner_mistakes<'a>(
             FindingKind::DeathSave { .. }
             | FindingKind::Slip { .. }
             | FindingKind::KickSummary { .. }
-            | FindingKind::DeathRecap { .. } => continue,
-            FindingKind::TrinketUse { followup_cc } => {
-                if !followup_cc || filter.muted_rules.contains("trk.followup") {
-                    continue;
-                }
-                let example = f
-                    .tip
-                    .strip_prefix(crate::analyze::TRK_FOLLOWUP_TIP_PREFIX_V7)
-                    .or_else(|| {
-                        f.tip.strip_prefix(
-                            "Before pressing Medallion, check for their next control. ",
-                        )
-                    })
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| f.fact.clone());
-                let tip = if f.tip.trim().is_empty() {
-                    "Enemy follow-up CC landed right after Medallion -> track their next control before pressing Medallion."
-                        .into()
-                } else {
-                    f.tip.clone()
-                };
-                non_death.push(RoundMistake {
-                    at_ms: f.at_ms,
-                    category: MistakeCategory::Trinket,
-                    impact: MistakeImpact::Opportunity,
-                    rule_slug: "trk.followup".into(),
-                    spell: None,
-                    actor: None,
-                    kind_title: "Medallion, then new control".into(),
-                    text: f.fact.clone(),
-                    tip,
-                    short_tag: "TRINKET".into(),
-                    example,
-                    confidence: norm_confidence(&f.confidence),
-                    dismissed: false,
-                    triple_count: 0,
-                    member_keys: Vec::new(),
-                    grouped_text: None,
-                });
-            }
+            | FindingKind::DeathRecap { .. }
+            | FindingKind::TrinketUse { .. } => continue,
             FindingKind::UnusedCooldown {
                 spell_id,
                 spell,
@@ -864,51 +826,11 @@ fn project_owner_mistakes<'a>(
         );
     }
 
-    // 6. Post-filter merge of `trk.calm` + `trk.followup` when BOTH are unmuted and undismissed
-    // within 250 ms.
-    let mut suppress_followup = vec![false; non_death.len()];
-    let mut calm_merged = vec![false; non_death.len()];
-    for fi in 0..non_death.len() {
-        if non_death[fi].rule_slug != "trk.followup" || non_death[fi].dismissed {
-            continue;
-        }
-        let f_at = non_death[fi].at_ms;
-        if let Some(ci) = (0..non_death.len()).find(|&ci| {
-            !calm_merged[ci]
-                && non_death[ci].rule_slug == "trk.calm"
-                && !non_death[ci].dismissed
-                && non_death[ci].at_ms.abs_diff(f_at) <= 250
-        }) {
-            let note = if !non_death[fi].example.is_empty()
-                && non_death[fi].example != non_death[fi].text
-            {
-                non_death[fi].example.clone()
-            } else {
-                non_death[fi].tip.clone()
-            };
-            if !note.is_empty() && !non_death[ci].tip.contains(&note) {
-                if !non_death[ci].tip.is_empty() {
-                    non_death[ci].tip.push(' ');
-                }
-                non_death[ci].tip.push_str(&note);
-            }
-            calm_merged[ci] = true;
-            suppress_followup[fi] = true;
-        }
-    }
-    let mut idx = 0usize;
-    non_death.retain(|_| {
-        let keep = !suppress_followup[idx];
-        idx += 1;
-        keep
-    });
-
     (death_groups, non_death)
 }
 
 /// Canonical mistake projection for one round including locally dismissed owner rows
-/// (`dismissed = true`), with `filter.muted_rules` excluded, post-mute death grouping, and
-/// post-filter `trk.calm`/`trk.followup` merge.
+/// (`dismissed = true`), with `filter.muted_rules` excluded and post-mute death grouping.
 pub fn round_mistakes_with_dismissed(
     r: &Round,
     include_lobby: bool,

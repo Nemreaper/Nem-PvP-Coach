@@ -161,6 +161,9 @@ pub struct SpellDef {
     pub aura_ids: &'static [u32],
     /// If true, casts from pets/guardians owned by the player (`segment.owners[src] == me`) also count.
     pub include_pet_casts: bool,
+    /// If true, duplicate `SPELL_CAST_SUCCESS` events within 250 ms are deduplicated even across
+    /// distinct targets (e.g. Priest `Power Infusion` with Twins of the Sun Priestess).
+    pub dedup_cross_target: bool,
 }
 
 impl SpellDef {
@@ -185,6 +188,7 @@ impl SpellDef {
         cast_aliases: &[],
         aura_ids: &[],
         include_pet_casts: false,
+        dedup_cross_target: false,
     };
 
     pub fn applies_to_spec(&self, spec_id: u32) -> bool {
@@ -731,6 +735,20 @@ pub(crate) fn run_extra_findings(ctx: &ClassRoundContext<'_>) -> Vec<Finding> {
     class_for_spec(ctx.player.spec)
         .and_then(|cls| cls.extra_findings)
         .map_or_else(Vec::new, |hook| hook(ctx))
+}
+
+/// Emit class-specific dynamic cooldown reduction events (e.g. Holy Priest Guardian Angel
+/// reducing Guardian Spirit's remaining cooldown to 60 s when GS expires without proccing).
+pub(crate) fn extra_cooldown_events(
+    spell_id: u32,
+    player: &Player,
+    events: &[Event],
+    actor: crate::parse::UnitId,
+) -> Vec<crate::cooldown::CooldownEvent> {
+    match spell_id {
+        47788 => priest::guardian_spirit_cdr_events(player, events, actor),
+        _ => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------

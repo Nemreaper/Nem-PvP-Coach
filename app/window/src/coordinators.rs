@@ -71,6 +71,7 @@ enum TimelineReq {
         match_id: String,
         keys: Vec<RoundSliceKey>,
         match_ref: Arc<Match>,
+        logs_dir: Option<PathBuf>,
     },
 }
 
@@ -112,9 +113,15 @@ impl TimelineLoader {
                 while !stop_worker.load(Ordering::Acquire)
                     && let Ok(first) = req_rx.recv()
                 {
+                    struct PendingProbe {
+                        match_id: String,
+                        keys: Vec<RoundSliceKey>,
+                        match_ref: Arc<Match>,
+                        logs_dir: Option<PathBuf>,
+                    }
                     // Coalesce rapid scrubbing snapshots while never dropping source probes.
                     let mut latest_snap: Option<(RoundSliceKey, String)> = None;
-                    let mut latest_probe: Option<(String, Vec<RoundSliceKey>, Arc<Match>)> = None;
+                    let mut latest_probe: Option<PendingProbe> = None;
                     let mut ingest = |req: TimelineReq| match req {
                         TimelineReq::Snapshot { key, date } => {
                             latest_snap = Some((key, date));
@@ -123,8 +130,14 @@ impl TimelineLoader {
                             match_id,
                             keys,
                             match_ref,
+                            logs_dir,
                         } => {
-                            latest_probe = Some((match_id, keys, match_ref));
+                            latest_probe = Some(PendingProbe {
+                                match_id,
+                                keys,
+                                match_ref,
+                                logs_dir,
+                            });
                         }
                     };
                     ingest(first);
@@ -147,8 +160,17 @@ impl TimelineLoader {
                     if stop_worker.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Some((match_id, keys, match_ref)) = latest_probe {
-                        let available = engine::replay::quick_check_match_slice(&match_ref);
+                    if let Some(PendingProbe {
+                        match_id,
+                        keys,
+                        match_ref,
+                        logs_dir,
+                    }) = latest_probe
+                    {
+                        let available = engine::replay::quick_check_match_slice_with_logs(
+                            &match_ref,
+                            logs_dir.as_deref(),
+                        );
                         if res_tx
                             .send(TimelineRes::SourceAvail {
                                 match_id,
@@ -211,8 +233,13 @@ impl TimelineLoader {
         TimelineState::Loading
     }
 
-    /// Schedule an off-thread `quick_check_match_slice` probe if not already in flight.
-    pub(crate) fn request_source_probe(&mut self, m: &Arc<Match>, keys: Vec<RoundSliceKey>) {
+    /// Schedule an off-thread `quick_check_match_slice_with_logs` probe if not already in flight.
+    pub(crate) fn request_source_probe(
+        &mut self,
+        m: &Arc<Match>,
+        keys: Vec<RoundSliceKey>,
+        logs_dir: Option<PathBuf>,
+    ) {
         let probe_key = (m.id.clone(), keys);
         if self.probe_inflight.as_ref() == Some(&probe_key) {
             return;
@@ -223,6 +250,7 @@ impl TimelineLoader {
                 match_id,
                 keys,
                 match_ref: Arc::clone(m),
+                logs_dir,
             });
         }
         self.probe_inflight = Some(probe_key);
@@ -354,13 +382,19 @@ impl ExportCoordinator {
     }
 
     /// Launch a non-blocking single-match `.zip` export on a background thread.
-    pub(crate) fn start_export(&mut self, m: Arc<Match>, data: PathBuf, ctx: egui::Context) {
+    pub(crate) fn start_export(
+        &mut self,
+        m: Arc<Match>,
+        data: PathBuf,
+        logs_dir: Option<PathBuf>,
+        ctx: egui::Context,
+    ) {
         if !self.active.insert(m.id.clone()) {
             return;
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let outcome = export::export_match_zip(&m, &data);
+            let outcome = export::export_match_zip_with_logs(&m, &data, logs_dir.as_deref());
             let _ = tx.send(outcome);
             ctx.request_repaint();
         });
@@ -621,7 +655,7 @@ mod tests {
         let mut exports = ExportCoordinator::new();
 
         assert_eq!(exports.cached_source_available(&m.id, &keys), None);
-        loader.request_source_probe(&m, keys.clone());
+        loader.request_source_probe(&m, keys.clone(), Some(logs.clone()));
 
         let start = std::time::Instant::now();
         while exports.cached_source_available(&m.id, &keys).is_none() {
@@ -635,7 +669,7 @@ mod tests {
         std::fs::remove_file(&log_path).unwrap();
         exports.invalidate_source_cache();
         loader.clear_failed();
-        loader.request_source_probe(&m, keys.clone());
+        loader.request_source_probe(&m, keys.clone(), Some(logs.clone()));
         let start = std::time::Instant::now();
         while exports.cached_source_available(&m.id, &keys).is_none() {
             loader.poll(&mut exports);

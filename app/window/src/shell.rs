@@ -101,6 +101,35 @@ impl App {
                 if !any_focus && key(Key::ArrowRight) && self.round + 1 < rounds {
                     self.set_round(self.round + 1);
                 }
+                let prev_moment = !any_focus && key(Key::OpenBracket);
+                let next_moment = !any_focus && key(Key::CloseBracket);
+                if prev_moment || next_moment {
+                    let now = ctx.input(|i| i.time);
+                    if let Some(m) = self.current().cloned()
+                        && let Some(r) = m.rounds.get(self.round)
+                    {
+                        let filter = self.mistake_filter();
+                        let engine_mistakes =
+                            engine::round_mistakes_filtered(r, self.lobby, &filter);
+                        let ui_mistakes = self.cached_mistakes_with_dismissed(r);
+                        let active_ui: Vec<crate::model::Mistake> = ui_mistakes
+                            .iter()
+                            .filter(|x| !x.dismissed)
+                            .cloned()
+                            .collect();
+                        let delta = if next_moment { 1 } else { -1 };
+                        crate::timeline::step_moment(
+                            self,
+                            r,
+                            self.round,
+                            &engine_mistakes,
+                            &active_ui,
+                            &[],
+                            delta,
+                            now,
+                        );
+                    }
+                }
                 if key(Key::Escape) {
                     self.page = Page::Matches;
                 }

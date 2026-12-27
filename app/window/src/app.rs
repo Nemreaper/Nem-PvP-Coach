@@ -100,6 +100,8 @@ pub struct Focus {
     /// Stable `(at_ms, rule, text)` identity for anchored verdict-strip resolution across
     /// local dismissals and legacy death-group re-projection (MN-N4, G1-D2).
     pub pick_identity: Option<(u32, String, String)>,
+    /// Active timeline step-moment identity (`F1`), distinguishing duplicate-timestamp moments.
+    pub moment_identity: Option<crate::timeline::MomentIdentity>,
     pub since: f64,
 }
 
@@ -311,6 +313,14 @@ pub struct App {
     pub(crate) exports: ExportCoordinator,
     pub(crate) caches: ViewCaches,
     pub(crate) zoom: Option<f32>,
+    /// Independent timeline expand/collapse state (seeded by `--timeline-expanded`).
+    pub timeline_expanded: bool,
+    /// Independent horizontal timeline zoom (`1.0..=8.0`), completely separate from whole-UI `App.zoom`.
+    pub timeline_zoom: f32,
+    /// Horizontal timeline pan start in ms, reset whenever `timeline_pan_round_id` changes.
+    pub timeline_pan_start_ms: u32,
+    /// Round ID associated with `timeline_pan_start_ms` (`MT-N6`).
+    pub timeline_pan_round_id: Option<String>,
     pub(crate) worker: Worker,
     pub updater: Updater,
     pub(crate) scroll_list: bool,
@@ -479,6 +489,14 @@ impl App {
             exports,
             caches: ViewCaches::default(),
             zoom: args.zoom,
+            timeline_expanded: args.timeline_expanded,
+            timeline_zoom: args
+                .timeline_zoom
+                .filter(|z| z.is_finite())
+                .unwrap_or(1.0)
+                .clamp(1.0, 8.0),
+            timeline_pan_start_ms: 0,
+            timeline_pan_round_id: None,
             worker,
             updater,
             scroll_list: true,
@@ -581,8 +599,44 @@ impl App {
             at_ms,
             pick: None,
             pick_identity: None,
+            moment_identity: None,
             since: now,
         });
+    }
+
+    /// Synchronize timeline pan state to `round_id` (`MT-N6`), resetting pan to `0` when
+    /// switching rounds, and return the clamped visible `[start_ms, end_ms]` span.
+    pub fn sync_timeline_pan(&mut self, round_id: &str, duration_ms: u32) -> (u32, u32) {
+        let dur = duration_ms.max(1);
+        if self.timeline_pan_round_id.as_deref() != Some(round_id) {
+            self.timeline_pan_start_ms = 0;
+            self.timeline_pan_round_id = Some(round_id.to_string());
+        }
+        if !self.timeline_zoom.is_finite() {
+            self.timeline_zoom = 1.0;
+        }
+        self.timeline_zoom = self.timeline_zoom.clamp(1.0, 8.0);
+        let span = ((dur as f32) / self.timeline_zoom)
+            .round()
+            .clamp(1.0, dur as f32) as u32;
+        let max_start = dur.saturating_sub(span);
+        self.timeline_pan_start_ms = self.timeline_pan_start_ms.min(max_start);
+        (
+            self.timeline_pan_start_ms,
+            self.timeline_pan_start_ms.saturating_add(span).min(dur),
+        )
+    }
+
+    /// Center `timeline_pan_start_ms` on `at_ms` when zoomed and `at_ms` lies outside the viewport.
+    pub fn ensure_timeline_visible(&mut self, round_id: &str, duration_ms: u32, at_ms: u32) {
+        let dur = duration_ms.max(1);
+        let (start, end) = self.sync_timeline_pan(round_id, dur);
+        if at_ms >= start && at_ms <= end {
+            return;
+        }
+        let span = end.saturating_sub(start).max(1);
+        let max_start = dur.saturating_sub(span);
+        self.timeline_pan_start_ms = at_ms.saturating_sub(span / 2).min(max_start);
     }
 
     /// Saved v5 rounds currently shown with older rules while waiting for source logs to recompute.
@@ -1598,7 +1652,8 @@ impl App {
                 SourceAvailability::Missing
             };
         }
-        self.timelines.request_source_probe(m, keys);
+        self.timelines
+            .request_source_probe(m, keys, self.logs.clone());
         SourceAvailability::Checking
     }
 
@@ -1607,7 +1662,8 @@ impl App {
         if self.updater.install_in_progress() {
             return;
         }
-        self.exports.start_export(m, self.data.clone(), ctx);
+        self.exports
+            .start_export(m, self.data.clone(), self.logs.clone(), ctx);
     }
 }
 

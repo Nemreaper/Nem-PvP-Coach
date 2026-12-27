@@ -48,7 +48,8 @@ pub enum ExportOutcome {
 
 #[derive(Debug)]
 pub enum ExportError {
-    MissingLog,
+    MissingLog { path: PathBuf },
+    Replay(engine::replay::ReplayError),
     InvalidFilename(String),
     Io(io::Error),
 }
@@ -56,11 +57,29 @@ pub enum ExportError {
 impl std::fmt::Display for ExportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingLog => {
-                write!(f, "original WoW combat log file was moved or deleted.")
+            Self::MissingLog { path } => {
+                if let Some(name) = path.file_name().filter(|n| !n.is_empty()) {
+                    write!(
+                        f,
+                        "original WoW combat log file '{}' was moved or deleted.",
+                        name.to_string_lossy()
+                    )
+                } else {
+                    write!(f, "original WoW combat log file was moved or deleted.")
+                }
             }
+            Self::Replay(err) => write!(f, "{err}"),
             Self::InvalidFilename(msg) => write!(f, "invalid export filename: {msg}"),
             Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl From<engine::replay::ReplayError> for ExportError {
+    fn from(value: engine::replay::ReplayError) -> Self {
+        match value {
+            engine::replay::ReplayError::FileNotFound { path } => Self::MissingLog { path },
+            other => Self::Replay(other),
         }
     }
 }
@@ -78,9 +97,13 @@ pub fn source_log_available(m: &Match) -> bool {
     engine::replay::quick_check_match_slice(m)
 }
 
-/// Read ONLY the selected match's validated per-round combat-log slices from disk via `engine::replay`.
-pub fn extract_match_slice(m: &Match) -> Result<Vec<u8>, ExportError> {
-    engine::replay::extract_match_slice(m).map_err(|_| ExportError::MissingLog)
+/// Read ONLY the selected match's validated per-round combat-log slices from disk via `engine::replay`,
+/// preserving specific `ReplayError` causes instead of collapsing every failure to `MissingLog`.
+pub fn extract_match_slice_with_logs(
+    m: &Match,
+    logs_dir: Option<&Path>,
+) -> Result<Vec<u8>, ExportError> {
+    engine::replay::extract_match_slice_with_logs(m, logs_dir).map_err(ExportError::from)
 }
 
 /// Convert a WoW log date (`12/18/2026 17:30:12.528-8`) into `YYYY-MM-DD`.
@@ -420,12 +443,13 @@ fn verify_zip_buffer(zip_bytes: &[u8], expected_entries: u16) -> io::Result<()> 
 }
 
 /// Export one match atomically into `<data_dir>/exports/<slug>.zip` without clobbering
-/// concurrent exports.
-pub fn export_match_to_dir(
+/// concurrent exports, using `logs_dir` as a fallback search root when the recorded path was moved.
+pub fn export_match_to_dir_with_logs(
     m: &Match,
     data_dir: &Path,
+    logs_dir: Option<&Path>,
 ) -> Result<(PathBuf, String, u64), ExportError> {
-    let slice = extract_match_slice(m)?;
+    let slice = extract_match_slice_with_logs(m, logs_dir)?;
     let meta = build_match_meta(m);
     let meta_json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| ExportError::Io(io::Error::other(e.to_string())))?;
@@ -488,16 +512,30 @@ pub fn export_match_to_dir(
     )))
 }
 
+/// Export one match atomically into `<data_dir>/exports/<slug>.zip` without clobbering
+/// concurrent exports.
+#[cfg(test)]
+pub fn export_match_to_dir(
+    m: &Match,
+    data_dir: &Path,
+) -> Result<(PathBuf, String, u64), ExportError> {
+    export_match_to_dir_with_logs(m, data_dir, None)
+}
+
 /// Background-thread wrapper returning an `ExportOutcome` ready for the UI channel.
-pub fn export_match_zip(m: &Match, data_dir: &Path) -> ExportOutcome {
-    match export_match_to_dir(m, data_dir) {
+pub fn export_match_zip_with_logs(
+    m: &Match,
+    data_dir: &Path,
+    logs_dir: Option<&Path>,
+) -> ExportOutcome {
+    match export_match_to_dir_with_logs(m, data_dir, logs_dir) {
         Ok((path, file_name, size_bytes)) => ExportOutcome::Exported {
             match_id: m.id.clone(),
             path,
             file_name,
             size_bytes,
         },
-        Err(ExportError::MissingLog) => ExportOutcome::MissingLog {
+        Err(ExportError::MissingLog { .. }) => ExportOutcome::MissingLog {
             match_id: m.id.clone(),
         },
         Err(err) => ExportOutcome::Failed {
@@ -505,6 +543,12 @@ pub fn export_match_zip(m: &Match, data_dir: &Path) -> ExportOutcome {
             message: err.to_string(),
         },
     }
+}
+
+/// Background-thread wrapper returning an `ExportOutcome` ready for the UI channel.
+#[cfg(test)]
+pub fn export_match_zip(m: &Match, data_dir: &Path) -> ExportOutcome {
+    export_match_zip_with_logs(m, data_dir, None)
 }
 
 /// Format rounded kilobytes (minimum `1 KB`) for the export confirmation toast.
@@ -729,7 +773,11 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, "2026-12-01_shuffle_hunter_marksmanship.txt");
         let extracted_log = String::from_utf8(entries[0].1.clone()).unwrap();
-        assert_eq!(extracted_log, shuffle_raw);
+        let expected_shf_header = line(
+            1000,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        );
+        assert_eq!(extracted_log, format!("{expected_shf_header}{shuffle_raw}"));
         assert_eq!(extracted_log.matches("ARENA_MATCH_START").count(), 6);
         assert_eq!(extracted_log.matches("ARENA_MATCH_END").count(), 1);
         assert!(!extracted_log.contains("BeforePlayer"));
@@ -743,7 +791,7 @@ mod tests {
         assert_eq!(meta.app_version, env!("CARGO_PKG_VERSION"));
         assert!(meta.date.starts_with("2026-12-01T"));
 
-        // Also export the 2v2 match and verify it contains ONLY the 2v2 slice.
+        // Also export the 2v2 match and verify it contains ONLY the 2v2 slice (with F4 build header).
         let m2v2 = report
             .matches
             .iter()
@@ -752,9 +800,41 @@ mod tests {
         let (zip_2v2, _, _) = export_match_to_dir(m2v2, &dir).unwrap();
         let entries_2v2 = read_and_verify_zip(&fs::read(&zip_2v2).unwrap());
         let text_2v2 = String::from_utf8(entries_2v2[0].1.clone()).unwrap();
-        assert_eq!(text_2v2, match_after);
+        let expected_2v2_header = line(
+            3000,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        );
+        assert_eq!(text_2v2, format!("{expected_2v2_header}{match_after}"));
         assert!(!text_2v2.contains("BeforePlayer"));
         assert!(!text_2v2.contains("Rated Solo Shuffle"));
+
+        // F4 round-trip: re-importing the exported Shuffle .txt from the .zip preserves
+        // `is_verified_build == true` and emits zero `UnsupportedBuild` warnings.
+        let reimport_logs = dir.join("ReimportLogs");
+        fs::create_dir_all(&reimport_logs).unwrap();
+        fs::write(
+            reimport_logs.join("WoWCombatLog-reimport.txt"),
+            &entries[0].1,
+        )
+        .unwrap();
+        let reimported = engine::import(&reimport_logs, dir.join("reimport.sqlite")).unwrap();
+        assert_eq!(reimported.matches.len(), 1);
+        assert_eq!(reimported.matches[0].rounds.len(), 6);
+        assert!(
+            reimported.matches[0]
+                .rounds
+                .iter()
+                .all(|r| engine::is_verified_build(&r.replay.build)),
+            "all re-imported rounds must retain verified build 12.1.7"
+        );
+        assert!(
+            reimported
+                .typed_warnings
+                .iter()
+                .all(|w| !matches!(w, engine::ReportWarning::UnsupportedBuild { .. })),
+            "re-imported zip must emit zero UnsupportedBuild warnings: {:?}",
+            reimported.typed_warnings
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -863,7 +943,7 @@ mod tests {
         let dest = dir.join("out-missing");
         assert!(matches!(
             export_match_to_dir(m, &dest),
-            Err(ExportError::MissingLog)
+            Err(ExportError::MissingLog { .. })
         ));
         assert!(
             !dest.join("exports").exists(),
@@ -873,6 +953,29 @@ mod tests {
             export_match_zip(m, &dir),
             ExportOutcome::MissingLog { .. }
         ));
+
+        // F3: Non-missing validation mismatch must return ExportOutcome::Failed with the real cause,
+        // NOT ExportOutcome::MissingLog ("moved or deleted").
+        let corrupt = line(
+            0,
+            "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+        ) + &round_start(100, 0)
+            + &death(160, 0, true)
+            + &line(170, "ARENA_MATCH_END,9,60,0,0");
+        fs::write(&log_path, corrupt).unwrap();
+        match export_match_zip(m, &dir) {
+            ExportOutcome::Failed { message, .. } => {
+                assert!(
+                    !message.contains("moved or deleted"),
+                    "validation failure must not claim file moved or deleted: {message}"
+                );
+                assert!(
+                    message.contains("validation"),
+                    "expected validation cause in message: {message}"
+                );
+            }
+            other => panic!("expected ExportOutcome::Failed for corrupted slice, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1220,8 +1323,16 @@ print('PYTHON_TESTZIP_OK', names)
             let e2 = read_and_verify_zip(&fs::read(&p2).unwrap());
             let t1 = String::from_utf8(e1[0].1.clone()).unwrap();
             let t2 = String::from_utf8(e2[0].1.clone()).unwrap();
-            assert_eq!(t1, match_a);
-            assert_eq!(t2, match_b);
+            let header_a = line(
+                10,
+                "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+            );
+            let header_b = line(
+                200,
+                "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,12.1.7",
+            );
+            assert_eq!(t1, format!("{header_a}{match_a}"));
+            assert_eq!(t2, format!("{header_b}{match_b}"));
         }
 
         let _ = fs::remove_dir_all(&dir);
