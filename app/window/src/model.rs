@@ -219,6 +219,25 @@ impl Mistake {
             self.text.clone(),
         )
     }
+
+    /// Canonical `MistakeTimeKind` mapping for video anchor & lead-in resolution (`G9`, `G10`).
+    pub fn time_kind(&self) -> engine::local_replays::MistakeTimeKind {
+        use engine::local_replays::MistakeTimeKind;
+        match self.rule.as_deref() {
+            Some("cd.unused") => MistakeTimeKind::RoundSpan,
+            Some("cd.shelf") => MistakeTimeKind::WindowEnd,
+            Some("death.d1" | "death.d2" | "death.d3" | "trk.held") => MistakeTimeKind::DeathWindow,
+            _ if !self.member_keys.is_empty()
+                && self
+                    .member_keys
+                    .iter()
+                    .any(|(slug, _)| slug.starts_with("death.")) =>
+            {
+                MistakeTimeKind::DeathWindow
+            }
+            _ => MistakeTimeKind::PointInTime,
+        }
+    }
 }
 
 /// The finding being looked at: the picked one, else the first at that moment.
@@ -475,5 +494,66 @@ mod tests {
             .find(|m| m.rule.as_deref() == Some("sav.redline"))
             .unwrap();
         assert_eq!(redline.target, None, "sav.redline is non-targeted");
+    }
+
+    #[test]
+    fn t01_mistake_time_kind_canonical_rule_and_grouped_death_mapping() {
+        use engine::local_replays::MistakeTimeKind;
+
+        let make = |rule: Option<&str>, member_keys: Vec<(&str, &str)>| Mistake {
+            at_ms: 42_000,
+            cat: Cat::Survival,
+            impact: Impact::Critical,
+            text: "Fact.".into(),
+            tip: "Tip.".into(),
+            tag: "TAG".into(),
+            spell: None,
+            who: None,
+            target: None,
+            rule: rule.map(ToOwned::to_owned),
+            confidence: "High".into(),
+            dismissed: false,
+            triple_count: 1,
+            member_keys: member_keys
+                .into_iter()
+                .map(|(r, f)| (r.into(), f.into()))
+                .collect(),
+            grouped_text: None,
+        };
+
+        assert_eq!(
+            make(Some("cd.unused"), vec![]).time_kind(),
+            MistakeTimeKind::RoundSpan
+        );
+        assert_eq!(
+            make(Some("cd.shelf"), vec![]).time_kind(),
+            MistakeTimeKind::WindowEnd
+        );
+        for slug in ["death.d1", "death.d2", "death.d3", "trk.held"] {
+            assert_eq!(
+                make(Some(slug), vec![]).time_kind(),
+                MistakeTimeKind::DeathWindow,
+                "{slug} must map to DeathWindow"
+            );
+        }
+        // Grouped owner death card with non-death top slug or generic rule still maps to DeathWindow
+        assert_eq!(
+            make(
+                Some("other"),
+                vec![("death.d2", "Turtle ready."), ("trk.held", "Trinket held.")]
+            )
+            .time_kind(),
+            MistakeTimeKind::DeathWindow
+        );
+        // Non-death grouped/single rules and None map to PointInTime
+        assert_eq!(
+            make(Some("kick.miss"), vec![]).time_kind(),
+            MistakeTimeKind::PointInTime
+        );
+        assert_eq!(
+            make(Some("ctl.walled"), vec![("ctl.walled", "Walled.")]).time_kind(),
+            MistakeTimeKind::PointInTime
+        );
+        assert_eq!(make(None, vec![]).time_kind(), MistakeTimeKind::PointInTime);
     }
 }

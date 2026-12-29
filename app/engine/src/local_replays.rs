@@ -8,7 +8,8 @@ use crate::{Bracket, Match, Round};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -16,6 +17,12 @@ use std::{
 pub const MAX_SCAN_ENTRIES: usize = 5_000;
 /// Maximum allowed `.json` Replay Sidecar file size in bytes (2 MiB).
 pub const MAX_SIDECAR_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum top-level ISO BMFF boxes walked while probing an `.mp4` container for `moov/mvhd`.
+const MAX_MP4_TOP_LEVEL_BOXES: usize = 64;
+/// Maximum prefix bytes read from an oversized `moov` box while scanning for `mvhd` (4 MiB).
+const MAX_MP4_MOOV_SCAN_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on plausible probed MP4 duration (24 hours in ms).
+const MAX_PLAUSIBLE_MP4_DURATION_MS: u64 = 86_400_000;
 /// Maximum timestamp drift (ms) allowed between combat-log start and sidecar anchor.
 pub const MATCH_WINDOW_MS: i64 = 15_000;
 /// Boundary slack (ms) when checking whether a round falls inside a recording's duration.
@@ -24,6 +31,8 @@ pub const COVERAGE_SLACK_MS: i64 = 15_000;
 pub const ROUND_TAIL_MS: i64 = 3_000;
 /// Default WarcraftRecorder overrun seconds when omitted from a sidecar.
 pub const DEFAULT_OVERRUN_SECS: f64 = 3.0;
+/// Default post-roll seconds after the exact mistake moment for a Mistake Loop Window (`G10`).
+pub const MISTAKE_LOOP_POST_ROLL_SECS: u8 = 4;
 
 /// Supported Retail PvP recording categories parsed from WarcraftRecorder Replay Sidecars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +88,14 @@ pub struct ReplayTimelineSegment {
     pub duration_s: Option<f64>,
 }
 
+/// One player death marker from WarcraftRecorder sidecar `deaths`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayDeathMarker {
+    pub timestamp_s: f64,
+    pub spec_id: Option<u32>,
+    pub friendly: Option<bool>,
+}
+
 /// Indexed local `.mp4` + sibling `.json` Replay Sidecar pair.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalReplay {
@@ -89,14 +106,29 @@ pub struct LocalReplay {
     pub category: ReplayCategory,
     /// UTC epoch milliseconds from sidecar `start`.
     pub start_ms: i64,
-    /// Recorded video duration in seconds.
+    /// Recorded video duration in seconds from sidecar `duration`.
     pub duration_s: f64,
+    /// True playable length probed from the local `.mp4` container `moov/mvhd` header (`ADR-0006`).
+    pub container_duration_ms: Option<u64>,
     /// Optional overrun seconds from sidecar `overrun` (defaults to `3.0` when absent).
     pub overrun_s: Option<f64>,
     pub zone_id: Option<u32>,
     pub zone_name: Option<String>,
     pub player_spec_id: Option<u32>,
     pub solo_shuffle_timeline: Vec<ReplayTimelineSegment>,
+    pub deaths: Vec<ReplayDeathMarker>,
+}
+
+impl LocalReplay {
+    /// True playable duration in milliseconds, preferring probed positive `.mp4` Container Duration
+    /// over combat-log-derived sidecar `duration` (`ADR-0006`).
+    pub fn effective_duration_ms(&self) -> u64 {
+        if let Some(d) = self.container_duration_ms.filter(|&d| d > 0) {
+            d
+        } else {
+            secs_to_ms_clamped(self.duration_s) as u64
+        }
+    }
 }
 
 /// Diagnostic counters from scanning a local Replay Folder.
@@ -130,13 +162,75 @@ pub struct ReplayIndex {
     pub diagnostics: ReplayScanDiagnostics,
 }
 
+/// Directional reason why a combat-log Round falls outside a matched Local Replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutsideReason {
+    BeforeRecording,
+    AfterRecording,
+}
+
 /// Coverage classification for one combat-log Round against a matched Local Replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundReplayCoverage {
     /// Round falls within the recording's window. `round_base_ms` is signed (`r_start_ms - sidecar.start`).
     Covered { round_base_ms: i64 },
-    /// Round wall-clock start lies outside `[sidecar.start - 15s, sidecar.start + duration + 15s]`.
-    OutsideRecording,
+    /// Round falls outside the recording's playable bounds.
+    OutsideRecording(OutsideReason),
+}
+
+/// How a Mistake or inspected moment anchors to video playback time (`G9`, `G10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MistakeTimeKind {
+    PointInTime,
+    DeathWindow,
+    WindowEnd,
+    RoundSpan,
+}
+
+/// Playability / bounds status of one resolved Moment Video Reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MomentVideoStatus {
+    InRecording,
+    ClampedToStart { shortfall_ms: u64 },
+    BeforeRecordingStart { shortfall_ms: u64 },
+    AfterRecordingEnd { overshoot_ms: u64 },
+    RoundOutside(OutsideReason),
+}
+
+/// Resolved playback contract for one specific Mistake or inspected second against a matched Local Replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MomentVideoRef {
+    pub status: MomentVideoStatus,
+    pub time_kind: MistakeTimeKind,
+    pub round_at_ms: u32,
+    pub exact_video_ms: Option<u64>,
+    pub watch_start_ms: u64,
+    pub applied_lead_in_ms: u32,
+    pub loop_end_ms: u64,
+    pub effective_duration_ms: u64,
+}
+
+/// Honest non-destructive sync diagnostic warning surfaced without applying silent shifts (`ADR-0006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncWarning {
+    RecordingTruncated,
+    KeyframePreRollLikely,
+    TimelineSkewDetected,
+}
+
+/// Cross-validation alignment diagnostics between the combat log, Replay Sidecar, and `.mp4` container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncAlignmentInfo {
+    pub effective_duration_ms: u64,
+    pub sidecar_duration_ms: u64,
+    pub container_duration_ms: Option<u64>,
+    /// Signed `container_duration_ms - sidecar_duration_ms` when probed.
+    pub duration_delta_ms: Option<i64>,
+    /// Maximum absolute discrepancy (ms) between covered combat-log rounds and nearest `solo_shuffle_timeline` entry (<= 30_000 ms).
+    pub round_anchor_discrepancy_ms: Option<u64>,
+    /// Median signed `(sidecar_death_ms - log_death_ms)` across covered owner deaths paired within <= 15_000 ms.
+    pub death_anchor_delta_ms: Option<i64>,
+    pub warning: Option<SyncWarning>,
 }
 
 /// Deterministic link between a combat-log Match and one Local Replay.
@@ -145,6 +239,7 @@ pub struct MatchedReplay {
     pub replay: LocalReplay,
     pub anchor_delta_ms: i64,
     pub round_coverage: Vec<RoundReplayCoverage>,
+    pub alignment: SyncAlignmentInfo,
 }
 
 /// Compute the canonical ASCII-lowercased filename stem key (without extension) for a replay path.
@@ -152,6 +247,167 @@ pub fn stem_key_from_path(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// Hardened stdlib ISO BMFF `moov/mvhd` reader (`ADR-0006`).
+///
+/// Walks top-level boxes (supporting 64-bit `size == 1` and EOF `size == 0`, capped at 64 boxes)
+/// and parses `mvhd` v0/v1 duration in milliseconds. Returns `None` cleanly on non-MP4 files,
+/// synthetic stubs, malformed or truncated boxes, zero timescales, indeterminate all-ones
+/// durations, or implausible durations exceeding 24 hours.
+pub fn probe_mp4_duration_ms(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 8 {
+        return None;
+    }
+
+    let mut offset = 0u64;
+    for _ in 0..MAX_MP4_TOP_LEVEL_BOXES {
+        if offset >= file_len {
+            break;
+        }
+        let remaining = file_len - offset;
+        if remaining < 8 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).ok()?;
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+
+        let (header_size, box_size) = match raw_size {
+            0 => (8u64, remaining),
+            1 => {
+                if remaining < 16 {
+                    return None;
+                }
+                let mut ext = [0u8; 8];
+                file.read_exact(&mut ext).ok()?;
+                let largesize = u64::from_be_bytes(ext);
+                if largesize < 16 {
+                    return None;
+                }
+                (16u64, largesize)
+            }
+            2..=7 => return None,
+            n => (8u64, u64::from(n)),
+        };
+
+        if box_size > remaining {
+            return None;
+        }
+
+        if box_type == *b"moov" {
+            let payload_len = box_size - header_size;
+            let to_read = payload_len.min(MAX_MP4_MOOV_SCAN_BYTES as u64) as usize;
+            let mut buf = vec![0u8; to_read];
+            file.read_exact(&mut buf).ok()?;
+            return parse_mvhd_from_moov_prefix(&buf, payload_len);
+        }
+
+        offset = offset.checked_add(box_size)?;
+    }
+
+    None
+}
+
+fn parse_mvhd_from_moov_prefix(buf: &[u8], moov_payload_len: u64) -> Option<u64> {
+    let mut pos = 0usize;
+    while pos + 8 <= buf.len() {
+        let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        let box_type = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+
+        let (header_size, box_size) = match raw_size {
+            0 => (8usize, moov_payload_len.saturating_sub(pos as u64)),
+            1 => {
+                if pos + 16 > buf.len() {
+                    return None;
+                }
+                let largesize = u64::from_be_bytes([
+                    buf[pos + 8],
+                    buf[pos + 9],
+                    buf[pos + 10],
+                    buf[pos + 11],
+                    buf[pos + 12],
+                    buf[pos + 13],
+                    buf[pos + 14],
+                    buf[pos + 15],
+                ]);
+                if largesize < 16 {
+                    return None;
+                }
+                (16usize, largesize)
+            }
+            2..=7 => return None,
+            n => (8usize, u64::from(n)),
+        };
+
+        let end = (pos as u64).checked_add(box_size)?;
+        if end > moov_payload_len {
+            return None;
+        }
+
+        if box_type == *b"mvhd" {
+            if end > buf.len() as u64 {
+                return None;
+            }
+            let payload = &buf[pos + header_size..end as usize];
+            return parse_mvhd_payload(payload);
+        }
+
+        if box_size > (buf.len() - pos) as u64 {
+            break;
+        }
+        pos += box_size as usize;
+    }
+    None
+}
+
+fn parse_mvhd_payload(payload: &[u8]) -> Option<u64> {
+    let &version = payload.first()?;
+    let (timescale, duration) = match version {
+        0 => {
+            if payload.len() < 20 {
+                return None;
+            }
+            let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
+            let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+            if ts == 0 || dur == 0 || dur == u32::MAX {
+                return None;
+            }
+            (ts, u64::from(dur))
+        }
+        1 => {
+            if payload.len() < 32 {
+                return None;
+            }
+            let ts = u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+            let dur = u64::from_be_bytes([
+                payload[24],
+                payload[25],
+                payload[26],
+                payload[27],
+                payload[28],
+                payload[29],
+                payload[30],
+                payload[31],
+            ]);
+            if ts == 0 || dur == 0 || dur == u64::MAX {
+                return None;
+            }
+            (ts, dur)
+        }
+        _ => return None,
+    };
+
+    let ms_u128 = (u128::from(duration) * 1_000) / u128::from(timescale);
+    let ms = u64::try_from(ms_u128).ok()?;
+    if ms == 0 || ms > MAX_PLAUSIBLE_MP4_DURATION_MS {
+        return None;
+    }
+    Some(ms)
 }
 
 /// Flat, non-recursive, strictly read-only scan of `dir` pairing `<stem>.json` with sibling `<stem>.mp4`.
@@ -237,9 +493,10 @@ pub fn scan_dir(dir: &Path) -> io::Result<ReplayIndex> {
         };
 
         match classify_sidecar_value(&value, video_path, json_path) {
-            SidecarOutcome::Indexed(replay) => {
+            SidecarOutcome::Indexed(mut replay) => {
+                replay.container_duration_ms = probe_mp4_duration_ms(&replay.video_path);
                 diagnostics.indexed += 1;
-                replays.push(replay);
+                replays.push(*replay);
             }
             SidecarOutcome::SkippedDeleted => diagnostics.skipped_deleted += 1,
             SidecarOutcome::SkippedNonPvpOrClip => diagnostics.skipped_non_pvp_or_clip += 1,
@@ -256,7 +513,7 @@ pub fn scan_dir(dir: &Path) -> io::Result<ReplayIndex> {
 }
 
 enum SidecarOutcome {
-    Indexed(LocalReplay),
+    Indexed(Box<LocalReplay>),
     SkippedDeleted,
     SkippedNonPvpOrClip,
     SkippedMissingStart,
@@ -395,20 +652,51 @@ fn classify_sidecar_value(
         }
     }
 
+    let mut deaths = Vec::new();
+    if let Some(items) = obj.get("deaths").and_then(serde_json::Value::as_array) {
+        for item in items {
+            let Some(d_obj) = item.as_object() else {
+                continue;
+            };
+            let Some(timestamp_s) = d_obj
+                .get("timestamp")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|t| t.is_finite() && *t >= 0.0)
+            else {
+                continue;
+            };
+            let spec_id = d_obj
+                .get("specId")
+                .or_else(|| d_obj.get("specID"))
+                .or_else(|| d_obj.get("_specID"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|s| u32::try_from(s).ok())
+                .filter(|&s| s > 0);
+            let friendly = d_obj.get("friendly").and_then(serde_json::Value::as_bool);
+            deaths.push(ReplayDeathMarker {
+                timestamp_s,
+                spec_id,
+                friendly,
+            });
+        }
+    }
+
     let stem_key = stem_key_from_path(&video_path);
-    SidecarOutcome::Indexed(LocalReplay {
+    SidecarOutcome::Indexed(Box::new(LocalReplay {
         video_path,
         sidecar_path,
         stem_key,
         category,
         start_ms,
         duration_s,
+        container_duration_ms: None,
         overrun_s,
         zone_id,
         zone_name,
         player_spec_id,
         solo_shuffle_timeline,
-    })
+        deaths,
+    }))
 }
 
 fn parse_positive_i64(val: &serde_json::Value) -> Option<i64> {
@@ -427,21 +715,33 @@ fn parse_positive_i64(val: &serde_json::Value) -> Option<i64> {
 /// Preserves signed `round_base_ms = r_start_ms - replay.start_ms` without clamping to zero.
 pub fn round_coverage(replay: &LocalReplay, round: &Round) -> RoundReplayCoverage {
     let Some(r_start_ms) = crate::parse::stamp(&round.date) else {
-        return RoundReplayCoverage::OutsideRecording;
+        return RoundReplayCoverage::OutsideRecording(OutsideReason::BeforeRecording);
     };
-    round_coverage_for_start(replay, r_start_ms)
+    round_coverage_for_start(replay, r_start_ms, round.duration_ms)
 }
 
-fn round_coverage_for_start(replay: &LocalReplay, r_start_ms: i64) -> RoundReplayCoverage {
+fn effective_duration_i64(replay: &LocalReplay) -> i64 {
+    i64::try_from(replay.effective_duration_ms()).unwrap_or(i64::MAX / 4)
+}
+
+fn round_coverage_for_start(
+    replay: &LocalReplay,
+    r_start_ms: i64,
+    round_duration_ms: u32,
+) -> RoundReplayCoverage {
     let delta_ms = r_start_ms.saturating_sub(replay.start_ms);
-    let video_dur_ms = video_duration_ms(replay.duration_s);
-    if delta_ms >= -COVERAGE_SLACK_MS && delta_ms <= video_dur_ms.saturating_add(COVERAGE_SLACK_MS)
-    {
-        RoundReplayCoverage::Covered {
-            round_base_ms: delta_ms,
-        }
-    } else {
-        RoundReplayCoverage::OutsideRecording
+    let eff_dur_ms = effective_duration_i64(replay);
+    if delta_ms < -COVERAGE_SLACK_MS {
+        return RoundReplayCoverage::OutsideRecording(OutsideReason::BeforeRecording);
+    }
+    if round_duration_ms > 0 && delta_ms.saturating_add(i64::from(round_duration_ms)) <= 0 {
+        return RoundReplayCoverage::OutsideRecording(OutsideReason::BeforeRecording);
+    }
+    if delta_ms > eff_dur_ms {
+        return RoundReplayCoverage::OutsideRecording(OutsideReason::AfterRecording);
+    }
+    RoundReplayCoverage::Covered {
+        round_base_ms: delta_ms,
     }
 }
 
@@ -503,7 +803,7 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
             continue;
         }
 
-        let video_dur_ms = video_duration_ms(replay.duration_s);
+        let video_dur_ms = effective_duration_i64(replay);
         let anchor_delta_ms = match replay.category {
             ReplayCategory::Arena2v2 | ReplayCategory::Arena3v3 | ReplayCategory::Skirmish => {
                 let Some(match_start_ms) = round_starts[0] else {
@@ -552,11 +852,13 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
             }
         };
 
-        let coverage: Vec<RoundReplayCoverage> = round_starts
+        let coverage: Vec<RoundReplayCoverage> = m
+            .rounds
             .iter()
-            .map(|opt_start| match opt_start {
-                Some(r_start_ms) => round_coverage_for_start(replay, *r_start_ms),
-                None => RoundReplayCoverage::OutsideRecording,
+            .zip(&round_starts)
+            .map(|(r, opt_start)| match opt_start {
+                Some(r_start_ms) => round_coverage_for_start(replay, *r_start_ms, r.duration_ms),
+                None => RoundReplayCoverage::OutsideRecording(OutsideReason::BeforeRecording),
             })
             .collect();
 
@@ -603,11 +905,127 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
         }
     }
 
-    best.map(|c| MatchedReplay {
-        replay: c.replay.clone(),
-        anchor_delta_ms: c.anchor_delta_ms,
-        round_coverage: c.round_coverage,
+    best.map(|c| {
+        let alignment = compute_sync_alignment(c.replay, m, &c.round_coverage);
+        MatchedReplay {
+            replay: c.replay.clone(),
+            anchor_delta_ms: c.anchor_delta_ms,
+            round_coverage: c.round_coverage,
+            alignment,
+        }
     })
+}
+
+fn compute_sync_alignment(
+    replay: &LocalReplay,
+    m: &Match,
+    round_coverage: &[RoundReplayCoverage],
+) -> SyncAlignmentInfo {
+    let effective_duration_ms = replay.effective_duration_ms();
+    let sidecar_duration_ms = secs_to_ms_clamped(replay.duration_s) as u64;
+    let container_duration_ms = replay.container_duration_ms;
+    let duration_delta_ms = container_duration_ms.map(|c| {
+        (i128::from(c) - i128::from(sidecar_duration_ms))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    });
+
+    let mut round_anchor_discrepancy_ms: Option<u64> = None;
+    if !replay.solo_shuffle_timeline.is_empty() {
+        for cov in round_coverage {
+            let RoundReplayCoverage::Covered { round_base_ms } = *cov else {
+                continue;
+            };
+            let nearest = replay
+                .solo_shuffle_timeline
+                .iter()
+                .map(|seg| round_base_ms.abs_diff(secs_to_ms_clamped(seg.timestamp_s)))
+                .filter(|&d| d <= 30_000)
+                .min();
+            if let Some(d) = nearest {
+                round_anchor_discrepancy_ms =
+                    Some(round_anchor_discrepancy_ms.map_or(d, |cur| cur.max(d)));
+            }
+        }
+    }
+
+    let mut death_deltas: Vec<i64> = Vec::new();
+    if !replay.deaths.is_empty() {
+        for (r, cov) in m.rounds.iter().zip(round_coverage) {
+            let RoundReplayCoverage::Covered { round_base_ms } = *cov else {
+                continue;
+            };
+            let Some(death) = &r.death else {
+                continue;
+            };
+            let log_death_ms = round_base_ms.saturating_add(i64::from(death.at_ms));
+            let best_pair = replay
+                .deaths
+                .iter()
+                .filter_map(|d| {
+                    let sidecar_ms = secs_to_ms_clamped(d.timestamp_s);
+                    let signed_delta = sidecar_ms.saturating_sub(log_death_ms);
+                    let abs_diff = signed_delta.unsigned_abs();
+                    if abs_diff > 15_000 {
+                        return None;
+                    }
+                    let friendly_rank = match d.friendly {
+                        Some(true) => 0u8,
+                        None => 1,
+                        Some(false) => 2,
+                    };
+                    let spec_rank = if r.own.id > 0 && d.spec_id == Some(r.own.id) {
+                        0u8
+                    } else if d.spec_id.is_none() {
+                        1
+                    } else {
+                        2
+                    };
+                    Some(((friendly_rank, spec_rank, abs_diff), signed_delta))
+                })
+                .min_by_key(|(rank, _)| *rank);
+            if let Some((_, delta)) = best_pair {
+                death_deltas.push(delta);
+            }
+        }
+    }
+
+    let death_anchor_delta_ms = if death_deltas.is_empty() {
+        None
+    } else {
+        death_deltas.sort_unstable();
+        let mid = death_deltas.len() / 2;
+        let median = if death_deltas.len() % 2 == 1 {
+            death_deltas[mid]
+        } else {
+            let a = i128::from(death_deltas[mid - 1]);
+            let b = i128::from(death_deltas[mid]);
+            ((a + b) / 2) as i64
+        };
+        Some(median)
+    };
+
+    let warning =
+        if container_duration_ms.is_some_and(|c| c.saturating_add(3_000) < sidecar_duration_ms) {
+            Some(SyncWarning::RecordingTruncated)
+        } else if round_anchor_discrepancy_ms.is_some_and(|d| d > 5_000)
+            || death_anchor_delta_ms.is_some_and(|d| d.unsigned_abs() > 5_000)
+        {
+            Some(SyncWarning::TimelineSkewDetected)
+        } else if duration_delta_ms.is_some_and(|d| d > 1_000) {
+            Some(SyncWarning::KeyframePreRollLikely)
+        } else {
+            None
+        };
+
+    SyncAlignmentInfo {
+        effective_duration_ms,
+        sidecar_duration_ms,
+        container_duration_ms,
+        duration_delta_ms,
+        round_anchor_discrepancy_ms,
+        death_anchor_delta_ms,
+        warning,
+    }
 }
 
 fn expected_match_duration_s(
@@ -648,6 +1066,103 @@ fn expected_match_duration_s(
     f64::from(m.duration_ms) / 1_000.0
 }
 
+/// Resolve a complete `MomentVideoRef` (status, exact moment video ms, watch start, actual
+/// applied lead-in, and loop end) for one Mistake or inspected second against a matched Local Replay.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_moment_video(
+    replay: &LocalReplay,
+    coverage: RoundReplayCoverage,
+    at_ms: u32,
+    sync_offset_ms: i32,
+    lead_in_secs: u8,
+    apply_lead_in: bool,
+    time_kind: MistakeTimeKind,
+    post_roll_secs: u8,
+) -> MomentVideoRef {
+    let effective_duration_ms = replay.effective_duration_ms();
+    let (effective_at_ms, effective_apply_lead_in) = match time_kind {
+        MistakeTimeKind::RoundSpan => (0u32, false),
+        MistakeTimeKind::PointInTime
+        | MistakeTimeKind::DeathWindow
+        | MistakeTimeKind::WindowEnd => (at_ms, apply_lead_in),
+    };
+
+    let RoundReplayCoverage::Covered { round_base_ms } = coverage else {
+        let reason = match coverage {
+            RoundReplayCoverage::OutsideRecording(r) => r,
+            RoundReplayCoverage::Covered { .. } => unreachable!(),
+        };
+        return MomentVideoRef {
+            status: MomentVideoStatus::RoundOutside(reason),
+            time_kind,
+            round_at_ms: effective_at_ms,
+            exact_video_ms: None,
+            watch_start_ms: 0,
+            applied_lead_in_ms: 0,
+            loop_end_ms: 0,
+            effective_duration_ms,
+        };
+    };
+
+    let effective_lead_in_secs = if !effective_apply_lead_in {
+        0
+    } else if time_kind == MistakeTimeKind::DeathWindow {
+        lead_in_secs.clamp(5, 10)
+    } else {
+        lead_in_secs.min(10)
+    };
+    let lead_in_ms = i64::from(effective_lead_in_secs) * 1_000;
+    let post_roll_ms = u64::from(post_roll_secs) * 1_000;
+    let effective_dur_i64 = effective_duration_i64(replay);
+
+    let raw_exact_ms = round_base_ms
+        .saturating_add(i64::from(effective_at_ms))
+        .saturating_add(i64::from(sync_offset_ms));
+
+    let status = if raw_exact_ms < -2_000 {
+        MomentVideoStatus::BeforeRecordingStart {
+            shortfall_ms: raw_exact_ms.unsigned_abs(),
+        }
+    } else if raw_exact_ms < 0 {
+        MomentVideoStatus::ClampedToStart {
+            shortfall_ms: raw_exact_ms.unsigned_abs(),
+        }
+    } else if raw_exact_ms > effective_dur_i64.saturating_add(1_000) {
+        MomentVideoStatus::AfterRecordingEnd {
+            overshoot_ms: raw_exact_ms.saturating_sub(effective_dur_i64) as u64,
+        }
+    } else {
+        MomentVideoStatus::InRecording
+    };
+
+    let exact_clamped = raw_exact_ms.clamp(0, effective_dur_i64) as u64;
+    let watch_start_ms = (exact_clamped as i64).saturating_sub(lead_in_ms).max(0) as u64;
+    let applied_lead_in_ms = exact_clamped.saturating_sub(watch_start_ms) as u32;
+    let loop_end_ms = exact_clamped
+        .saturating_add(post_roll_ms)
+        .min(effective_duration_ms);
+
+    let exact_video_ms = match status {
+        MomentVideoStatus::InRecording | MomentVideoStatus::ClampedToStart { .. } => {
+            Some(exact_clamped)
+        }
+        MomentVideoStatus::BeforeRecordingStart { .. }
+        | MomentVideoStatus::AfterRecordingEnd { .. }
+        | MomentVideoStatus::RoundOutside(_) => None,
+    };
+
+    MomentVideoRef {
+        status,
+        time_kind,
+        round_at_ms: effective_at_ms,
+        exact_video_ms,
+        watch_start_ms,
+        applied_lead_in_ms,
+        loop_end_ms,
+        effective_duration_ms,
+    }
+}
+
 /// Forward seek: map a combat-log round moment (`at_ms`) into video playback milliseconds.
 ///
 /// `round_base_ms` must be passed signed; only the final seek target is clamped to `[0, max_video_ms]`.
@@ -684,6 +1199,10 @@ pub fn inverse_map_video_ms(
     video_pos_ms: i64,
     sync_offset_ms: i32,
 ) -> Option<(usize, u32)> {
+    let eff_dur_ms = effective_duration_i64(replay);
+    if eff_dur_ms > 0 && video_pos_ms > eff_dur_ms.saturating_add(ROUND_TAIL_MS) {
+        return None;
+    }
     let adjusted_ms = video_pos_ms.saturating_sub(i64::from(sync_offset_ms));
     let mut best: Option<(i64, usize, u32)> = None;
 

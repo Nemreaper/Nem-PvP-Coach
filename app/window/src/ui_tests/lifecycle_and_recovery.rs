@@ -112,8 +112,9 @@ fn auto_updater_ui_states_and_verbatim_microcopy() {
     let idle = frame(&mut app, &ctx, size);
     assert!(!idle.contains("Update v"), "{idle}");
 
-    // Settings footer: Check for updates, Checking for updates…, Up to date.
+    // Settings Saved Data sub-tab: Check for updates, Checking for updates…, Up to date.
     app.page = Page::Settings;
+    app.settings_tab = crate::app::SettingsTab::Data;
     frame(&mut app, &ctx, size);
     let s_idle = frame(&mut app, &ctx, size);
     assert!(s_idle.contains("Check for updates"), "{s_idle}");

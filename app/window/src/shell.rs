@@ -24,6 +24,9 @@ const TABS: [(Page, &str); 4] = [
 
 impl App {
     pub(crate) fn keyboard(&mut self, ctx: &egui::Context) {
+        // G12: Suppress all Review/Matches hotkeys (`V`, `Space`, `L`, `[`, `]`, arrows) while
+        // any egui popup or popover (such as the `Sync ▾` popover) is open; popovers therefore
+        // provide inline controls instead of promising `Space` while open.
         if egui::Popup::is_any_open(ctx) {
             return;
         }
@@ -96,10 +99,10 @@ impl App {
                 }
                 let rounds = self.current().map_or(1, |m| m.rounds.len());
                 if !any_focus && key(Key::ArrowLeft) && self.round > 0 {
-                    self.set_round(self.round - 1);
+                    self.set_round_manual(self.round - 1);
                 }
                 if !any_focus && key(Key::ArrowRight) && self.round + 1 < rounds {
-                    self.set_round(self.round + 1);
+                    self.set_round_manual(self.round + 1);
                 }
                 let prev_moment = !any_focus && key(Key::OpenBracket);
                 let next_moment = !any_focus && key(Key::CloseBracket);
@@ -143,7 +146,11 @@ impl App {
                 }
                 if !any_focus && key(Key::V) {
                     let now = ctx.input(|i| i.time);
-                    self.launch_or_seek_replay(true, false, now);
+                    self.watch_active_moment(now);
+                }
+                if !any_focus && key(Key::L) && self.replays.is_mpv_connected() {
+                    let now = ctx.input(|i| i.time);
+                    self.toggle_replay_loop(now);
                 }
                 if !any_focus && key(Key::Space) && self.replays.is_mpv_connected() {
                     self.toggle_replay_pause();

@@ -2536,8 +2536,9 @@ fn t07_review_sync_deaths_tab_settings_grid_legacy_target_and_boundaries() {
     assert!(txt_deaths.contains("You did not die in this round."));
     assert!(!txt_deaths.contains("Ice Barrier was estimated ready"));
 
-    // 4. Settings at 1440x2400 exposes all 7 groups, 29 labels (incl. P3 renames), and 12 SYNTHETIC badges
+    // 4. Settings -> Coaching Rules sub-tab exposes all 7 groups, 29 labels (incl. P3 renames), and 12 SYNTHETIC badges
     app.page = Page::Settings;
+    app.settings_tab = crate::app::SettingsTab::Rules;
     let _ = frame(&mut app, &ctx, egui::vec2(1440.0, 2400.0));
     let txt_settings = frame(&mut app, &ctx, egui::vec2(1440.0, 2400.0));
     for g in RuleGroup::ALL {

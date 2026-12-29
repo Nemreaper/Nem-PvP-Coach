@@ -62,6 +62,7 @@ pub struct Args {
     pub trend_tab: Option<String>,
     pub window: Option<String>,
     pub lobby: bool,
+    pub open_sync: bool,
 }
 
 fn parse_args() -> Args {
@@ -95,6 +96,7 @@ where
             "--trend-tab" => a.trend_tab = Some(v()),
             "--window" => a.window = Some(v()),
             "--lobby" => a.lobby = true,
+            "--open-sync" => a.open_sync = true,
             "--size" => {
                 let s = v();
                 if let Some((w, h)) = s.split_once('x') {

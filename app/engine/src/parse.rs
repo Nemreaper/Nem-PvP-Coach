@@ -500,12 +500,22 @@ pub(crate) fn stamp(date: &str) -> Option<i64> {
         .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?;
     let ts_ms = secs.checked_mul(1_000)?.checked_add(i64::from(ms))?;
     let rest = date.get(i..)?;
-    let offset = if rest.is_empty() {
+    let offset_ms = if rest.is_empty() {
         0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.contains('.') {
+        match rest.parse::<f64>() {
+            Ok(hours) => {
+                if !hours.is_finite() || hours.abs() > 14.0 {
+                    return None;
+                }
+                (hours * 3_600_000.0).round() as i64
+            }
+            Err(_) => 0,
+        }
     } else {
-        rest.parse::<i64>().unwrap_or(0)
+        let offset = rest.parse::<i64>().unwrap_or(0);
+        offset.checked_mul(3_600_000)?
     };
-    let offset_ms = offset.checked_mul(3_600_000)?;
     ts_ms.checked_sub(offset_ms)
 }
 
@@ -1583,6 +1593,33 @@ mod tests {
         }
         // Strict 4-digit year check: reject 2-digit years rather than parsing as 0026 AD.
         assert_eq!(stamp("12/1/26 01:00:00.000-8"), None);
+    }
+
+    #[test]
+    fn gv10_fractional_utc_offsets_bounds_and_garbage_fallback() {
+        let base_utc = stamp("12/14/2026 16:19:45.676+0").expect("utc+0");
+        let plus_5 = stamp("12/14/2026 16:19:45.676+5").expect("utc+5");
+        let plus_5_5 = stamp("12/14/2026 16:19:45.676+5.5").expect("utc+5.5");
+        let minus_3_5 = stamp("12/14/2026 16:19:45.676-3.5").expect("utc-3.5");
+        let plus_9_5 = stamp("12/14/2026 16:19:45.676+9.5").expect("utc+9.5");
+        let plus_14_0 = stamp("12/14/2026 16:19:45.676+14.0").expect("utc+14.0");
+        let minus_14_0 = stamp("12/14/2026 16:19:45.676-14.0").expect("utc-14.0");
+
+        // +5.5 is 30 minutes ahead of +5, so its UTC epoch ms is 1_800_000 ms earlier.
+        assert_eq!(plus_5 - plus_5_5, 1_800_000);
+        assert_eq!(base_utc - plus_5_5, 19_800_000);
+        assert_eq!(minus_3_5 - base_utc, 12_600_000);
+        assert_eq!(base_utc - plus_9_5, 34_200_000);
+        assert_eq!(base_utc - plus_14_0, 50_400_000);
+        assert_eq!(minus_14_0 - base_utc, 50_400_000);
+
+        // Out-of-range fractional UTC offsets (> ±14.0 h) are rejected.
+        assert_eq!(stamp("12/14/2026 16:19:45.676+15.5"), None);
+        assert_eq!(stamp("12/14/2026 16:19:45.676-15.5"), None);
+        assert_eq!(stamp("12/14/2026 16:19:45.676+14.25"), None);
+
+        // Existing 0-offset fallback for non-numeric trailing suffixes is preserved.
+        assert_eq!(stamp("12/14/2026 16:19:45.676garbage"), Some(base_utc));
     }
 
     #[test]

@@ -2,6 +2,18 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.3.0] - 2026-12-29
+
+### Exact Mistake-to-Video Sync
+- Added an ISO BMFF `mvhd` duration probe and unified `MomentVideoRef` active-moment sync math so combat-log events and mistakes map accurately to WarcraftRecorder video timestamps.
+- Upgraded the `mpv` IPC bridge with readiness gating, auto-play, mistake loop (`L`), playback speed controls (`0.5x`, `0.75x`, `1x`), and bidirectional playhead sync, plus float seek precision for VLC.
+- Added explicit one-click `Gate is here` and `Mistake is here` calibration controls to dial in per-replay timing offsets directly from Review.
+
+### Integrated Verdict Dock & Layout Revamp
+- Replaced the separate 34 px Replay Strip with an Integrated Verdict Dock in Review, featuring clickable per-card `▶` Watch chips and a compact elevated `Video Sync` popover.
+- Upgraded the Match Timeline with a collision-safe `VID` playhead pill, an inline track legend, and moments overflow arrows.
+- Promoted **Local Replays** to its own Settings sub-tab, added clickable Solo Shuffle replay coverage badges and round cues in Matches, and tightened the Trends layout with replay badges.
+
 ## [1.2.2] - 2026-12-29
 
 ### Release & Cross-Platform Portability

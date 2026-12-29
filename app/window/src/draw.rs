@@ -144,8 +144,14 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// A card that fills a given rect exactly.
-pub fn card_in(ui: &mut Ui, rect: Rect, accent: bool, add: impl FnOnce(&mut Ui)) {
+/// A card that fills a given rect with explicit `(x, y)` inner padding.
+pub fn card_in_padded(
+    ui: &mut Ui,
+    rect: Rect,
+    accent: bool,
+    pad: egui::Vec2,
+    add: impl FnOnce(&mut Ui),
+) {
     let p = ui.painter();
     p.rect_filled(rect, 8.0, SURFACE);
     p.rect_stroke(rect, 8.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
@@ -156,7 +162,7 @@ pub fn card_in(ui: &mut Ui, rect: Rect, accent: bool, add: impl FnOnce(&mut Ui))
             Stroke::new(2.0, ORANGE),
         );
     }
-    at(ui, rect.shrink2(vec2(16.0, 12.0)), add);
+    at(ui, rect.shrink2(pad), add);
 }
 
 /// Lay out inside a fixed rect, clipped to it.

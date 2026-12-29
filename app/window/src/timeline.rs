@@ -281,6 +281,10 @@ fn activate_key_moment_with_identity(
     mistakes: &[Mistake],
     now: f64,
 ) {
+    let mut selected_time_kind = match &moment.kind {
+        KeyMomentKind::Death => engine::local_replays::MistakeTimeKind::DeathWindow,
+        _ => engine::local_replays::MistakeTimeKind::PointInTime,
+    };
     if let KeyMomentKind::Mistake { rule, text, .. } = &moment.kind
         && let Some(m) = mistakes.iter().find(|m| {
             m.at_ms == moment.at_ms
@@ -288,6 +292,7 @@ fn activate_key_moment_with_identity(
                 && m.text == *text
         })
     {
+        selected_time_kind = m.time_kind();
         app.pick_finding(ri, m, now);
     } else {
         app.set_focus(ri, moment.at_ms, now);
@@ -296,13 +301,18 @@ fn activate_key_moment_with_identity(
         f.moment_identity = Some(identity);
     }
     app.ensure_timeline_visible(&r.id, r.duration_ms, moment.at_ms);
-    if app.replays.is_mpv_connected() {
-        let apply_lead_in = matches!(
-            moment.kind,
-            KeyMomentKind::Mistake { .. } | KeyMomentKind::Death
-        );
-        app.launch_or_seek_replay_at(moment.at_ms, apply_lead_in, false, now);
-    }
+    let apply_lead_in = matches!(
+        moment.kind,
+        KeyMomentKind::Mistake { .. } | KeyMomentKind::Death
+    );
+    app.inspect_replay_at(
+        moment.at_ms,
+        selected_time_kind,
+        apply_lead_in,
+        true,
+        false,
+        now,
+    );
 }
 
 /// Step backward (`delta < 0`, `[`) or forward (`delta > 0`, `]`) through
@@ -741,6 +751,56 @@ fn apply_timeline_zoom(
         .min(max_start);
 }
 
+/// Compute a collision-safe ruler rect for the live cyan `VID MM:SS` playhead pill
+/// so it never overlaps the orange inspection playhead pill (`r_tag`) when both are visible.
+fn resolve_video_pill_rect(
+    vx: f32,
+    vid_size: egui::Vec2,
+    ruler_center_y: f32,
+    left: f32,
+    right_limit: f32,
+    inspect_tag: Option<Rect>,
+) -> Rect {
+    let min_cx = left + vid_size.x * 0.5;
+    let max_cx = (right_limit - vid_size.x * 0.5).max(min_cx);
+    let ideal_cx = vx.clamp(min_cx, max_cx);
+    let ideal = Rect::from_center_size(pos2(ideal_cx, ruler_center_y), vid_size);
+
+    let Some(orange) = inspect_tag else {
+        return ideal;
+    };
+    const GAP: f32 = 4.0;
+    if ideal.right() + GAP <= orange.left() || ideal.left() >= orange.right() + GAP {
+        return ideal;
+    }
+
+    let right_cx = orange.right() + GAP + vid_size.x * 0.5;
+    let left_cx = orange.left() - GAP - vid_size.x * 0.5;
+    let right_fits = right_cx <= max_cx + 0.5;
+    let left_fits = left_cx >= min_cx - 0.5;
+
+    let chosen_cx = if vx >= orange.center().x {
+        if right_fits {
+            right_cx.min(max_cx)
+        } else if left_fits {
+            left_cx.max(min_cx)
+        } else if (right_limit - orange.right()) >= (orange.left() - left) {
+            max_cx
+        } else {
+            min_cx
+        }
+    } else if left_fits {
+        left_cx.max(min_cx)
+    } else if right_fits {
+        right_cx.min(max_cx)
+    } else if (orange.left() - left) >= (right_limit - orange.right()) {
+        min_cx
+    } else {
+        max_cx
+    };
+    Rect::from_center_size(pos2(chosen_cx, ruler_center_y), vid_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     app: &mut App,
@@ -762,29 +822,23 @@ pub fn show(
     let mut visible_span_ms = pan_end_ms.saturating_sub(pan_start_ms).max(1);
     let moments = timeline_step_moments(r, engine_mistakes, extra_pins);
     let has_chips = !moments.is_empty();
+    let live_connected = app
+        .replays
+        .live_video_state()
+        .is_some_and(|live| live.connected);
 
-    // Header row: title + compact zoom & expand/collapse controls.
+    // Header row: title + compact inline track legend + quiet `?` tooltip + zoom/expand controls.
     let head_rect = Rect::from_min_size(area.min, vec2(area.width(), HEAD_H));
     let head_y = head_rect.center().y;
     let title = p.text(
         pos2(area.left(), head_y),
         Align2::LEFT_CENTER,
         format!("ROUND {} TIMELINE", ri + 1),
-        semi(13.0),
+        semi(12.5),
         INK,
     );
 
-    if area.width() > 820.0 {
-        p.text(
-            pos2(title.right() + 12.0, head_y),
-            Align2::LEFT_CENTER,
-            "DRAG RULER TO SCRUB · DRAG LANES TO PAN · CTRL+WHEEL ZOOM",
-            body(11.0),
-            MUTED,
-        );
-    }
-
-    // Right-aligned compact controls (`-`, zoom readout, `+`, optional `Reset`, `Expand`/`Collapse`).
+    // Right-aligned compact controls (`?`, `-`, zoom readout, `+`, `Expand`/`Collapse`).
     let mut ctrl_right = area.right();
     let btn_h = 20.0;
     let btn_y = head_y - btn_h / 2.0;
@@ -957,6 +1011,54 @@ pub fn show(
         visible_span_ms = pan_end_ms.saturating_sub(pan_start_ms).max(1);
     }
 
+    // Quiet `?` hover tooltip with interaction hints (replaces all-caps header text).
+    let help_w = 18.0;
+    let help_r = Rect::from_min_size(
+        pos2(minus_r.left() - 6.0 - help_w, head_y - help_w / 2.0),
+        vec2(help_w, help_w),
+    );
+    let help_resp = ui
+        .interact(help_r, ui.scope_id().with("tl_help_tip"), Sense::hover())
+        .on_hover_text(
+            "Drag ruler to scrub · Click lanes to jump · Drag lanes to pan when zoomed · Ctrl+Wheel to zoom · [ / ] to step moments",
+        );
+    p.circle_filled(
+        help_r.center(),
+        8.5,
+        if help_resp.hovered() { SURFACE2 } else { WELL },
+    );
+    p.circle_stroke(help_r.center(), 8.5, Stroke::new(1.0, BORDER));
+    p.text(
+        help_r.center(),
+        Align2::CENTER_CENTER,
+        "?",
+        semi(10.5),
+        if help_resp.hovered() { INK } else { MUTED },
+    );
+
+    // Compact inline track color legend (`Offense`, `Defense/Kick`, `CC/DR`, `Unused`, + `Video` when live).
+    let mut legend_x = title.right() + 12.0;
+    let legend_limit = help_r.left() - 8.0;
+    let mut legend_items: Vec<(&str, Color32)> = vec![
+        ("Offense", LOSS),
+        ("Defense/Kick", WIN),
+        ("CC/DR", CC_OWNER_COLOR),
+        ("Unused", GOLD),
+    ];
+    if live_connected {
+        legend_items.push(("Video", INFO));
+    }
+    for (label, dot_col) in legend_items {
+        let g = p.layout_no_wrap(label.into(), body(10.5), INK2);
+        let item_w = 6.0 + 4.0 + g.size().x;
+        if legend_x + item_w > legend_limit {
+            break;
+        }
+        p.circle_filled(pos2(legend_x + 3.0, head_y), 3.0, dot_col);
+        p.galley(pos2(legend_x + 10.0, head_y - g.size().y * 0.5), g, INK2);
+        legend_x += item_w + 10.0;
+    }
+
     let well_bottom = if has_chips {
         (area.bottom() - CHIP_ROW_H - CHIP_ROW_GAP).max(area.top() + HEAD_H + RULER_H + 64.0)
     } else {
@@ -1070,7 +1172,8 @@ pub fn show(
         .unwrap_or(600);
     let step_ms = step_s * 1000;
 
-    // Playhead tag bounds so overlapping ticks hide cleanly.
+    // Playhead tag bounds + live video pill bounds so overlapping ruler ticks hide cleanly
+    // and `VID MM:SS` never overlaps the orange inspection pill.
     let head_visible = moment >= pan_start_ms && moment <= pan_end_ms;
     let head = x(moment);
     let tag = mistakes
@@ -1086,6 +1189,43 @@ pub fn show(
     let r_tag = Rect::from_center_size(pos2(tag_cx, well.top() + RULER_H / 2.0), tag_size);
     let tag_guard = r_tag.expand2(vec2(8.0, 2.0));
 
+    let live_video_info = app.replays.live_video_state().and_then(|live| {
+        if !live.connected {
+            return None;
+        }
+        let (mapped_ri, mapped_at_ms) = live.mapped_round?;
+        Some((
+            live.video_path.clone(),
+            mapped_ri,
+            mapped_at_ms,
+            live.pos_ms,
+            live.paused,
+        ))
+    });
+    let vid_pill: Option<(f32, Rect, std::sync::Arc<egui::Galley>, u64)> = live_video_info
+        .as_ref()
+        .and_then(|(_, mapped_ri, mapped_at_ms, video_pos_ms, _)| {
+            if *mapped_ri != ri || *mapped_at_ms < pan_start_ms || *mapped_at_ms > pan_end_ms {
+                return None;
+            }
+            let vx = x(*mapped_at_ms);
+            let vid_text = format!("VID {}", crate::replay_bridge::format_mm_ss(*video_pos_ms));
+            let vid_g = p.layout_no_wrap(vid_text, monob(10.5), INFO);
+            let vid_size = vid_g.size() + vec2(10.0, 4.0);
+            let vid_r = resolve_video_pill_rect(
+                vx,
+                vid_size,
+                well.top() + RULER_H / 2.0,
+                left,
+                right + 8.0,
+                head_visible.then_some(r_tag),
+            );
+            Some((vx, vid_r, vid_g, *video_pos_ms))
+        });
+    let vid_guard = vid_pill
+        .as_ref()
+        .map(|(_, r, _, _)| r.expand2(vec2(6.0, 2.0)));
+
     let first_tick_ms = if pan_start_ms == 0 {
         0
     } else {
@@ -1099,7 +1239,9 @@ pub fn show(
             let tick_w = p.layout_no_wrap(lbl.clone(), mono(11.0), MUTED).size().x;
             let tick_r =
                 Rect::from_center_size(pos2(px, well.top() + RULER_H / 2.0), vec2(tick_w, RULER_H));
-            if !head_visible || !tick_r.intersects(tag_guard) {
+            let blocked_by_head = head_visible && tick_r.intersects(tag_guard);
+            let blocked_by_vid = vid_guard.is_some_and(|vg| tick_r.intersects(vg));
+            if !blocked_by_head && !blocked_by_vid {
                 p.text(
                     pos2(px, well.top() + RULER_H / 2.0),
                     Align2::CENTER_CENTER,
@@ -1114,7 +1256,9 @@ pub fn show(
     let end_lbl = clock(pan_end_ms);
     let end_w = p.layout_no_wrap(end_lbl.clone(), mono(11.0), INK2).size().x;
     let end_r = Rect::from_min_size(pos2(right + 8.0 - end_w, well.top()), vec2(end_w, RULER_H));
-    if !head_visible || !end_r.intersects(tag_guard) {
+    let end_blocked = (head_visible && end_r.intersects(tag_guard))
+        || vid_guard.is_some_and(|vg| end_r.intersects(vg));
+    if !end_blocked {
         p.text(
             pos2(right + 8.0, well.top() + RULER_H / 2.0),
             Align2::RIGHT_CENTER,
@@ -1482,27 +1626,10 @@ pub fn show(
     }
 
     // Secondary live video playhead indicator (cyan/teal, distinct from orange inspection head)
-    // plus optional round auto-follow strictly on observed covered-round transitions (F5).
-    let live_connected = app
-        .replays
-        .live_video_state()
-        .is_some_and(|live| live.connected);
+    // plus optional round auto-follow strictly on observed covered-round transitions (F5, R3).
     if !live_connected {
         app.last_observed_video_round = None;
     }
-    let live_video_info = app.replays.live_video_state().and_then(|live| {
-        if !live.connected {
-            return None;
-        }
-        let (mapped_ri, mapped_at_ms) = live.mapped_round?;
-        Some((
-            live.video_path.clone(),
-            mapped_ri,
-            mapped_at_ms,
-            live.pos_ms,
-            live.paused,
-        ))
-    });
     if let Some((ref video_path, mapped_ri, mapped_at_ms, video_pos_ms, paused)) = live_video_info {
         let prev_observed = app.last_observed_video_round.clone();
         // F5: Always record the observed covered (video, round) on every live update.
@@ -1535,7 +1662,25 @@ pub fn show(
         }
     }
 
-    // Playhead callout pill inside ruler band.
+    // Playhead callout pills inside ruler band: orange inspection pill + collision-safe cyan `VID MM:SS`.
+    if let Some((vx, vid_r, vid_g, vid_pos_ms)) = vid_pill {
+        // Subtle connector if collision avoidance shifted `VID MM:SS` off the vertical playhead line.
+        if (vid_r.center().x - vx).abs() > 3.0 {
+            p.line_segment(
+                [pos2(vx, line_y), pos2(vid_r.center().x, vid_r.bottom())],
+                Stroke::new(1.0, INFO.gamma_multiply(0.65)),
+            );
+        }
+        p.rect_filled(vid_r, 3.0, WELL);
+        p.rect_filled(vid_r, 3.0, INFO.gamma_multiply(0.16));
+        p.rect_stroke(vid_r, 3.0, Stroke::new(1.0, INFO), StrokeKind::Inside);
+        p.galley(vid_r.center() - vid_g.size() / 2.0, vid_g, INFO);
+        ui.interact(vid_r, ui.scope_id().with("tl_vid_pill"), Sense::hover())
+            .on_hover_text(format!(
+                "Live video playback at {}",
+                crate::replay_bridge::format_mm_ss(vid_pos_ms)
+            ));
+    }
     if head_visible {
         p.rect_filled(r_tag, 3.0, ORANGE_BG);
         p.rect_stroke(r_tag, 3.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
@@ -1544,19 +1689,31 @@ pub fn show(
     p.add(Shape::Noop);
 
     if let Some((at, pick)) = picked {
+        let mut time_kind = engine::local_replays::MistakeTimeKind::PointInTime;
+        let mut loop_eligible = false;
         if let Some(ref pick_key) = pick
             && let Some(m) = mistakes.iter().find(|m| m.key() == *pick_key)
         {
+            time_kind = m.time_kind();
+            loop_eligible = true;
             app.pick_finding(ri, m, now);
         } else {
+            if picked_apply_lead_in {
+                loop_eligible = true;
+            }
             app.set_focus(ri, at, now);
             if let Some(f) = &mut app.focus {
                 f.pick = pick;
             }
         }
-        if app.replays.is_mpv_connected() {
-            app.launch_or_seek_replay_at(at, picked_apply_lead_in, picked_from_ruler_drag, now);
-        }
+        app.inspect_replay_at(
+            at,
+            time_kind,
+            picked_apply_lead_in,
+            loop_eligible,
+            picked_from_ruler_drag,
+            now,
+        );
     } else if ruler_drag_stopped && app.replays.is_mpv_connected() {
         let flush_at = app
             .focus
@@ -1564,10 +1721,17 @@ pub fn show(
             .filter(|f| f.round == ri)
             .map(|f| f.at_ms)
             .unwrap_or(moment);
-        app.launch_or_seek_replay_at(flush_at, false, false, now);
+        app.inspect_replay_at(
+            flush_at,
+            engine::local_replays::MistakeTimeKind::PointInTime,
+            false,
+            false,
+            false,
+            now,
+        );
     }
 
-    // Clickable Key Moment chip strip beneath the 4-track well (MT-N4, MT-N5, MT-F11).
+    // Clickable Key Moment chip strip beneath the 4-track well (MT-N4, MT-N5, MT-F11, Ticket 05).
     if has_chips {
         let chip_rect =
             Rect::from_min_max(pos2(area.left(), well.bottom() + CHIP_ROW_GAP), area.max);
@@ -1576,65 +1740,220 @@ pub fn show(
         let cur_moment_id = focus_for_round.and_then(|f| f.moment_identity.clone());
         let cur_identity = focus_for_round.and_then(|f| f.pick_identity.clone());
         let mut clicked_moment: Option<(KeyMoment, MomentIdentity)> = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(chip_rect), |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt(("tl_moment_chips", &r.id))
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(
-                            egui::RichText::new("MOMENTS [ / ]")
-                                .font(semi(10.5))
-                                .color(MUTED),
-                        );
-                        for (km, km_id) in moments.iter().zip(identities.iter()) {
-                            let accent = match &km.kind {
-                                KeyMomentKind::GoodTrade => WIN,
-                                KeyMomentKind::Mistake { cat, .. } => cat.color(),
-                                KeyMomentKind::HealerCc => CC_HEALER_COLOR,
-                                KeyMomentKind::Death => LOSS,
-                                KeyMomentKind::OverlayPin => GOLD,
-                            };
-                            let is_active = if let Some(ref active_mid) = cur_moment_id {
-                                active_mid == km_id
-                            } else {
-                                match (&km.kind, cur_identity.as_ref()) {
-                                    (
-                                        KeyMomentKind::Mistake { rule, text, .. },
-                                        Some((id_at, id_rule, id_text)),
-                                    ) => km.at_ms == *id_at && rule == id_rule && text == id_text,
-                                    (KeyMomentKind::Mistake { .. }, None) => km.at_ms == moment,
-                                    (_, None) => km.at_ms == moment,
-                                    _ => false,
-                                }
-                            };
-                            let chip_text = format!("{} · {}", clock(km.at_ms), km.label);
-                            let fill = if is_active {
-                                accent.gamma_multiply(0.24)
-                            } else {
-                                SURFACE2
-                            };
-                            let stroke_col = if is_active { accent } else { BORDER };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(chip_text)
-                                    .font(semi(11.0))
-                                    .color(if is_active { INK } else { accent }),
-                            )
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0, stroke_col))
-                            .corner_radius(CornerRadius::same(10));
-                            let resp = ui
-                                .add_sized(vec2(0.0, 20.0), btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(&km.tooltip);
-                            if resp.clicked() {
-                                clicked_moment = Some((km.clone(), km_id.clone()));
-                            }
+
+        // Precompute active chip index so selection changes auto-scroll the active chip into view.
+        let active_idx: Option<usize> =
+            moments
+                .iter()
+                .zip(identities.iter())
+                .position(|(km, km_id)| {
+                    if let Some(ref active_mid) = cur_moment_id {
+                        active_mid == km_id
+                    } else {
+                        match (&km.kind, cur_identity.as_ref()) {
+                            (
+                                KeyMomentKind::Mistake { rule, text, .. },
+                                Some((id_at, id_rule, id_text)),
+                            ) => km.at_ms == *id_at && rule == id_rule && text == id_text,
+                            (KeyMomentKind::Mistake { .. }, None) => km.at_ms == moment,
+                            (_, None) => km.at_ms == moment,
+                            _ => false,
                         }
-                    });
+                    }
                 });
+
+        let active_mem_id = ui.make_persistent_id(("tl_moment_last_active", &r.id));
+        let prev_active: Option<usize> = ui.data(|d| d.get_temp::<usize>(active_mem_id));
+        let should_scroll_active = active_idx.is_some() && active_idx != prev_active;
+        if let Some(a) = active_idx {
+            ui.data_mut(|d| d.insert_temp(active_mem_id, a));
+        }
+
+        let lbl_g = p.layout_no_wrap("MOMENTS [ / ]".into(), semi(10.5), MUTED);
+        let lbl_w = lbl_g.size().x;
+        let lbl_y = chip_rect.center().y - lbl_g.size().y * 0.5;
+        p.galley(pos2(chip_rect.left(), lbl_y), lbl_g, MUTED);
+        let strip_left = chip_rect.left() + lbl_w + 8.0;
+
+        // Compute per-chip layout widths once so overflow detection and active-chip auto-scroll
+        // are exact on frame 1 (zero animation lag on `[` / `]` or card selection).
+        let scroll_mem_id = ui.make_persistent_id(("tl_moment_scroll_metrics", &r.id));
+        let (prev_content_w, prev_viewport_w, prev_offset_x): (f32, f32, f32) = ui
+            .data(|d| d.get_temp(scroll_mem_id))
+            .unwrap_or((0.0, 0.0, 0.0));
+        let chip_pad_x = ui.spacing().button_padding.x * 2.0 + 4.0;
+        let chip_widths: Vec<f32> = moments
+            .iter()
+            .map(|km| {
+                let txt = format!("{} · {}", clock(km.at_ms), km.label);
+                p.layout_no_wrap(txt, semi(11.0), INK).size().x + chip_pad_x
+            })
+            .collect();
+        let est_chips_w: f32 =
+            chip_widths.iter().sum::<f32>() + (moments.len().saturating_sub(1) as f32) * 6.0;
+        let raw_avail_w = (chip_rect.right() - strip_left).max(1.0);
+        let overflows = prev_content_w > prev_viewport_w + 2.0 || est_chips_w > raw_avail_w + 2.0;
+
+        let mut explicit_scroll_offset: Option<f32> = None;
+        let scroll_rect = if overflows && raw_avail_w >= 80.0 {
+            let arrow_w = 18.0;
+            let arrow_h = 20.0;
+            let ay = chip_rect.center().y - arrow_h * 0.5;
+            let left_r = Rect::from_min_size(pos2(strip_left, ay), vec2(arrow_w, arrow_h));
+            let right_r = Rect::from_min_size(
+                pos2(chip_rect.right() - arrow_w, ay),
+                vec2(arrow_w, arrow_h),
+            );
+            let vp_w = (right_r.left() - left_r.right() - 8.0).max(1.0);
+            let max_off = (prev_content_w.max(est_chips_w) - prev_viewport_w.max(vp_w)).max(0.0);
+            let can_left = prev_offset_x > 1.0;
+            let can_right = prev_offset_x + 1.0 < max_off;
+
+            let left_resp = ui
+                .interact(
+                    left_r,
+                    ui.scope_id().with("tl_moments_prev"),
+                    if can_left {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                )
+                .on_hover_text("Scroll moments left");
+            p.rect_filled(
+                left_r,
+                4.0,
+                if can_left && left_resp.hovered() {
+                    SURFACE2
+                } else {
+                    WELL
+                },
+            );
+            p.rect_stroke(left_r, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.text(
+                left_r.center(),
+                Align2::CENTER_CENTER,
+                "‹",
+                semi(13.0),
+                if can_left { INK } else { MUTED },
+            );
+            if can_left && left_resp.clicked() {
+                explicit_scroll_offset = Some((prev_offset_x - 160.0).max(0.0));
+            }
+
+            let right_resp = ui
+                .interact(
+                    right_r,
+                    ui.scope_id().with("tl_moments_next"),
+                    if can_right {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                )
+                .on_hover_text("Scroll moments right");
+            p.rect_filled(
+                right_r,
+                4.0,
+                if can_right && right_resp.hovered() {
+                    SURFACE2
+                } else {
+                    WELL
+                },
+            );
+            p.rect_stroke(right_r, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.text(
+                right_r.center(),
+                Align2::CENTER_CENTER,
+                "›",
+                semi(13.0),
+                if can_right { INK } else { MUTED },
+            );
+            if can_right && right_resp.clicked() {
+                explicit_scroll_offset = Some((prev_offset_x + 160.0).min(max_off));
+            }
+
+            Rect::from_min_max(
+                pos2(left_r.right() + 4.0, chip_rect.top()),
+                pos2(right_r.left() - 4.0, chip_rect.bottom()),
+            )
+        } else {
+            Rect::from_min_max(pos2(strip_left, chip_rect.top()), chip_rect.max)
+        };
+
+        if explicit_scroll_offset.is_none()
+            && should_scroll_active
+            && overflows
+            && let Some(a) = active_idx
+            && a < chip_widths.len()
+        {
+            let start_x: f32 = chip_widths[..a].iter().sum::<f32>() + (a as f32) * 6.0;
+            let center_x = start_x + chip_widths[a] * 0.5;
+            let vp_w = scroll_rect.width().max(1.0);
+            let max_off = (prev_content_w.max(est_chips_w) - vp_w).max(0.0);
+            explicit_scroll_offset = Some((center_x - vp_w * 0.5).clamp(0.0, max_off));
+        }
+
+        let mut next_metrics = (prev_content_w, prev_viewport_w, prev_offset_x);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
+            let mut sa = egui::ScrollArea::horizontal()
+                .id_salt(("tl_moment_chips", &r.id))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            if let Some(off) = explicit_scroll_offset {
+                sa = sa.horizontal_scroll_offset(off);
+            }
+            let out = sa.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (idx, (km, km_id)) in moments.iter().zip(identities.iter()).enumerate() {
+                        let accent = match &km.kind {
+                            KeyMomentKind::GoodTrade => WIN,
+                            KeyMomentKind::Mistake { cat, .. } => cat.color(),
+                            KeyMomentKind::HealerCc => CC_HEALER_COLOR,
+                            KeyMomentKind::Death => LOSS,
+                            KeyMomentKind::OverlayPin => GOLD,
+                        };
+                        let is_active = active_idx == Some(idx);
+                        let chip_text = format!("{} · {}", clock(km.at_ms), km.label);
+                        let fill = if is_active {
+                            accent.gamma_multiply(0.24)
+                        } else {
+                            SURFACE2
+                        };
+                        let stroke_col = if is_active { accent } else { BORDER };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(chip_text)
+                                .font(semi(11.0))
+                                .color(if is_active { INK } else { accent }),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke_col))
+                        .corner_radius(CornerRadius::same(10));
+                        let resp = ui
+                            .add_sized(vec2(0.0, 20.0), btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&km.tooltip);
+                        if is_active && should_scroll_active {
+                            ui.scroll_to_rect_animation(
+                                resp.rect,
+                                Some(egui::Align::Center),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                        if resp.clicked() {
+                            clicked_moment = Some((km.clone(), km_id.clone()));
+                        }
+                    }
+                });
+            });
+            next_metrics = (
+                out.content_size.x,
+                out.inner_rect.width(),
+                out.state.clamped_offset().x,
+            );
         });
+        ui.data_mut(|d| d.insert_temp(scroll_mem_id, next_metrics));
+
         if let Some((km, km_id)) = clicked_moment {
             activate_key_moment_with_identity(app, r, ri, &km, km_id, mistakes, now);
         }
@@ -2812,6 +3131,7 @@ mod tests {
                 paused: false,
                 connected: true,
                 mapped_round,
+                updated_at: std::time::Instant::now(),
             }));
         };
 
@@ -2868,6 +3188,191 @@ mod tests {
         assert!(
             app.recorded_ipc_commands_for_test().is_empty(),
             "auto-follow must never fire seek-back IPC commands"
+        );
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t05_video_pill_collision_avoidance_legend_ruler_clear_and_moments_overflow() {
+        // 1. Direct collision-avoidance unit proof (guard-mutation: removing overlap shift fails).
+        let inspect = Rect::from_center_size(pos2(300.0, 12.0), vec2(74.0, 16.0));
+        let vid_same =
+            resolve_video_pill_rect(302.0, vec2(62.0, 16.0), 12.0, 148.0, 760.0, Some(inspect));
+        assert!(
+            !vid_same.intersects(inspect),
+            "VID pill must shift clear of orange inspection pill: vid={vid_same:?} inspect={inspect:?}"
+        );
+        assert!(
+            vid_same.left() >= inspect.right() + 3.5,
+            "when video is slightly right of inspection pill, VID pill should shift right"
+        );
+        let inspect_right_edge = Rect::from_center_size(pos2(720.0, 12.0), vec2(74.0, 16.0));
+        let vid_near_edge = resolve_video_pill_rect(
+            725.0,
+            vec2(62.0, 16.0),
+            12.0,
+            148.0,
+            760.0,
+            Some(inspect_right_edge),
+        );
+        assert!(
+            !vid_near_edge.intersects(inspect_right_edge),
+            "near right edge, VID pill must shift left instead of overlapping inspection pill"
+        );
+        assert!(vid_near_edge.right() <= inspect_right_edge.left() - 3.5);
+        let vid_far =
+            resolve_video_pill_rect(520.0, vec2(62.0, 16.0), 12.0, 148.0, 760.0, Some(inspect));
+        assert!((vid_far.center().x - 520.0).abs() < 0.5);
+
+        // 2. Rendered Timeline check: inline legend replaces all-caps instruction banner,
+        // `VID MM:SS` renders non-overlapping with orange inspection pill, free ruler click sends
+        // `LoopAction::Clear` + `PlayMode::Preserve`, and overflowing `MOMENTS [ / ]` renders `‹`/`›`
+        // arrows + auto-scrolls on active moment change.
+        let dir = std::env::temp_dir().join(format!(
+            "nem_pvp_t05_timeline_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &cc,
+            crate::Args {
+                no_detect: true,
+                ..Default::default()
+            },
+            dir.clone(),
+            std::time::Instant::now(),
+        );
+        app.replay_loop_mistake = true;
+        let round = Round {
+            id: "t05-r1".into(),
+            duration_ms: 120_000,
+            bracket: Bracket::Shuffle,
+            ..Default::default()
+        };
+        let mut pins = Vec::new();
+        for idx in 0..14 {
+            pins.push(OverlayPin {
+                at_ms: (idx as u32 + 1) * 7_500,
+                label: format!("Long Moment Chip #{idx}"),
+                text: format!("Moment detail {idx}"),
+            });
+        }
+        let video_path = dir.join("match.mp4");
+        std::fs::write(&video_path, b"mp4").unwrap();
+        app.set_live_video_state_for_test(Some(crate::replay_bridge::LiveVideoState {
+            video_path: video_path.clone(),
+            pos_ms: 42_000,
+            paused: false,
+            connected: true,
+            mapped_round: Some((0, 30_000)),
+            updated_at: std::time::Instant::now(),
+        }));
+        app.set_focus(0, 30_000, 1.0);
+
+        let collect = |app: &mut App, events: Vec<egui::Event>| -> Vec<(String, Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 220.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(740.0, 190.0));
+                    at(ui, rect, |ui| {
+                        show(
+                            app,
+                            ui,
+                            &round,
+                            0,
+                            &[],
+                            &[],
+                            None,
+                            app.focus.as_ref().map_or(30_000, |f| f.at_ms),
+                            2.0,
+                            None,
+                            &pins,
+                        );
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((
+                        t.galley.text().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+            texts
+        };
+
+        let _ = collect(&mut app, Vec::new());
+        let texts = collect(&mut app, Vec::new());
+        let joined: String = texts
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("DRAG RULER TO SCRUB"),
+            "all-caps instructional banner must be retired"
+        );
+        for item in ["Offense", "Defense/Kick", "CC/DR", "Unused", "Video", "?"] {
+            assert!(
+                texts.iter().any(|(s, _)| s == item),
+                "expected legend/help item `{item}` in timeline header: {joined}"
+            );
+        }
+        let vid_rect = texts
+            .iter()
+            .find(|(s, _)| s == "VID 00:42")
+            .map(|(_, r)| *r)
+            .expect("VID 00:42 pill must render");
+        let inspect_rect = texts
+            .iter()
+            .find(|(s, _)| s == "0:30")
+            .map(|(_, r)| *r)
+            .expect("inspection 0:30 pill must render");
+        assert!(
+            !vid_rect.intersects(inspect_rect),
+            "rendered VID 00:42 and 0:30 pills must never overlap: vid={vid_rect:?} inspect={inspect_rect:?}"
+        );
+        assert!(
+            texts.iter().any(|(s, _)| s == "‹") && texts.iter().any(|(s, _)| s == "›"),
+            "overflowing MOMENTS strip must show ‹ and › navigation arrows"
+        );
+
+        // Step forward repeatedly to the end chip and verify active-chip auto-scroll brings
+        // the final chip inside the visible viewport (`x < 750`).
+        for _ in 0..14 {
+            let _ = step_moment(&mut app, &round, 0, &[], &[], &pins, 1, 3.0);
+        }
+        let _ = collect(&mut app, Vec::new());
+        let after_step = collect(&mut app, Vec::new());
+        let last_chip_rect = after_step
+            .iter()
+            .find(|(s, _)| s.contains("Long Moment Chip #13"))
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| {
+                let sample: Vec<&str> = after_step.iter().map(|(s, _)| s.as_str()).collect();
+                panic!("last moment chip must render; got: {sample:?}");
+            });
+        assert!(
+            last_chip_rect.left() < 740.0,
+            "stepping to last chip must auto-scroll it into view: {last_chip_rect:?}"
         );
 
         app.release_background_workers();

@@ -159,12 +159,29 @@ pub fn install(ctx: &egui::Context) {
             "barlow",
         ),
     ];
+    // Symbol fallback font(s) so UI glyphs (`▶`, `⏸`, `▾`, `‹`, `›`, `−`) never render as missing boxes
+    // in Proportional/semi/display families on Windows.
+    let mut symbol_fallbacks: Vec<String> = Vec::new();
+    for (name, file) in [
+        ("system-sym-mono", "CascadiaMono.ttf"),
+        ("system-sym-ui", "seguisym.ttf"),
+    ] {
+        if let Some(data) = system_font(file, None) {
+            fonts.font_data.insert(name.into(), Arc::new(data));
+            symbol_fallbacks.push(name.into());
+        }
+    }
     for (i, (family, file, weight, fallback, last)) in families.into_iter().enumerate() {
         let mut chain = vec![fallback.to_string(), last.to_string()];
         if let Some(data) = system_font(file, weight) {
             let name = format!("system-{i}");
             fonts.font_data.insert(name.clone(), Arc::new(data));
             chain.insert(0, name);
+        }
+        for sym in &symbol_fallbacks {
+            if !chain.contains(sym) {
+                chain.push(sym.clone());
+            }
         }
         fonts.families.insert(family, chain);
     }

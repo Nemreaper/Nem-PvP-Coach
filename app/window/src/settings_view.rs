@@ -1,9 +1,9 @@
 //! Settings: where the logs are, companion PvP logger & mode filters, and saved data.
 use crate::{
-    app::{App, Folder},
+    app::{App, Folder, SettingsTab},
     draw::*,
     logger_addon::AddonStatus,
-    paths::{self, ReplayPlayerKind},
+    paths::{self, ReplayPlayerKind, ReplaySpeed},
     replay_bridge,
     theme::*,
     updater::{self, UpdateStatus},
@@ -37,28 +37,63 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         .id_salt("settings")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let w = (ui.available_width() - 48.0).min(820.0);
+            let w = (ui.available_width() - 48.0).min(860.0);
             ui.vertical_centered(|ui| {
                 ui.allocate_ui_with_layout(
                     vec2(w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        ui.add_space(20.0);
-                        folder(app, ui);
-                        ui.add_space(8.0);
-                        companion_logger(app, ui, now);
-                        ui.add_space(8.0);
-                        data(app, ui);
-                        ui.add_space(8.0);
-                        coaching_rules(app, ui);
-                        ui.add_space(8.0);
-                        local_replays(app, ui, now);
+                        ui.add_space(16.0);
+                        settings_subtabs(app, ui);
+                        ui.add_space(10.0);
+                        match app.settings_tab {
+                            SettingsTab::Capture => {
+                                folder(app, ui);
+                                ui.add_space(8.0);
+                                companion_logger(app, ui, now);
+                            }
+                            SettingsTab::Replays => {
+                                local_replays(app, ui, now);
+                            }
+                            SettingsTab::Rules => {
+                                coaching_rules(app, ui);
+                            }
+                            SettingsTab::Data => {
+                                data(app, ui);
+                            }
+                        }
                         ui.add_space(20.0);
                     },
                 );
             });
         });
+}
+
+fn settings_subtabs(app: &mut App, ui: &mut Ui) {
+    let muted_count = app.muted_rules.len();
+    let rules_label = if muted_count > 0 {
+        format!(
+            "Coaching Rules ({} · {muted_count} muted)",
+            engine::COACH_RULES.len()
+        )
+    } else {
+        format!("Coaching Rules ({})", engine::COACH_RULES.len())
+    };
+    let tabs = [
+        (SettingsTab::Capture, "Capture & Folders".to_string()),
+        (SettingsTab::Replays, "Local Replays".to_string()),
+        (SettingsTab::Rules, rules_label),
+        (SettingsTab::Data, "Saved Data".to_string()),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (tab, label) in tabs {
+            if chip(ui, &label, app.settings_tab == tab) {
+                app.settings_tab = tab;
+            }
+        }
+    });
 }
 
 fn path_box(ui: &mut Ui, path: &str) {
@@ -646,226 +681,257 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
     let mut next_lead_in = app.replay_lead_in_secs;
     let mut next_default_offset = app.replay_default_offset_ms;
     let mut next_follow = app.replay_follow_video;
+    let mut next_loop = app.replay_loop_mistake;
+    let mut next_speed = app.replay_speed;
     let mut custom_exe_buf = app.replay_custom_exe_draft.clone();
     let mut custom_args_buf = app.replay_custom_args.clone();
     let mut custom_exe_changed = false;
     let mut custom_exe_lost_focus = false;
     let mut custom_args_changed = false;
 
-    let card_resp = ui.scope(|ui| {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Local Replays (WarcraftRecorder)")
-                        .font(display(16.0))
-                        .color(INK),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    replay_backend_pill(ui, resolved.as_ref());
-                });
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Local Replays (WarcraftRecorder)")
+                    .font(display(16.0))
+                    .color(INK),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                replay_backend_pill(ui, resolved.as_ref());
             });
+        });
+        ui.add_space(2.0);
+        wrapped(
+            ui,
+            "100% local. Reads WarcraftRecorder .mp4 + .json files read-only. Never uploads, edits, or deletes recordings.",
+            body(12.5),
+            INK2,
+        );
+        ui.add_space(4.0);
+
+        let path_display = match &app.replays_dir {
+            Some(p) if app.replays_dir_cli_override => {
+                format!("{} (CLI --replays override)", p.display())
+            }
+            Some(p) => p.display().to_string(),
+            None => "Not configured".into(),
+        };
+        path_box(ui, &path_display);
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if chip(ui, "Browse…", false) {
+                browse_clicked = true;
+            }
+            if chip(ui, "Auto-detect", false) {
+                autodetect_clicked = true;
+            }
+            if app.replays_dir.is_some() && chip(ui, "Clear", false) {
+                clear_clicked = true;
+            }
+            if app.replays_dir.is_some() && chip(ui, "Rescan", false) {
+                rescan_clicked = true;
+            }
+        });
+
+        if let Some(err) = &scan_err {
+            state(ui, Some(false), &format!("Replay scan error: {err}"));
+        } else if app.replays_dir.is_some() || diag.indexed > 0 {
+            let diag_line = format!(
+                "{} indexed · {} matched · {} skipped",
+                diag.indexed,
+                diag.matched,
+                diag.total_skipped()
+            );
+            let tip = format!(
+                "Missing .mp4: {} · Non-PvP/clips: {} · Deleted: {} · Missing start: {} · Invalid: {}",
+                diag.skipped_missing_mp4,
+                diag.skipped_non_pvp_or_clip,
+                diag.skipped_deleted,
+                diag.skipped_missing_start,
+                diag.skipped_invalid
+            );
+            ui.horizontal_wrapped(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(
+                    r.center(),
+                    4.0,
+                    if diag.indexed > 0 { WIN } else { GOLD },
+                );
+                ui.label(RichText::new(diag_line).font(body(13.5)).color(INK))
+                    .on_hover_text(tip);
+            });
+        } else {
+            state(
+                ui,
+                None,
+                "No replay folder configured. Click Auto-detect or Browse… to link local recordings.",
+            );
+        }
+
+        divider(ui);
+
+        ui.label(
+            RichText::new("External video player")
+                .font(semi(12.5))
+                .color(INK2),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for kind in ReplayPlayerKind::ALL {
+                if chip(ui, kind.label(), next_player == kind) {
+                    next_player = kind;
+                }
+            }
+        });
+        match resolved.as_ref() {
+            Some(Ok(backend)) => {
+                let detail = match backend {
+                    replay_bridge::ResolvedBackend::Mpv(p)
+                    | replay_bridge::ResolvedBackend::Ffplay(p)
+                    | replay_bridge::ResolvedBackend::Vlc(p)
+                    | replay_bridge::ResolvedBackend::Custom(p) => {
+                        format!("{} — {}", backend.status_label(), p.display())
+                    }
+                    replay_bridge::ResolvedBackend::OsDefault => {
+                        "Active: OS Default (opens video and copies target timestamp)".into()
+                    }
+                };
+                wrapped(ui, &detail, mono(11.5), MUTED);
+            }
+            Some(Err(err)) => {
+                wrapped(ui, &err.to_string(), body(12.5), LOSS_TXT);
+            }
+            None => {
+                wrapped(ui, "Checking installed video players…", body(12.0), MUTED);
+            }
+        }
+
+        if next_player == ReplayPlayerKind::Custom {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Custom player executable (.exe)")
+                    .font(semi(12.0))
+                    .color(INK2),
+            );
+            let exe_resp = ui.add(
+                egui::TextEdit::singleline(&mut custom_exe_buf)
+                    .id_salt("custom_replay_exe")
+                    .desired_width(ui.available_width())
+                    .hint_text(r"C:\Program Files\mpv\mpv.exe")
+                    .font(mono(12.5)),
+            );
+            if exe_resp.changed() {
+                custom_exe_changed = true;
+            }
+            if exe_resp.lost_focus() {
+                custom_exe_lost_focus = true;
+            }
             ui.add_space(2.0);
+            ui.label(
+                RichText::new("Custom player arguments")
+                    .font(semi(12.0))
+                    .color(INK2),
+            );
+            let args_resp = ui.add(
+                egui::TextEdit::singleline(&mut custom_args_buf)
+                    .desired_width(ui.available_width())
+                    .hint_text(paths::DEFAULT_REPLAY_CUSTOM_ARGS)
+                    .font(mono(12.5)),
+            );
+            if args_resp.changed() {
+                custom_args_changed = true;
+            }
             wrapped(
                 ui,
-                "100% local. Reads WarcraftRecorder .mp4 + .json files read-only. Never uploads, edits, or deletes recordings.",
-                body(12.5),
-                INK2,
+                "Placeholders: {file}, {seconds}, {seconds_int}, {ms}, {hms} — executed directly as argv with zero shell expansion.",
+                body(11.5),
+                MUTED,
             );
-            ui.add_space(4.0);
-
-            let path_display = match &app.replays_dir {
-                Some(p) if app.replays_dir_cli_override => {
-                    format!("{} (CLI --replays override)", p.display())
-                }
-                Some(p) => p.display().to_string(),
-                None => "Not configured".into(),
-            };
-            path_box(ui, &path_display);
-            ui.add_space(4.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if chip(ui, "Browse…", false) {
-                    browse_clicked = true;
-                }
-                if chip(ui, "Auto-detect", false) {
-                    autodetect_clicked = true;
-                }
-                if app.replays_dir.is_some() && chip(ui, "Clear", false) {
-                    clear_clicked = true;
-                }
-                if app.replays_dir.is_some() && chip(ui, "Rescan", false) {
-                    rescan_clicked = true;
-                }
-            });
-
-            if let Some(err) = &scan_err {
-                state(ui, Some(false), &format!("Replay scan error: {err}"));
-            } else if app.replays_dir.is_some() || diag.indexed > 0 {
-                let diag_line = format!(
-                    "{} indexed · {} matched · {} skipped",
-                    diag.indexed,
-                    diag.matched,
-                    diag.total_skipped()
-                );
-                let tip = format!(
-                    "Missing .mp4: {} · Non-PvP/clips: {} · Deleted: {} · Missing start: {} · Invalid: {}",
-                    diag.skipped_missing_mp4,
-                    diag.skipped_non_pvp_or_clip,
-                    diag.skipped_deleted,
-                    diag.skipped_missing_start,
-                    diag.skipped_invalid
-                );
-                ui.horizontal_wrapped(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 4.0, if diag.indexed > 0 { WIN } else { GOLD });
-                    ui.label(RichText::new(diag_line).font(body(13.5)).color(INK))
-                        .on_hover_text(tip);
-                });
-            } else {
-                state(
-                    ui,
-                    None,
-                    "No replay folder configured. Click Auto-detect or Browse… to link local recordings.",
-                );
+            if let Err(err) = replay_bridge::tokenize_custom_args(&custom_args_buf) {
+                wrapped(ui, &err.to_string(), body(12.0), LOSS_TXT);
             }
+        }
 
-            divider(ui);
+        divider(ui);
 
-            ui.label(RichText::new("External video player").font(semi(12.5)).color(INK2));
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for kind in ReplayPlayerKind::ALL {
-                    if chip(ui, kind.label(), next_player == kind) {
-                        next_player = kind;
-                    }
-                }
-            });
-            match resolved.as_ref() {
-                Some(Ok(backend)) => {
-                    let detail = match backend {
-                        replay_bridge::ResolvedBackend::Mpv(p)
-                        | replay_bridge::ResolvedBackend::Ffplay(p)
-                        | replay_bridge::ResolvedBackend::Vlc(p)
-                        | replay_bridge::ResolvedBackend::Custom(p) => {
-                            format!("{} — {}", backend.status_label(), p.display())
-                        }
-                        replay_bridge::ResolvedBackend::OsDefault => {
-                            "Active: OS Default (opens video and copies target timestamp)".into()
-                        }
-                    };
-                    wrapped(ui, &detail, mono(11.5), MUTED);
-                }
-                Some(Err(err)) => {
-                    wrapped(ui, &err.to_string(), body(12.5), LOSS_TXT);
-                }
-                None => {
-                    wrapped(ui, "Checking installed video players…", body(12.0), MUTED);
-                }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("Mistake lead-in").font(semi(13.0)).color(INK));
+            if chip(ui, "−1 s", false) {
+                next_lead_in = next_lead_in.saturating_sub(1);
             }
-
-            if next_player == ReplayPlayerKind::Custom {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Custom player executable (.exe)")
-                        .font(semi(12.0))
-                        .color(INK2),
-                );
-                let exe_resp = ui.add(
-                    egui::TextEdit::singleline(&mut custom_exe_buf)
-                        .id_salt("custom_replay_exe")
-                        .desired_width(ui.available_width())
-                        .hint_text(r"C:\Program Files\mpv\mpv.exe")
-                        .font(mono(12.5)),
-                );
-                if exe_resp.changed() {
-                    custom_exe_changed = true;
-                }
-                if exe_resp.lost_focus() {
-                    custom_exe_lost_focus = true;
-                }
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Custom player arguments")
-                        .font(semi(12.0))
-                        .color(INK2),
-                );
-                let args_resp = ui.add(
-                    egui::TextEdit::singleline(&mut custom_args_buf)
-                        .desired_width(ui.available_width())
-                        .hint_text(paths::DEFAULT_REPLAY_CUSTOM_ARGS)
-                        .font(mono(12.5)),
-                );
-                if args_resp.changed() {
-                    custom_args_changed = true;
-                }
-                wrapped(
-                    ui,
-                    "Placeholders: {file}, {seconds}, {seconds_int}, {ms}, {hms} — executed directly as argv with zero shell expansion.",
-                    body(11.5),
-                    MUTED,
-                );
-                if let Err(err) = replay_bridge::tokenize_custom_args(&custom_args_buf) {
-                    wrapped(ui, &err.to_string(), body(12.0), LOSS_TXT);
-                }
-            }
-
-            divider(ui);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new("Mistake lead-in").font(semi(13.0)).color(INK));
-                if chip(ui, "−1 s", false) {
-                    next_lead_in = next_lead_in.saturating_sub(1);
-                }
-                ui.label(
-                    RichText::new(format!("{next_lead_in} s"))
-                        .font(monob(13.0))
-                        .color(INK),
-                );
-                if chip(ui, "+1 s", false) {
-                    next_lead_in = paths::clamp_replay_lead_in(next_lead_in.saturating_add(1));
-                }
-                ui.add_space(16.0);
-                ui.label(
-                    RichText::new("Default sync offset")
-                        .font(semi(13.0))
-                        .color(INK),
-                );
-                if chip(ui, "−0.5 s", false) {
-                    next_default_offset =
-                        paths::clamp_replay_offset_ms(next_default_offset.saturating_sub(500));
-                }
-                ui.label(
-                    RichText::new(format_offset_secs(next_default_offset))
-                        .font(monob(13.0))
-                        .color(INK),
-                );
-                if chip(ui, "+0.5 s", false) {
-                    next_default_offset =
-                        paths::clamp_replay_offset_ms(next_default_offset.saturating_add(500));
-                }
-            });
-
-            ui.add_space(4.0);
-            let tile_w = ui.available_width().min(480.0);
-            mode_tile(
-                ui,
-                "Follow video playhead on timeline",
-                Some("When mpv live sync is connected, switch rounds as playback progresses"),
-                &mut next_follow,
-                tile_w,
+            ui.label(
+                RichText::new(format!("{next_lead_in} s"))
+                    .font(monob(13.0))
+                    .color(INK),
             );
+            if chip(ui, "+1 s", false) {
+                next_lead_in = paths::clamp_replay_lead_in(next_lead_in.saturating_add(1));
+            }
+            ui.label(
+                RichText::new("(Deaths always use ≥ 5 s)")
+                    .font(body(11.5))
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Default sync offset")
+                    .font(semi(13.0))
+                    .color(INK),
+            );
+            if chip(ui, "−0.5 s", false) {
+                next_default_offset =
+                    paths::clamp_replay_offset_ms(next_default_offset.saturating_sub(500));
+            }
+            ui.label(
+                RichText::new(format_offset_secs(next_default_offset))
+                    .font(monob(13.0))
+                    .color(INK),
+            );
+            if chip(ui, "+0.5 s", false) {
+                next_default_offset =
+                    paths::clamp_replay_offset_ms(next_default_offset.saturating_add(500));
+            }
         });
-    })
-    .response;
 
-    if app.scroll_settings_to_replays > 0 {
-        card_resp.scroll_to_me(Some(egui::Align::TOP));
-        app.scroll_settings_to_replays -= 1;
-    }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new("Default playback speed (mpv)")
+                    .font(semi(13.0))
+                    .color(INK),
+            );
+            for sp in ReplaySpeed::ALL {
+                if chip(ui, sp.label(), next_speed == sp) {
+                    next_speed = sp;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        let tile_w = ui.available_width().min(520.0);
+        mode_tile(
+            ui,
+            "Loop mistake window by default (mpv)",
+            Some(
+                "Automatically loop the mistake window when launching Watch Mistake (toggle anytime with L)",
+            ),
+            &mut next_loop,
+            tile_w,
+        );
+        ui.add_space(4.0);
+        mode_tile(
+            ui,
+            "Follow video playhead on timeline",
+            Some("When mpv live sync is connected, switch rounds as playback progresses"),
+            &mut next_follow,
+            tile_w,
+        );
+    });
 
     if browse_clicked {
         app.choose_replays_folder();
@@ -893,6 +959,12 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
     }
     if next_default_offset != app.replay_default_offset_ms {
         app.set_replay_default_offset_ms(next_default_offset);
+    }
+    if next_loop != app.replay_loop_mistake {
+        app.toggle_replay_loop(now);
+    }
+    if next_speed != app.replay_speed {
+        app.set_replay_speed(next_speed, now);
     }
     if next_follow != app.replay_follow_video {
         app.set_replay_follow_video(next_follow);
@@ -1118,9 +1190,13 @@ mod tests {
         app.updater.status = UpdateStatus::Idle;
 
         let size = egui::vec2(1180.0, 720.0);
+        app.settings_tab = SettingsTab::Capture;
         render_settings(&mut app, &ctx, size, 0.0);
         let txt = render_settings(&mut app, &ctx, size, 0.1);
         for expected in [
+            "Capture & Folders",
+            "Local Replays",
+            "Saved Data",
             "World of Warcraft logs",
             "Not found",
             "No folder to watch. Choose your World of Warcraft folder.",
@@ -1131,11 +1207,13 @@ mod tests {
             "Skip, I already log PvP",
             "Desktop import filters",
             "Combat logging: no logs detected yet.",
-            "Saved data",
-            "Check for updates",
         ] {
             assert!(txt.contains(expected), "missing {expected:?} in:\n{txt}");
         }
+        app.settings_tab = SettingsTab::Data;
+        let txt_data = render_settings(&mut app, &ctx, size, 0.2);
+        assert!(txt_data.contains("Saved data"), "{txt_data}");
+        assert!(txt_data.contains("Check for updates"), "{txt_data}");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1192,6 +1270,7 @@ mod tests {
             summary: "New release.".into(),
             assets: Vec::new(),
         });
+        app.settings_tab = SettingsTab::Capture;
         render_settings(&mut app, &ctx, size, 1.0);
         let txt = render_settings(&mut app, &ctx, size, 1.1);
         for expected in [
@@ -1203,11 +1282,16 @@ mod tests {
             "AddOns directory is read-only.",
             "Modes to log & import",
             "Combat logging: managed automatically by NemPvPLogger.",
-            "Version v1.2.0 is available.",
             "Green means the newest logged round,",
         ] {
             assert!(txt.contains(expected), "missing {expected:?} in:\n{txt}");
         }
+        app.settings_tab = SettingsTab::Data;
+        let txt_data = render_settings(&mut app, &ctx, size, 1.15);
+        assert!(
+            txt_data.contains("Version v1.2.0 is available."),
+            "{txt_data}"
+        );
 
         // 2. UpdateAvailable + Checking status.
         app.logger.status = AddonStatus::UpdateAvailable {
@@ -1217,12 +1301,16 @@ mod tests {
         app.logger.just_installed = false;
         app.logger.error = None;
         app.updater.status = UpdateStatus::Checking { manual: true };
+        app.settings_tab = SettingsTab::Capture;
         let txt = render_settings(&mut app, &ctx, size, 1.2);
         assert!(txt.contains("Update available"), "{txt}");
         assert!(txt.contains("Update NemPvPLogger"), "{txt}");
-        assert!(txt.contains("Checking for updates…"), "{txt}");
+        app.settings_tab = SettingsTab::Data;
+        let txt_chk = render_settings(&mut app, &ctx, size, 1.25);
+        assert!(txt_chk.contains("Checking for updates…"), "{txt_chk}");
 
         // 3. Skipped + another logger detected with ACL vs missing ACL (`own.id == 0`).
+        app.settings_tab = SettingsTab::Capture;
         app.logger.status = AddonStatus::Skipped;
         app.updater.status = UpdateStatus::Error {
             message: updater::ERR_OFFLINE_CHECK.into(),
@@ -1267,16 +1355,19 @@ mod tests {
         app.page = Page::Settings;
 
         let size = egui::vec2(1440.0, 2400.0);
+        app.settings_tab = SettingsTab::Capture;
         render_settings(&mut app, &ctx, size, 0.0);
-        let txt = render_settings(&mut app, &ctx, size, 0.1);
+        let txt_cap = render_settings(&mut app, &ctx, size, 0.1);
 
         // BG toggles explicitly carry "Auto-log only (no coaching)" labels.
-        assert!(txt.contains("Rated Battlegrounds"));
-        assert!(txt.contains("Battleground Blitz"));
-        assert!(txt.contains("Unrated Battlegrounds"));
-        assert!(txt.contains("Auto-log only (no coaching)"));
+        assert!(txt_cap.contains("Rated Battlegrounds"));
+        assert!(txt_cap.contains("Battleground Blitz"));
+        assert!(txt_cap.contains("Unrated Battlegrounds"));
+        assert!(txt_cap.contains("Auto-log only (no coaching)"));
 
-        // Coaching rules card renders all 7 groups (incl. DISPEL) and all 29 rule labels.
+        // Coaching rules sub-tab renders all 7 groups (incl. DISPEL) and all 29 rule labels.
+        app.settings_tab = SettingsTab::Rules;
+        let txt = render_settings(&mut app, &ctx, size, 0.15);
         assert_eq!(engine::RuleGroup::ALL.len(), 7);
         assert_eq!(engine::COACH_RULES.len(), 29);
         assert_eq!(
@@ -1360,11 +1451,12 @@ mod tests {
     #[test]
     fn t04_settings_local_replays_card_states_and_custom_validation() {
         let (mut app, ctx, dir) = make_test_app("local-replays");
+        app.settings_tab = SettingsTab::Replays;
         app.set_resolved_backend_for_test(Some(Ok(replay_bridge::ResolvedBackend::Ffplay(
             std::path::PathBuf::from(r"C:\WinGet\ffplay.exe"),
         ))));
 
-        let size = egui::vec2(1180.0, 2800.0);
+        let size = egui::vec2(1180.0, 900.0);
         render_settings(&mut app, &ctx, size, 0.0);
         let txt_empty = render_settings(&mut app, &ctx, size, 0.1);
         for expected in [
@@ -1376,6 +1468,8 @@ mod tests {
             "3 s",
             "Default sync offset",
             "0.0 s",
+            "Default playback speed (mpv)",
+            "Loop mistake window by default (mpv)",
             "Follow video playhead on timeline",
         ] {
             assert!(
@@ -1474,8 +1568,9 @@ mod tests {
     #[test]
     fn f4_custom_player_path_preserves_spaces_across_frames_while_typing() {
         let (mut app, ctx, dir) = make_test_app("f4-spaces");
+        app.settings_tab = SettingsTab::Replays;
         app.set_replay_player(ReplayPlayerKind::Custom);
-        let size = egui::vec2(1180.0, 2800.0);
+        let size = egui::vec2(1180.0, 900.0);
 
         // Frame 1: user types "C:\Program " (trailing space before "Files\mpv.exe").
         app.set_replay_custom_exe_draft(r"C:\Program ".to_string());
@@ -1505,6 +1600,35 @@ mod tests {
             Some(r"C:\Program Files\mpv.exe")
         );
 
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t06_cli_page_settings_tab_replays_selects_replays_on_frame_one() {
+        let dir = std::env::temp_dir().join(format!("mc-t06-replays-f1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            page: Some("settings".into()),
+            tab: Some("replays".into()),
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        assert_eq!(app.page, Page::Settings);
+        assert_eq!(app.settings_tab, SettingsTab::Replays);
+        let txt = render_settings(&mut app, &ctx, egui::vec2(1440.0, 900.0), 0.0);
+        assert!(
+            txt.contains("Local Replays (WarcraftRecorder)"),
+            "frame 1 must render Local Replays directly without scrolling:\n{txt}"
+        );
+        assert!(
+            !txt.contains("Kick locked nobody out"),
+            "Coaching Rules must stay on its own sub-tab, not above Local Replays"
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

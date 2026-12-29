@@ -5,7 +5,7 @@ use crate::{
     coordinators::{SourceAvailability, TimelineState},
     draw::*,
     model::{self, Mistake},
-    paths::ReplayPlayerKind,
+    paths::ReplaySpeed,
     replay_bridge,
     theme::*,
     util::*,
@@ -15,15 +15,16 @@ use eframe::egui::{
 };
 use engine::{
     Match, Outcome, Round,
-    local_replays::{MatchedReplay, RoundReplayCoverage},
+    local_replays::{
+        MISTAKE_LOOP_POST_ROLL_SECS, MatchedReplay, MistakeTimeKind, MomentVideoRef,
+        MomentVideoStatus, OutsideReason, RoundReplayCoverage, SyncWarning,
+    },
     replay::{Readiness, Row, Verb},
 };
 use std::sync::Arc;
 
-const STRIP_H: f32 = 50.0;
-const REPLAY_STRIP_H: f32 = 34.0;
-
 /// The second being inspected: the clicked one, else the first mistake, else the end.
+/// Consumed by `App::active_review_selection` so Review, Timeline, and hotkeys stay unified (`S10`).
 pub fn moment(app: &App, r: &Round, mistakes: &[Mistake]) -> u32 {
     app.focus
         .as_ref()
@@ -40,11 +41,14 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
     };
     app.round = app.round.min(m.rounds.len() - 1);
     let r = &m.rounds[app.round];
-    let strip = Rect::from_min_size(full.min, vec2(full.width(), STRIP_H));
+    let compact_vp = full.height() < 760.0;
+    let strip_h = if compact_vp { 42.0 } else { 48.0 };
+    let strip = Rect::from_min_size(full.min, vec2(full.width(), strip_h));
     context_strip(app, ui, strip, &m, r);
     let mut top = strip.bottom();
     if is_shuffle(&m) && !m.complete && app.strip_closed.as_ref() != Some(&m.id) {
-        let info = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), 28.0));
+        let partial_h = if compact_vp { 24.0 } else { 26.0 };
+        let info = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), partial_h));
         partial_strip(app, ui, info, &m);
         top = info.bottom();
     }
@@ -93,40 +97,20 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         })
         .cloned()
         .collect();
-    let default_list = if !visible_feed.is_empty() {
-        &visible_feed
-    } else {
-        &active_for_stage
-    };
-    let at_ms = moment(app, r, default_list);
-    if let Some(matched) = app.replays.matched_for(&m.id).cloned() {
-        let rstrip =
-            Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), REPLAY_STRIP_H));
-        replay_strip(app, ui, rstrip, &matched, at_ms, now);
-        top = rstrip.bottom();
-    }
-    let left_w = if full.width() < 1300.0 { 304.0 } else { 356.0 };
+    let (at_ms, selected, time_kind) = app.active_review_selection(r);
+    let matched = app.replays.matched_for(&m.id).cloned();
+    // Variant A (Track B): Full-width `replay_strip` retired; video & sync live inside `verdict_strip`.
+    let left_w = if full.width() < 1300.0 { 300.0 } else { 356.0 };
     let left = Rect::from_min_max(
         pos2(full.left(), top),
         pos2(full.left() + left_w, full.bottom()),
     );
+    let main_pad_x = if compact_vp { 14.0 } else { 18.0 };
+    let main_pad_y = if compact_vp { 8.0 } else { 12.0 };
     let main = Rect::from_min_max(
-        pos2(left.right() + 22.0, top + 16.0),
-        pos2(full.right() - 22.0, full.bottom() - 16.0),
+        pos2(left.right() + main_pad_x, top + main_pad_y),
+        pos2(full.right() - main_pad_x, full.bottom() - main_pad_y),
     );
-    let pick = app
-        .focus
-        .as_ref()
-        .filter(|f| f.round == app.round)
-        .and_then(|f| f.pick.as_deref());
-    let pick_identity = app
-        .focus
-        .as_ref()
-        .filter(|f| f.round == app.round)
-        .and_then(|f| f.pick_identity.as_ref());
-    let selected =
-        model::resolve_anchored_selection(&all_unmuted, &visible_feed, pick, pick_identity, at_ms)
-            .cloned();
     let on = selected.as_ref().map(Mistake::key);
     feed(
         app,
@@ -139,6 +123,7 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         hidden_by_impact,
         dismissed_hidden_by_impact,
         on.as_deref(),
+        matched.as_ref(),
         now,
     );
     stage(
@@ -150,6 +135,8 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
         selected.as_ref(),
         on.as_deref(),
         at_ms,
+        time_kind,
+        matched.as_ref(),
         now,
     );
 }
@@ -307,7 +294,7 @@ fn context_strip(app: &mut App, ui: &mut Ui, rect: Rect, m: &Arc<Match>, r: &Rou
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                app.set_round(i);
+                app.set_round_manual(i);
             }
         }
     }
@@ -445,6 +432,7 @@ fn feed(
     hidden_by_impact: usize,
     dismissed_hidden_by_impact: usize,
     on: Option<&str>,
+    matched: Option<&MatchedReplay>,
     now: f64,
 ) {
     let p = ui.painter().clone();
@@ -497,17 +485,22 @@ fn feed(
     }
     p.hline(rect.x_range(), rect.top() + 42.0, Stroke::new(1.0, BORDER));
 
-    // The note takes a third line in the narrow feed.
-    let footer_h = if rect.width() < 330.0 { 74.0 } else { 58.0 };
+    let footer_h = if matched.is_some() {
+        34.0
+    } else if rect.width() < 330.0 {
+        64.0
+    } else {
+        52.0
+    };
     let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - footer_h), rect.max);
     p.hline(rect.x_range(), foot.top(), Stroke::new(1.0, BORDER));
-    at(ui, foot.shrink2(vec2(16.0, 9.0)), |ui| {
-        wrapped(
-            ui,
-            "From your local combat log. Click a mistake or marker to inspect that second. Cooldown times are estimates.",
-            body(12.0),
-            MUTED,
-        );
+    at(ui, foot.shrink2(vec2(14.0, 8.0)), |ui| {
+        let note = if matched.is_some() {
+            "Click card to inspect · ▶ or V to watch."
+        } else {
+            "From your local combat log. Click a mistake or marker to inspect that second. Cooldown times are estimates."
+        };
+        wrapped(ui, note, body(11.5), MUTED);
     });
 
     let area = Rect::from_min_max(
@@ -675,12 +668,12 @@ fn feed(
                             }
                         }
                         for m in visible_feed {
-                            card_for(app, ui, m, on, now);
+                            card_for(app, ui, m, on, matched, now);
                         }
                     }
-                    ReviewTab::Deaths => deaths_tab(app, ui, r, active_mistakes, on, now),
+                    ReviewTab::Deaths => deaths_tab(app, ui, r, active_mistakes, on, matched, now),
                     ReviewTab::Cooldowns => cooldowns_tab(app, ui, r),
-                    ReviewTab::Events => events_tab(app, ui, r, now),
+                    ReviewTab::Events => events_tab(app, ui, r, matched, now),
                 }
             });
     });
@@ -698,7 +691,175 @@ fn lobby_toggle(app: &mut App, ui: &mut Ui, r: &Round) {
     }
 }
 
-fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: f64) {
+fn resolve_card_video_ref(
+    app: &App,
+    matched: &MatchedReplay,
+    at_ms: u32,
+    time_kind: MistakeTimeKind,
+) -> MomentVideoRef {
+    let coverage = matched.round_coverage.get(app.round).copied().unwrap_or(
+        RoundReplayCoverage::OutsideRecording(OutsideReason::AfterRecording),
+    );
+    let offset_ms = app.replay_offset_for_stem(&matched.replay.stem_key);
+    engine::local_replays::resolve_moment_video(
+        &matched.replay,
+        coverage,
+        at_ms,
+        offset_ms,
+        app.replay_lead_in_secs,
+        true,
+        time_kind,
+        MISTAKE_LOOP_POST_ROLL_SECS,
+    )
+}
+
+fn format_applied_lead_in(ms: u32) -> String {
+    if ms == 0 {
+        String::new()
+    } else if ms.is_multiple_of(1_000) {
+        format!("-{}s", ms / 1_000)
+    } else {
+        format!("-{:.1}s", f64::from(ms) / 1_000.0)
+    }
+}
+
+/// Render a clickable Mistake / Death / Event `▶` Watch chip from a `MomentVideoRef` (`D1`, `D2`, `D3`, `G9`).
+/// Returns `(clicked, hovered)` so card background clicks never double-fire when clicking `▶`.
+fn moment_watch_chip(ui: &mut Ui, vref: &MomentVideoRef, compact: bool) -> (bool, bool) {
+    match vref.status {
+        MomentVideoStatus::InRecording | MomentVideoStatus::ClampedToStart { .. } => {
+            let exact_ms = vref.exact_video_ms.unwrap_or(vref.watch_start_ms);
+            let exact_ts = replay_bridge::format_mm_ss(exact_ms);
+            let watch_ts = replay_bridge::format_mm_ss(vref.watch_start_ms);
+            let lead_str = format_applied_lead_in(vref.applied_lead_in_ms);
+            let (label, fg, bg, border, tip) = match vref.time_kind {
+                MistakeTimeKind::RoundSpan => (
+                    if compact {
+                        format!("▶ {exact_ts}")
+                    } else {
+                        format!("Round span · ▶ {exact_ts}")
+                    },
+                    INK2,
+                    SURFACE2,
+                    BORDER_HI,
+                    format!(
+                        "Unused all round — opens at Gate Open (0:00 -> video {exact_ts}), no loop."
+                    ),
+                ),
+                MistakeTimeKind::WindowEnd => (
+                    if compact {
+                        format!("▶ {exact_ts}")
+                    } else {
+                        format!("Idle end · ▶ {exact_ts}")
+                    },
+                    GOLD,
+                    GOLD.gamma_multiply(0.11),
+                    GOLD.gamma_multiply(0.45),
+                    format!(
+                        "Idle-gap end at video {exact_ts} · Watch starts {watch_ts} ({lead_str} lead-in)."
+                    ),
+                ),
+                MistakeTimeKind::DeathWindow => (
+                    format!("▶ {exact_ts}"),
+                    INFO,
+                    INFO.gamma_multiply(0.12),
+                    INFO.gamma_multiply(0.50),
+                    format!(
+                        "Exact moment {exact_ts} · Watch starts {watch_ts} ({lead_str} death lead-in)."
+                    ),
+                ),
+                MistakeTimeKind::PointInTime => (
+                    format!("▶ {exact_ts}"),
+                    INFO,
+                    INFO.gamma_multiply(0.12),
+                    INFO.gamma_multiply(0.50),
+                    if vref.applied_lead_in_ms > 0 {
+                        format!(
+                            "Exact moment {exact_ts} · Watch starts {watch_ts} ({lead_str} lead-in)."
+                        )
+                    } else {
+                        format!("Exact moment {exact_ts} · Watch starts {watch_ts}.")
+                    },
+                ),
+            };
+            let btn = egui::Button::new(RichText::new(label).font(mono(10.5)).color(fg))
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(3.5);
+            let resp = ui
+                .add_sized(vec2(0.0, 19.0), btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            (resp.clicked(), resp.hovered())
+        }
+        MomentVideoStatus::AfterRecordingEnd { overshoot_ms } => {
+            let over_s = (overshoot_ms as f64 / 1_000.0).ceil() as u64;
+            let end_ts = replay_bridge::format_mm_ss(vref.effective_duration_ms);
+            let btn = egui::Button::new(
+                RichText::new("Past video end")
+                    .font(mono(10.0))
+                    .color(MUTED),
+            )
+            .fill(WELL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(3.5);
+            let resp = ui
+                .add_enabled_ui(false, |ui| ui.add_sized(vec2(0.0, 19.0), btn))
+                .inner
+                .on_disabled_hover_text(format!(
+                    "This moment is ~{over_s}s past the end of the local recording ({end_ts})."
+                ));
+            (false, resp.hovered())
+        }
+        MomentVideoStatus::BeforeRecordingStart { shortfall_ms } => {
+            let short_s = (shortfall_ms as f64 / 1_000.0).ceil() as u64;
+            let btn =
+                egui::Button::new(RichText::new("Before video").font(mono(10.0)).color(MUTED))
+                    .fill(WELL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(3.5);
+            let resp = ui
+                .add_enabled_ui(false, |ui| ui.add_sized(vec2(0.0, 19.0), btn))
+                .inner
+                .on_disabled_hover_text(format!(
+                    "This moment occurred ~{short_s}s before the local recording started."
+                ));
+            (false, resp.hovered())
+        }
+        MomentVideoStatus::RoundOutside(reason) => {
+            let tip = match reason {
+                OutsideReason::BeforeRecording => {
+                    "This round started before the local recording began."
+                }
+                OutsideReason::AfterRecording => {
+                    "This round started after the local recording ended."
+                }
+            };
+            let btn = egui::Button::new(
+                RichText::new("Outside recording")
+                    .font(mono(10.0))
+                    .color(MUTED),
+            )
+            .fill(WELL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(3.5);
+            let resp = ui
+                .add_enabled_ui(false, |ui| ui.add_sized(vec2(0.0, 19.0), btn))
+                .inner
+                .on_disabled_hover_text(tip);
+            (false, resp.hovered())
+        }
+    }
+}
+
+fn card_for(
+    app: &mut App,
+    ui: &mut Ui,
+    m: &Mistake,
+    on_key: Option<&str>,
+    matched: Option<&MatchedReplay>,
+    now: f64,
+) {
     let on = on_key == Some(m.key().as_str());
     let fill = if on {
         SURFACE2
@@ -708,45 +869,56 @@ fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: 
         SURFACE
     };
     let text_color = if m.dismissed { MUTED } else { INK };
+    let video_ref = matched.map(|mr| resolve_card_video_ref(app, mr, m.at_ms, m.time_kind()));
+    let mut watch_clicked = false;
+    let mut watch_hovered = false;
+    let mut watch_rect: Option<Rect> = None;
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, if on { ORANGE } else { BORDER }))
-        .corner_radius(7)
-        .inner_margin(Margin::symmetric(14, 11))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(11, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 let cat_color = if m.dismissed { MUTED } else { m.cat.color() };
                 ui.label(
                     RichText::new(m.cat.label())
-                        .font(semi(12.0))
+                        .font(semi(11.0))
                         .color(cat_color),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(ref vref) = video_ref {
+                        let inner = ui.scope(|ui| moment_watch_chip(ui, vref, false));
+                        watch_clicked = inner.inner.0;
+                        watch_hovered = inner.inner.1;
+                        watch_rect = Some(inner.response.rect);
+                    }
                     ui.label(
                         RichText::new(clock(m.at_ms))
-                            .font(monob(12.0))
+                            .font(monob(11.5))
                             .color(if m.dismissed { MUTED } else { INK2 }),
                     );
                 });
             });
             ui.vertical(|ui| {
                 if let Some(who) = &m.who {
-                    ui.label(RichText::new(who).font(body(12.0)).color(MUTED));
+                    ui.label(RichText::new(who).font(body(11.5)).color(MUTED));
                 }
                 if let Some(target) = &m.target {
                     ui.label(
                         RichText::new(format!("Target: {target}"))
-                            .font(body(12.0))
+                            .font(body(11.5))
                             .color(if m.dismissed { MUTED } else { INK2 }),
                     );
                 }
-                wrapped(ui, &m.text, semi(13.5), text_color);
+                wrapped(ui, &m.text, semi(12.8), text_color);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = 3.0;
                 let c = if m.dismissed { MUTED } else { m.impact.color() };
                 label_pill(
                     ui,
@@ -779,27 +951,36 @@ fn card_for(app: &mut App, ui: &mut Ui, m: &Mistake, on_key: Option<&str>, now: 
             m.cat.color().gamma_multiply(0.5)
         },
     );
+    if watch_clicked {
+        app.pick_finding(app.round, m, now);
+        app.watch_mistake_at(m.at_ms, m.time_kind(), true, now);
+        return;
+    }
+    let pointer_over_watch = watch_rect.is_some_and(|wr| ui.rect_contains_pointer(wr));
     let click = ui.interact(
         resp.rect,
         ui.scope_id().with(("card", m.key())),
-        Sense::click(),
+        if pointer_over_watch {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
     );
     if click.has_focus() {
         ui.painter().rect_stroke(
             resp.rect,
-            7.0,
+            6.0,
             Stroke::new(1.5, ORANGE_HI),
             StrokeKind::Inside,
         );
     }
-    if click
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    if !watch_hovered
+        && click
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
     {
         app.pick_finding(app.round, m, now);
-        if app.replays.is_mpv_connected() {
-            app.launch_or_seek_replay_at(m.at_ms, true, false, now);
-        }
+        app.inspect_replay_at(m.at_ms, m.time_kind(), true, true, false, now);
     }
 }
 
@@ -814,245 +995,6 @@ fn format_sync_offset(ms: i32) -> String {
     }
 }
 
-fn replay_strip(
-    app: &mut App,
-    ui: &mut Ui,
-    rect: Rect,
-    matched: &MatchedReplay,
-    at_ms: u32,
-    now: f64,
-) {
-    let p = ui.painter().clone();
-    p.rect_filled(rect, 0.0, RAIL);
-    p.hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1.0, BORDER),
-    );
-
-    let coverage = matched
-        .round_coverage
-        .get(app.round)
-        .copied()
-        .unwrap_or(RoundReplayCoverage::OutsideRecording);
-    let file_name = matched
-        .replay
-        .video_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| matched.replay.video_path.to_string_lossy().into_owned());
-    let resolved = app.replays.cached_backend().cloned();
-    let mpv_connected = app.replays.is_mpv_connected();
-    let mpv_paused = app.replays.live_video_state().is_some_and(|s| s.paused);
-    let is_os_default = matches!(
-        resolved,
-        Some(Ok(replay_bridge::ResolvedBackend::OsDefault))
-    ) || app.replay_player == ReplayPlayerKind::OsDefault;
-    let offset_ms = app.replay_offset_for_stem(&matched.replay.stem_key);
-    let lead_in_secs = app.replay_lead_in_secs;
-
-    let mut watch_clicked = false;
-    let mut toggle_pause_clicked = false;
-    let mut nudge_delta: Option<i32> = None;
-    let mut copy_ms: Option<u64> = None;
-    let mut open_folder_clicked = false;
-
-    let inner = Rect::from_min_max(
-        pos2(rect.left() + 24.0, rect.top() + 3.0),
-        pos2(rect.right() - 24.0, rect.bottom() - 3.0),
-    );
-    at(ui, inner, |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            match coverage {
-                RoundReplayCoverage::Covered { round_base_ms } => {
-                    let target_ms = engine::local_replays::forward_seek_ms(
-                        round_base_ms,
-                        at_ms,
-                        offset_ms,
-                        lead_in_secs,
-                        true,
-                        matched.replay.duration_s,
-                    );
-                    let watch_btn = egui::Button::new(
-                        RichText::new("Watch moment")
-                            .font(semi(12.0))
-                            .color(ORANGE_HI),
-                    )
-                    .fill(ORANGE_BG)
-                    .stroke(Stroke::new(1.0, ORANGE.gamma_multiply(0.75)))
-                    .corner_radius(4);
-                    if ui
-                        .add_sized(vec2(0.0, 24.0), watch_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Open or seek local replay at this moment (hotkey: V)")
-                        .clicked()
-                    {
-                        watch_clicked = true;
-                    }
-
-                    if mpv_connected {
-                        let pp_label = if mpv_paused { "Play" } else { "Pause" };
-                        let pp_btn =
-                            egui::Button::new(RichText::new(pp_label).font(semi(11.5)).color(INK))
-                                .fill(SURFACE2)
-                                .stroke(Stroke::new(1.0, INFO.gamma_multiply(0.6)))
-                                .corner_radius(4);
-                        if ui
-                            .add_sized(vec2(0.0, 24.0), pp_btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Toggle mpv playback (hotkey: Space)")
-                            .clicked()
-                        {
-                            toggle_pause_clicked = true;
-                        }
-                    }
-
-                    let ts = replay_bridge::format_mm_ss(target_ms);
-                    ui.label(RichText::new(ts).font(monob(12.5)).color(INK));
-                    if lead_in_secs > 0 {
-                        ui.label(
-                            RichText::new(format!("(-{lead_in_secs}s lead-in)"))
-                                .font(body(11.0))
-                                .color(MUTED),
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    let minus_btn =
-                        egui::Button::new(RichText::new("−0.5 s").font(mono(11.0)).color(INK2))
-                            .fill(SURFACE)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(4);
-                    if ui
-                        .add_sized(vec2(0.0, 22.0), minus_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Shift replay sync offset earlier by 0.5 s")
-                        .clicked()
-                    {
-                        nudge_delta = Some(-500);
-                    }
-                    ui.label(
-                        RichText::new(format_sync_offset(offset_ms))
-                            .font(mono(11.5))
-                            .color(if offset_ms != 0 { INFO } else { MUTED }),
-                    )
-                    .on_hover_text("Saved per-replay sync offset");
-                    let plus_btn =
-                        egui::Button::new(RichText::new("+0.5 s").font(mono(11.0)).color(INK2))
-                            .fill(SURFACE)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(4);
-                    if ui
-                        .add_sized(vec2(0.0, 22.0), plus_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Shift replay sync offset later by 0.5 s")
-                        .clicked()
-                    {
-                        nudge_delta = Some(500);
-                    }
-
-                    ui.add_space(4.0);
-                    let copy_btn = egui::Button::new(
-                        RichText::new("Copy time")
-                            .font(semi(11.5))
-                            .color(if is_os_default { INK } else { INK2 }),
-                    )
-                    .fill(if is_os_default { SURFACE2 } else { SURFACE })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_os_default { BORDER_HI } else { BORDER },
-                    ))
-                    .corner_radius(4);
-                    if ui
-                        .add_sized(vec2(0.0, 22.0), copy_btn)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Copy target video timestamp to clipboard")
-                        .clicked()
-                    {
-                        copy_ms = Some(target_ms);
-                    }
-                }
-                RoundReplayCoverage::OutsideRecording => {
-                    let disabled_watch = egui::Button::new(
-                        RichText::new("Watch moment").font(semi(12.0)).color(MUTED),
-                    )
-                    .fill(WELL)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(4);
-                    ui.add_enabled(false, disabled_watch);
-
-                    let disabled_minus =
-                        egui::Button::new(RichText::new("−0.5 s").font(mono(11.0)).color(MUTED))
-                            .fill(WELL)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(4);
-                    ui.add_enabled(false, disabled_minus);
-                    let disabled_plus =
-                        egui::Button::new(RichText::new("+0.5 s").font(mono(11.0)).color(MUTED))
-                            .fill(WELL)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(4);
-                    ui.add_enabled(false, disabled_plus);
-
-                    ui.label(
-                        RichText::new("Round outside recording")
-                            .font(semi(12.0))
-                            .color(GOLD),
-                    )
-                    .on_hover_text(format!(
-                        "This round's wall-clock start falls outside {file_name}."
-                    ));
-                }
-            }
-
-            let folder_btn =
-                egui::Button::new(RichText::new("Open folder").font(body(11.5)).color(INK2))
-                    .fill(SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(4);
-            if ui
-                .add_sized(vec2(0.0, 22.0), folder_btn)
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("Open folder containing {file_name}"))
-                .clicked()
-            {
-                open_folder_clicked = true;
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (pill_text, fg, bg, border) = match resolved.as_ref() {
-                    Some(Ok(replay_bridge::ResolvedBackend::Mpv(_))) if mpv_connected => {
-                        ("mpv · Sync", INFO, WELL, INFO.gamma_multiply(0.65))
-                    }
-                    Some(Ok(b)) => (b.pill_label(), INK2, SURFACE, BORDER_HI),
-                    Some(Err(_)) => ("Player unavailable", GOLD, NEUTRAL_BG, BORDER_HI),
-                    None => (app.replay_player.label(), MUTED, SURFACE, BORDER),
-                };
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(pill_text.into(), semi(11.5), fg);
-                let pw = g.size().x + 16.0;
-                let (pr, presp) = ui.allocate_exact_size(vec2(pw, 22.0), Sense::hover());
-                pill(ui.painter(), pr, pill_text, semi(11.5), fg, bg, border);
-                presp.on_hover_text(format!("Matched replay: {file_name}"));
-            });
-        });
-    });
-
-    if watch_clicked {
-        app.launch_or_seek_replay_at(at_ms, true, false, now);
-    } else if toggle_pause_clicked {
-        app.toggle_replay_pause();
-    } else if let Some(delta) = nudge_delta {
-        app.nudge_replay_offset(delta, now);
-    } else if let Some(ms) = copy_ms {
-        app.copy_replay_timestamp(ui.ctx(), ms, now);
-    } else if open_folder_clicked && let Some(parent) = matched.replay.video_path.parent() {
-        crate::paths::open_folder(parent);
-    }
-}
-
 fn section(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(semi(12.0)).color(MUTED));
 }
@@ -1063,6 +1005,7 @@ fn deaths_tab(
     r: &Round,
     mistakes: &[Mistake],
     on: Option<&str>,
+    matched: Option<&MatchedReplay>,
     now: f64,
 ) {
     lobby_toggle(app, ui, r);
@@ -1072,26 +1015,46 @@ fn deaths_tab(
             Some("death.d1" | "death.d2" | "death.d3" | "trk.held")
         )
     }) {
-        card_for(app, ui, m, on, now);
+        card_for(app, ui, m, on, matched, now);
     }
     let Some(d) = &r.death else {
         wrapped(ui, "You did not die in this round.", body(14.0), INK2);
         return;
     };
+    let death_vref =
+        matched.map(|mr| resolve_card_video_ref(app, mr, d.at_ms, MistakeTimeKind::DeathWindow));
     card(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        if ui
-            .link(
-                RichText::new(format!("You died at {}", clock(d.at_ms)))
-                    .font(semi(14.0))
-                    .color(LOSS),
-            )
-            .clicked()
-        {
-            app.set_focus(app.round, d.at_ms, now);
-            if app.replays.is_mpv_connected() {
-                app.launch_or_seek_replay_at(d.at_ms, true, false, now);
+        let mut watch_death = false;
+        ui.horizontal(|ui| {
+            if ui
+                .link(
+                    RichText::new(format!("You died at {}", clock(d.at_ms)))
+                        .font(semi(14.0))
+                        .color(LOSS),
+                )
+                .clicked()
+            {
+                app.set_focus(app.round, d.at_ms, now);
+                app.inspect_replay_at(
+                    d.at_ms,
+                    MistakeTimeKind::DeathWindow,
+                    true,
+                    true,
+                    false,
+                    now,
+                );
             }
+            if let Some(ref vref) = death_vref {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (c, _) = moment_watch_chip(ui, vref, true);
+                    watch_death = c;
+                });
+            }
+        });
+        if watch_death {
+            app.set_focus(app.round, d.at_ms, now);
+            app.watch_mistake_at(d.at_ms, MistakeTimeKind::DeathWindow, true, now);
         }
         ui.label(
             RichText::new("Damage in the last 5 s, overkill removed, absorbs excluded")
@@ -1264,8 +1227,19 @@ fn cooldowns_tab(app: &mut App, ui: &mut Ui, r: &Round) {
     }
 }
 
-fn event_line(ui: &mut Ui, at_ms: u32, text: &str, color: egui::Color32, tip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+fn event_line(
+    ui: &mut Ui,
+    at_ms: u32,
+    text: &str,
+    color: egui::Color32,
+    tip: &str,
+    video_ref: Option<&MomentVideoRef>,
+) -> (bool, bool) {
+    let mut watch_clicked = false;
+    let mut row_clicked = false;
+    let avail_w = ui.available_width();
+    let chip_reserve = if video_ref.is_some() { 64.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, 24.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
         p.rect_filled(rect, 3.0, SURFACE2);
@@ -1285,16 +1259,37 @@ fn event_line(ui: &mut Ui, at_ms: u32, text: &str, color: egui::Color32, tip: &s
         text,
         body(12.5),
         INK,
-        rect.width() - 50.0,
+        (rect.width() - 50.0 - chip_reserve).max(24.0),
     );
-    resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    let mut chip_hovered = false;
+    if let Some(vref) = video_ref {
+        let chip_rect = Rect::from_min_max(
+            pos2(rect.right() - chip_reserve, rect.top() + 2.0),
+            pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+        );
+        at(ui, chip_rect, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (c, h) = moment_watch_chip(ui, vref, true);
+                watch_clicked = c;
+                chip_hovered = h;
+            });
+        });
+    }
+    if !chip_hovered
+        && resp
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    {
+        row_clicked = true;
+    }
+    (row_clicked, watch_clicked)
 }
 
-fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
+fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, matched: Option<&MatchedReplay>, now: f64) {
     ui.spacing_mut().item_spacing.y = 1.0;
     let mut go = None;
+    let mut watch_at = None;
     let landed = r.kicks.iter().filter(|k| k.landed).count();
     section(ui, &format!("KICKS · {landed} of {} landed", r.kicks.len()));
     for k in &r.kicks {
@@ -1309,7 +1304,12 @@ fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
             short_label(&k.target),
             k.display_reason()
         );
-        if event_line(ui, k.at_ms, &text, color, &tip) {
+        let vref = matched
+            .map(|mr| resolve_card_video_ref(app, mr, k.at_ms, MistakeTimeKind::PointInTime));
+        let (insp, watch) = event_line(ui, k.at_ms, &text, color, &tip, vref.as_ref());
+        if watch {
+            watch_at = Some(k.at_ms);
+        } else if insp {
             go = Some(k.at_ms);
         }
     }
@@ -1325,7 +1325,19 @@ fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
             c.caster_class,
             secs1(c.duration_ms)
         );
-        if event_line(ui, c.at_ms, &text, class_color(&c.caster_class), &text) {
+        let vref = matched
+            .map(|mr| resolve_card_video_ref(app, mr, c.at_ms, MistakeTimeKind::PointInTime));
+        let (insp, watch) = event_line(
+            ui,
+            c.at_ms,
+            &text,
+            class_color(&c.caster_class),
+            &text,
+            vref.as_ref(),
+        );
+        if watch {
+            watch_at = Some(c.at_ms);
+        } else if insp {
             go = Some(c.at_ms);
         }
     }
@@ -1340,7 +1352,12 @@ fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
         } else {
             format!("Cleared {}", t.removed.join(", "))
         };
-        if event_line(ui, t.at_ms, &text, GOLD, &text) {
+        let vref = matched
+            .map(|mr| resolve_card_video_ref(app, mr, t.at_ms, MistakeTimeKind::PointInTime));
+        let (insp, watch) = event_line(ui, t.at_ms, &text, GOLD, &text, vref.as_ref());
+        if watch {
+            watch_at = Some(t.at_ms);
+        } else if insp {
             go = Some(t.at_ms);
         }
     }
@@ -1353,16 +1370,22 @@ fn events_tab(app: &mut App, ui: &mut Ui, r: &Round, now: f64) {
                 "{} confidence, {:.0} yd. {}",
                 k.confidence, k.distance_yd, k.note
             );
-            if event_line(ui, k.at_ms, &text, MUTED, &tip) {
+            let vref = matched
+                .map(|mr| resolve_card_video_ref(app, mr, k.at_ms, MistakeTimeKind::PointInTime));
+            let (insp, watch) = event_line(ui, k.at_ms, &text, MUTED, &tip, vref.as_ref());
+            if watch {
+                watch_at = Some(k.at_ms);
+            } else if insp {
                 go = Some(k.at_ms);
             }
         }
     }
-    if let Some(at) = go {
+    if let Some(at) = watch_at {
         app.set_focus(app.round, at, now);
-        if app.replays.is_mpv_connected() {
-            app.launch_or_seek_replay_at(at, true, false, now);
-        }
+        app.watch_mistake_at(at, MistakeTimeKind::PointInTime, false, now);
+    } else if let Some(at) = go {
+        app.set_focus(app.round, at, now);
+        app.inspect_replay_at(at, MistakeTimeKind::PointInTime, true, false, false, now);
     }
 }
 
@@ -1378,19 +1401,32 @@ fn stage(
     selected: Option<&Mistake>,
     on: Option<&str>,
     at_ms: u32,
+    time_kind: MistakeTimeKind,
+    matched: Option<&MatchedReplay>,
     now: f64,
 ) {
     let compact = main.height() < 560.0;
-    let gap = if compact { 10.0 } else { 12.0 };
-    // Preserve >= 260 px for verdict_strip + arena_card + casts_card at 1180x720 (DN4 / MT-N4).
-    let max_timeline_h = (main.height() - 260.0 - gap).max(150.0);
-    let timeline_h = if app.timeline_expanded {
-        (main.height() * 0.46)
-            .clamp(260.0, 340.0)
-            .min(max_timeline_h)
+    let gap = if compact { 8.0 } else { 10.0 };
+    // Variant A vertical budget (G1, G2): keep `verdict_strip <= 100 px` at 1180x720
+    // and reserve >= 256 px below timeline+verdict so all 6 Arena State units and >= 3 Casts rows fit unclipped.
+    let verdict_h = if matched.is_some() {
+        98.0
+    } else if compact {
+        86.0
     } else {
-        (main.height() * 0.30)
-            .clamp(168.0, 224.0)
+        88.0
+    };
+    let min_bottom_h = if compact { 256.0 } else { 290.0 };
+    let max_timeline_h = (main.height() - verdict_h - min_bottom_h - 2.0 * gap).max(150.0);
+    let timeline_h = if app.timeline_expanded {
+        (main.height() * 0.44)
+            .clamp(240.0, 320.0)
+            .min(max_timeline_h)
+    } else if compact {
+        164.0_f32.min(max_timeline_h)
+    } else {
+        (main.height() * 0.28)
+            .clamp(176.0, 200.0)
             .min(max_timeline_h)
     };
     let timeline = Rect::from_min_size(main.min, vec2(main.width(), timeline_h));
@@ -1409,7 +1445,12 @@ fn stage(
                     || m.impact != engine::MistakeImpact::Opportunity
             })
             .collect();
-    card_in(ui, timeline, true, |ui| {
+    let card_pad = if compact {
+        vec2(12.0, 9.0)
+    } else {
+        vec2(14.0, 11.0)
+    };
+    card_in_padded(ui, timeline, true, card_pad, |ui| {
         crate::timeline::show(
             app,
             ui,
@@ -1424,34 +1465,28 @@ fn stage(
             &[],
         );
     });
-    let has_target = selected.and_then(|m| m.target.as_deref()).is_some();
-    let long_tip = selected.is_some_and(|m| m.tip.len() > 95);
-    let verdict_h = match (compact, has_target, long_tip) {
-        (_, true, true) => 124.0,
-        (_, true, false) => 106.0,
-        (true, false, true) => 104.0,
-        (true, false, false) => 84.0,
-        (false, false, true) => 108.0,
-        (false, false, false) => 88.0,
-    };
     let verdict = Rect::from_min_size(
         pos2(main.left(), timeline.bottom() + gap),
         vec2(main.width(), verdict_h),
     );
-    verdict_strip(app, ui, verdict, &r.id, selected, at_ms, now);
+    verdict_strip(
+        app, ui, verdict, &r.id, selected, at_ms, time_kind, matched, now,
+    );
     let top = verdict.bottom() + gap;
-    let half = (main.width() - 16.0) / 2.0;
+    let col_gap = if compact { 10.0 } else { 14.0 };
+    let half = (main.width() - col_gap) / 2.0;
     let left = Rect::from_min_max(
         pos2(main.left(), top),
         pos2(main.left() + half, main.bottom()),
     );
-    let right = Rect::from_min_max(pos2(left.right() + 16.0, top), main.max);
-    card_in(ui, left, false, |ui| arena_card(ui, &t, at_ms));
-    card_in(ui, right, false, |ui| {
+    let right = Rect::from_min_max(pos2(left.right() + col_gap, top), main.max);
+    card_in_padded(ui, left, false, card_pad, |ui| arena_card(ui, &t, at_ms));
+    card_in_padded(ui, right, false, card_pad, |ui| {
         casts_card(app, ui, &t, r, selected, at_ms)
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verdict_strip(
     app: &mut App,
     ui: &mut Ui,
@@ -1459,6 +1494,8 @@ fn verdict_strip(
     round_id: &str,
     selected: Option<&Mistake>,
     at_ms: u32,
+    time_kind: MistakeTimeKind,
+    matched: Option<&MatchedReplay>,
     now: f64,
 ) {
     let p = ui.painter().clone();
@@ -1472,52 +1509,137 @@ fn verdict_strip(
         1.5,
         ORANGE,
     );
-    let clock_box = Rect::from_min_size(
-        pos2(rect.right() - 100.0, rect.center().y - 22.0),
-        vec2(80.0, 44.0),
-    );
-    p.rect_filled(clock_box, 6.0, WELL);
-    p.rect_stroke(
-        clock_box,
-        6.0,
-        Stroke::new(1.0, BORDER_HI),
-        StrokeKind::Inside,
-    );
-    p.text(
-        clock_box.center(),
-        Align2::CENTER_CENTER,
-        clock(at_ms),
-        monob(20.0),
-        INK,
-    );
 
-    // R27: Fair / Not fair calibration controls for owner findings.
-    let mut text_right = clock_box.left() - 16.0;
+    let has_replay = matched.is_some();
+    let top_band = if has_replay {
+        Rect::from_min_max(
+            pos2(rect.left() + 14.0, rect.top() + 5.0),
+            pos2(rect.right() - 12.0, rect.top() + 59.0),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(rect.left() + 16.0, rect.top() + 5.0),
+            pos2(rect.right() - 14.0, rect.bottom() - 5.0),
+        )
+    };
+
+    // Right-side calibration controls (`Fair` | `Not fair`), plus compact round clock & unmatched
+    // `No replay` fallback pill when no replay is matched (zero extra strip height).
+    let mut text_right = top_band.right();
+    if !has_replay {
+        let clock_w = 56.0;
+        let clock_h = 26.0;
+        let clock_box = Rect::from_min_size(
+            pos2(text_right - clock_w, top_band.center().y - clock_h / 2.0),
+            vec2(clock_w, clock_h),
+        );
+        p.rect_filled(clock_box, 5.0, WELL);
+        p.rect_stroke(
+            clock_box,
+            5.0,
+            Stroke::new(1.0, BORDER_HI),
+            StrokeKind::Inside,
+        );
+        p.text(
+            clock_box.center(),
+            Align2::CENTER_CENTER,
+            clock(at_ms),
+            monob(14.5),
+            INK,
+        );
+        text_right = clock_box.left() - 8.0;
+
+        // Quiet unmatched fallback when Replay Folder is configured but this match has no .mp4.
+        if app.replays_dir.is_some() && rect.width() >= 520.0 {
+            let set_w = 60.0;
+            let set_rect = Rect::from_min_size(
+                pos2(text_right - set_w, top_band.center().y - 11.0),
+                vec2(set_w, 22.0),
+            );
+            let set_resp = ui
+                .interact(
+                    set_rect,
+                    ui.scope_id().with("no-replay-settings"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open Settings -> Local Replays");
+            p.rect_filled(
+                set_rect,
+                4.0,
+                if set_resp.hovered() { SURFACE2 } else { WELL },
+            );
+            p.rect_stroke(set_rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.text(
+                set_rect.center(),
+                Align2::CENTER_CENTER,
+                "Settings",
+                body(11.0),
+                INK2,
+            );
+            if set_resp.clicked() {
+                app.page = Page::Settings;
+                app.settings_tab = crate::app::SettingsTab::Replays;
+            }
+            let nr_w = 112.0;
+            let nr_rect = Rect::from_min_size(
+                pos2(set_rect.left() - 5.0 - nr_w, top_band.center().y - 11.0),
+                vec2(nr_w, 22.0),
+            );
+            let nr_resp = ui
+                .interact(
+                    nr_rect,
+                    ui.scope_id().with("no-replay-rescan"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(
+                    "No matched local .mp4 for this match — click to rescan replay folder",
+                );
+            p.rect_filled(
+                nr_rect,
+                4.0,
+                if nr_resp.hovered() { SURFACE2 } else { WELL },
+            );
+            p.rect_stroke(nr_rect, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.text(
+                nr_rect.center(),
+                Align2::CENTER_CENTER,
+                "No replay · Rescan",
+                body(11.0),
+                MUTED,
+            );
+            if nr_resp.clicked() {
+                app.replays.request_rescan();
+            }
+            text_right = nr_rect.left() - 8.0;
+        }
+    }
+
     if let Some(m) = selected
         && m.who.is_none()
         && rect.width() >= 480.0
     {
         use crate::paths::CalibrationVerdict;
         let current = app.calibration.verdict_for_mistake(round_id, m);
-        let btn_h = 24.0;
-        let not_fair_w = 66.0;
-        let fair_w = 46.0;
-        let gap = 6.0;
+        let btn_h = 22.0;
+        let not_fair_w = 62.0;
+        let fair_w = 42.0;
+        let gap = 5.0;
+        let btn_y = if has_replay {
+            top_band.top() + 8.0
+        } else {
+            top_band.center().y - btn_h / 2.0
+        };
         let not_fair_rect = Rect::from_min_size(
-            pos2(
-                clock_box.left() - 14.0 - not_fair_w,
-                rect.center().y - btn_h / 2.0,
-            ),
+            pos2(text_right - not_fair_w, btn_y),
             vec2(not_fair_w, btn_h),
         );
         let fair_rect = Rect::from_min_size(
-            pos2(
-                not_fair_rect.left() - gap - fair_w,
-                rect.center().y - btn_h / 2.0,
-            ),
+            pos2(not_fair_rect.left() - gap - fair_w, btn_y),
             vec2(fair_w, btn_h),
         );
-        text_right = fair_rect.left() - 14.0;
+        text_right = fair_rect.left() - 10.0;
 
         let draw_btn = |ui: &mut Ui,
                         r: Rect,
@@ -1554,7 +1676,7 @@ fn verdict_strip(
             let fg = if active { fg_on } else { INK2 };
             p.rect_filled(r, 4.0, fill);
             p.rect_stroke(r, 4.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
-            p.text(r.center(), Align2::CENTER_CENTER, label, semi(11.5), fg);
+            p.text(r.center(), Align2::CENTER_CENTER, label, semi(11.0), fg);
             resp.clicked()
         };
 
@@ -1586,9 +1708,11 @@ fn verdict_strip(
         }
     }
 
-    let inner = Rect::from_min_max(
-        pos2(rect.left() + 24.0, rect.top() + 4.0),
-        pos2(text_right.max(rect.left() + 80.0), rect.bottom() - 4.0),
+    // Top-band text: 2 strict lines max (Headline [+ compact inline Target pill] + NEXT MATCH tip).
+    // Eliminates duplicate 3-line Target stacking so verdict_strip stays <= 100 px at 1180x720 (G1, L3).
+    let text_rect = Rect::from_min_max(
+        top_band.min,
+        pos2(text_right.max(top_band.left() + 80.0), top_band.bottom()),
     );
     let text = selected.map_or("No mistake at this second.".to_string(), |m| m.text.clone());
     let target_line = selected
@@ -1596,28 +1720,38 @@ fn verdict_strip(
         .map(|t| format!("Target: {t}"));
     let tip = selected.map(|m| m.tip.clone()).filter(|t| !t.is_empty());
     let is_dismissed = selected.is_some_and(|m| m.dismissed);
-    let mut head = egui::text::LayoutJob::simple(text.clone(), display(16.0), INK, inner.width());
-    head.wrap.max_rows = 2;
-    let head = p.layout_job(head);
-    let target_galley = target_line.as_ref().map(|tl| {
-        let mut j = egui::text::LayoutJob::simple(tl.clone(), semi(12.0), INK2, inner.width());
-        j.wrap.max_rows = 1;
-        p.layout_job(j)
-    });
+
+    let clip = p.with_clip_rect(text_rect);
+    let mut head_job = egui::text::LayoutJob::default();
+    head_job.append(&text, 0.0, egui::TextFormat::simple(semi(14.5), INK));
+    if let Some(ref tl) = target_line {
+        head_job.append("   ", 0.0, egui::TextFormat::simple(body(11.5), MUTED));
+        head_job.append(tl, 0.0, egui::TextFormat::simple(body(11.5), INK2));
+    }
+    head_job.wrap.max_width = text_rect.width();
+    head_job.wrap.max_rows = 1;
+    head_job.wrap.break_anywhere = true;
+    head_job.wrap.overflow_character = Some('…');
+    let head = p.layout_job(head_job);
+
+    let next_max_rows = if has_replay { 2 } else { 4 };
+    let next_font_size = 11.5;
     let next = if is_dismissed {
         let mut j = egui::text::LayoutJob::default();
         j.append(
             "DISMISSED  ",
             0.0,
-            egui::TextFormat::simple(semi(12.5), GOLD),
+            egui::TextFormat::simple(semi(11.0), GOLD),
         );
         j.append(
             "Dismissed locally — click Not fair again to restore",
             0.0,
-            egui::TextFormat::simple(body(13.0), INK2),
+            egui::TextFormat::simple(body(next_font_size), INK2),
         );
-        j.wrap.max_width = inner.width();
-        j.wrap.max_rows = 2;
+        j.wrap.max_width = text_rect.width();
+        j.wrap.max_rows = next_max_rows;
+        j.wrap.break_anywhere = has_replay;
+        j.wrap.overflow_character = has_replay.then_some('…');
         Some(p.layout_job(j))
     } else {
         tip.as_ref().map(|t| {
@@ -1625,31 +1759,27 @@ fn verdict_strip(
             j.append(
                 "NEXT MATCH  ",
                 0.0,
-                egui::TextFormat::simple(semi(12.5), ORANGE_HI),
+                egui::TextFormat::simple(semi(11.0), ORANGE_HI),
             );
-            j.append(t, 0.0, egui::TextFormat::simple(body(13.0), INK2));
-            j.wrap.max_width = inner.width();
-            j.wrap.max_rows = 3;
+            j.append(t, 0.0, egui::TextFormat::simple(body(next_font_size), INK2));
+            j.wrap.max_width = text_rect.width();
+            j.wrap.max_rows = next_max_rows;
+            if has_replay {
+                j.wrap.break_anywhere = true;
+                j.wrap.overflow_character = Some('…');
+            }
             p.layout_job(j)
         })
     };
-    let h = head.size().y
-        + target_galley.as_ref().map_or(0.0, |g| g.size().y + 3.0)
-        + next.as_ref().map_or(0.0, |n| n.size().y + 4.0);
-    let mut y = (rect.center().y - h / 2.0).max(rect.top() + 2.0);
-    let clip = p.with_clip_rect(rect);
+
+    let content_h = head.size().y + next.as_ref().map_or(0.0, |n| n.size().y + 3.0);
+    let mut y = (top_band.center().y - content_h / 2.0).max(top_band.top());
     let head_h = head.size().y;
-    clip.galley(pos2(inner.left(), y), head, INK);
+    clip.galley(pos2(text_rect.left(), y), head, INK);
     y += head_h;
-    if let Some(tg) = target_galley {
-        y += 3.0;
-        let tg_h = tg.size().y;
-        clip.galley(pos2(inner.left(), y), tg, INK2);
-        y += tg_h;
-    }
     if let Some(n) = next {
-        y += 4.0;
-        clip.galley(pos2(inner.left(), y), n, INK2);
+        y += 3.0;
+        clip.galley(pos2(text_rect.left(), y), n, INK2);
     }
     let all = match (&target_line, &tip) {
         (Some(tl), Some(t)) => format!("{text}\n{tl}\n\nNext match: {t}"),
@@ -1657,8 +1787,770 @@ fn verdict_strip(
         (None, Some(t)) => format!("{text}\n\nNext match: {t}"),
         (None, None) => text,
     };
-    ui.interact(inner, ui.scope_id().with("verdict"), Sense::hover())
+    ui.interact(text_rect, ui.scope_id().with("verdict"), Sense::hover())
         .on_hover_text(all);
+
+    // Variant A Integrated Video Action Dock (bottom band of `verdict_strip`, height ~30 px).
+    if let Some(mr) = matched {
+        let div_y = top_band.bottom() + 2.5;
+        p.hline(
+            (rect.left() + 14.0)..=(rect.right() - 12.0),
+            div_y,
+            Stroke::new(1.0, BORDER),
+        );
+        let dock_rect = Rect::from_min_max(
+            pos2(rect.left() + 14.0, div_y + 2.5),
+            pos2(rect.right() - 12.0, rect.bottom() - 4.0),
+        );
+        verdict_video_dock(app, ui, dock_rect, mr, selected, at_ms, time_kind, now);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verdict_video_dock(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    matched: &MatchedReplay,
+    selected: Option<&Mistake>,
+    at_ms: u32,
+    time_kind: MistakeTimeKind,
+    now: f64,
+) {
+    let vref = resolve_card_video_ref(app, matched, at_ms, time_kind);
+    let playable = vref.exact_video_ms.is_some();
+    let offset_ms = app.replay_offset_for_stem(&matched.replay.stem_key);
+    let resolved = app.replays.cached_backend().cloned();
+    let is_mpv_backend = matches!(resolved, Some(Ok(replay_bridge::ResolvedBackend::Mpv(_))))
+        || app.replays.is_mpv_connected();
+    let mpv_connected = app.replays.is_mpv_connected();
+    let mpv_paused = app.replays.live_video_state().is_some_and(|s| s.paused);
+    let live_video_matches = app
+        .replays
+        .live_video_state()
+        .is_some_and(|s| s.connected && s.video_path == matched.replay.video_path);
+    let file_name = matched
+        .replay
+        .video_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| matched.replay.video_path.to_string_lossy().into_owned());
+
+    let mut watch_clicked = false;
+    let mut toggle_pause_clicked = false;
+    let mut toggle_loop_clicked = false;
+    let mut set_speed_to: Option<ReplaySpeed> = None;
+
+    let mut gate_jump_clicked = false;
+    let mut cal_gate_clicked = false;
+    let mut cal_mistake_clicked = false;
+    let mut nudge_delta: Option<i32> = None;
+    let mut reset_offset_clicked = false;
+    let mut copy_ms: Option<u64> = None;
+    let mut open_folder_clicked = false;
+
+    let (pill_text, pill_fg, pill_bg, pill_bd) = match resolved.as_ref() {
+        Some(Ok(replay_bridge::ResolvedBackend::Mpv(_))) if mpv_connected => {
+            ("● mpv live", INFO, WELL, INFO.gamma_multiply(0.65))
+        }
+        Some(Ok(b)) => (b.pill_label(), INK2, SURFACE2, BORDER_HI),
+        Some(Err(_)) => ("Player unavailable", GOLD, NEUTRAL_BG, BORDER_HI),
+        None => (app.replay_player.label(), MUTED, SURFACE2, BORDER),
+    };
+    let pill_w = ui
+        .painter()
+        .layout_no_wrap(pill_text.into(), semi(11.0), pill_fg)
+        .size()
+        .x
+        + 16.0;
+    let sync_label = format!("Sync {} ▾", format_sync_offset(offset_ms));
+    let sync_w = ui
+        .painter()
+        .layout_no_wrap(sync_label.clone(), mono(11.0), INK)
+        .size()
+        .x
+        + 16.0;
+    let right_group_w = sync_w + 6.0 + pill_w;
+
+    at(ui, rect, |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+
+            // 1. Primary `▶ Watch mistake` CTA (sole orange CTA in the dock)
+            let watch_btn = egui::Button::new(
+                RichText::new("▶ Watch mistake")
+                    .font(semi(11.5))
+                    .color(if playable { BG } else { MUTED }),
+            )
+            .fill(if playable { ORANGE } else { WELL })
+            .stroke(Stroke::new(1.0, if playable { ORANGE } else { BORDER }))
+            .corner_radius(4);
+            if ui
+                .add_enabled(playable, watch_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Launch or seek local replay at this moment (hotkey: V)")
+                .clicked()
+            {
+                watch_clicked = true;
+            }
+
+            // 2. Paired `Video MM:SS · Watch MM:SS` readout pill
+            let (readout_text, readout_fg, readout_bg, readout_bd) = match vref.status {
+                MomentVideoStatus::InRecording | MomentVideoStatus::ClampedToStart { .. } => {
+                    let exact_ts = replay_bridge::format_mm_ss(
+                        vref.exact_video_ms.unwrap_or(vref.watch_start_ms),
+                    );
+                    let watch_ts = replay_bridge::format_mm_ss(vref.watch_start_ms);
+                    let lead = format_applied_lead_in(vref.applied_lead_in_ms);
+                    let text = match vref.time_kind {
+                        MistakeTimeKind::RoundSpan => {
+                            format!("Round span · Video {exact_ts} (Gate 0:00)")
+                        }
+                        MistakeTimeKind::WindowEnd => {
+                            if lead.is_empty() {
+                                format!("Idle end {exact_ts} · Watch {watch_ts}")
+                            } else {
+                                format!("Idle end {exact_ts} · Watch {watch_ts} ({lead})")
+                            }
+                        }
+                        MistakeTimeKind::PointInTime | MistakeTimeKind::DeathWindow => {
+                            if lead.is_empty() {
+                                format!("Video {exact_ts} · Watch {watch_ts}")
+                            } else {
+                                format!("Video {exact_ts} · Watch {watch_ts} ({lead})")
+                            }
+                        }
+                    };
+                    (text, INK, WELL, BORDER_HI)
+                }
+                MomentVideoStatus::AfterRecordingEnd { overshoot_ms } => {
+                    let over_s = (overshoot_ms as f64 / 1_000.0).ceil() as u64;
+                    (
+                        format!("Past video end (+{over_s}s)"),
+                        LOSS,
+                        LOSS_BG,
+                        LOSS_BORDER,
+                    )
+                }
+                MomentVideoStatus::BeforeRecordingStart { shortfall_ms } => {
+                    let short_s = (shortfall_ms as f64 / 1_000.0).ceil() as u64;
+                    (
+                        format!("Before recording (-{short_s}s)"),
+                        LOSS,
+                        LOSS_BG,
+                        LOSS_BORDER,
+                    )
+                }
+                MomentVideoStatus::RoundOutside(_) => (
+                    "Round outside recording".into(),
+                    GOLD,
+                    NEUTRAL_BG,
+                    GOLD.gamma_multiply(0.45),
+                ),
+            };
+            let rg = ui
+                .painter()
+                .layout_no_wrap(readout_text.clone(), mono(11.0), readout_fg);
+            let rw = rg.size().x + 14.0;
+            let (rr, _) = ui.allocate_exact_size(vec2(rw, 22.0), Sense::hover());
+            pill(
+                ui.painter(),
+                rr,
+                &readout_text,
+                mono(11.0),
+                readout_fg,
+                readout_bg,
+                readout_bd,
+            );
+
+            // 3. mpv Transport: Play/Pause, Loop (L), Speed (0.5x / 0.75x / 1x)
+            let pp_label = if mpv_connected && !mpv_paused {
+                "⏸"
+            } else {
+                "▶"
+            };
+            let pp_btn = egui::Button::new(
+                RichText::new(pp_label)
+                    .font(semi(11.0))
+                    .color(if mpv_connected { INK } else { MUTED }),
+            )
+            .fill(if mpv_connected { SURFACE2 } else { WELL })
+            .stroke(Stroke::new(
+                1.0,
+                if mpv_connected { BORDER_HI } else { BORDER },
+            ))
+            .corner_radius(4);
+            if ui
+                .add_enabled(mpv_connected, pp_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if mpv_connected {
+                    "Toggle mpv playback (hotkey: Space)"
+                } else {
+                    "Play/Pause requires live mpv playback"
+                })
+                .clicked()
+            {
+                toggle_pause_clicked = true;
+            }
+
+            let selection_loop_eligible =
+                app.is_active_selection_loop_eligible(app.round, selected);
+            let loop_eligible = is_mpv_backend
+                && playable
+                && selection_loop_eligible
+                && vref.time_kind != MistakeTimeKind::RoundSpan;
+            let loop_on = app.replay_loop_mistake && loop_eligible;
+            let loop_btn = egui::Button::new(
+                RichText::new("Loop L")
+                    .font(semi(10.8))
+                    .color(if loop_on {
+                        INFO
+                    } else if loop_eligible {
+                        INK2
+                    } else {
+                        MUTED
+                    }),
+            )
+            .fill(if loop_on {
+                INFO.gamma_multiply(0.15)
+            } else if loop_eligible {
+                SURFACE2
+            } else {
+                WELL
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if loop_on {
+                    INFO.gamma_multiply(0.6)
+                } else if loop_eligible {
+                    BORDER_HI
+                } else {
+                    BORDER
+                },
+            ))
+            .corner_radius(4);
+            if ui
+                .add_enabled(loop_eligible, loop_btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if loop_eligible {
+                    "Loop around the selected mistake window (hotkey: L)"
+                } else if !is_mpv_backend {
+                    "Mistake Loop requires mpv"
+                } else {
+                    "Loop unavailable for round-span or out-of-recording moments"
+                })
+                .clicked()
+            {
+                toggle_loop_clicked = true;
+            }
+
+            for sp in ReplaySpeed::ALL {
+                let sp_active = is_mpv_backend && app.replay_speed == sp;
+                let sp_btn = egui::Button::new(
+                    RichText::new(sp.label())
+                        .font(mono(10.5))
+                        .color(if sp_active {
+                            INFO
+                        } else if is_mpv_backend {
+                            INK2
+                        } else {
+                            MUTED
+                        }),
+                )
+                .fill(if sp_active {
+                    INFO.gamma_multiply(0.15)
+                } else if is_mpv_backend {
+                    SURFACE2
+                } else {
+                    WELL
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if sp_active {
+                        INFO.gamma_multiply(0.55)
+                    } else {
+                        BORDER
+                    },
+                ))
+                .corner_radius(3.5);
+                if ui
+                    .add_enabled(is_mpv_backend, sp_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if is_mpv_backend {
+                        format!("Set mpv playback speed to {}", sp.label())
+                    } else {
+                        "Playback speed control requires mpv".into()
+                    })
+                    .clicked()
+                {
+                    set_speed_to = Some(sp);
+                }
+            }
+
+            // 4. Center filler at 1440x900 so unoccupied gap stays <= 240 px (G3) on both mpv & ffplay.
+            let remaining_before_right = ui.available_width() - right_group_w - 8.0;
+            if remaining_before_right >= 150.0 {
+                if is_mpv_backend && playable && vref.loop_end_ms > vref.watch_start_ms {
+                    let bar_w = remaining_before_right.clamp(130.0, 190.0);
+                    let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 20.0), Sense::hover());
+                    let p = ui.painter();
+                    let start_ts = replay_bridge::format_mm_ss(vref.watch_start_ms);
+                    let end_ts = replay_bridge::format_mm_ss(vref.loop_end_ms);
+                    let sg = p.layout_no_wrap(start_ts, mono(10.0), MUTED);
+                    let eg = p.layout_no_wrap(end_ts, mono(10.0), MUTED);
+                    let sw = sg.size().x;
+                    let ew = eg.size().x;
+                    p.galley(
+                        pos2(bar_r.left(), bar_r.center().y - sg.size().y / 2.0),
+                        sg,
+                        MUTED,
+                    );
+                    p.galley(
+                        pos2(bar_r.right() - ew, bar_r.center().y - eg.size().y / 2.0),
+                        eg,
+                        MUTED,
+                    );
+                    let track = Rect::from_min_max(
+                        pos2(bar_r.left() + sw + 6.0, bar_r.center().y - 3.0),
+                        pos2(bar_r.right() - ew - 6.0, bar_r.center().y + 3.0),
+                    );
+                    if track.width() >= 20.0 {
+                        p.rect_filled(track, 2.0, WELL);
+                        p.rect_stroke(track, 2.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                        let fill_col = if loop_on {
+                            INFO.gamma_multiply(0.55)
+                        } else {
+                            BORDER_HI
+                        };
+                        p.rect_filled(track.shrink(1.0), 1.5, fill_col);
+                        if let Some(exact) = vref.exact_video_ms {
+                            let span = (vref.loop_end_ms - vref.watch_start_ms).max(1) as f32;
+                            let frac = ((exact.saturating_sub(vref.watch_start_ms)) as f32 / span)
+                                .clamp(0.0, 1.0);
+                            let tx = track.left() + track.width() * frac;
+                            p.vline(
+                                tx,
+                                (track.top() - 2.0)..=(track.bottom() + 2.0),
+                                Stroke::new(2.0, ORANGE),
+                            );
+                        }
+                    }
+                } else if !is_mpv_backend {
+                    let hint = "mpv enables live loop & speed";
+                    let hg = ui.painter().layout_no_wrap(hint.into(), body(10.5), MUTED);
+                    let hw = hg.size().x + 14.0;
+                    if remaining_before_right >= hw + 6.0 {
+                        let (hr, _) = ui.allocate_exact_size(vec2(hw, 20.0), Sense::hover());
+                        pill(ui.painter(), hr, hint, body(10.5), MUTED, WELL, BORDER);
+                    }
+                }
+            }
+
+            // 5. Right group: `Sync 0.0 s ▾` Popover + backend status pill
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (pr, presp) = ui.allocate_exact_size(vec2(pill_w, 22.0), Sense::hover());
+                pill(
+                    ui.painter(),
+                    pr,
+                    pill_text,
+                    semi(11.0),
+                    pill_fg,
+                    pill_bg,
+                    pill_bd,
+                );
+                presp.on_hover_text(format!("Matched replay: {file_name}"));
+
+                let sync_active = offset_ms != 0 || matched.alignment.warning.is_some();
+                let sync_btn = egui::Button::new(
+                    RichText::new(&sync_label)
+                        .font(mono(11.0))
+                        .color(if offset_ms != 0 {
+                            INFO
+                        } else if matched.alignment.warning.is_some() {
+                            GOLD
+                        } else {
+                            INK
+                        }),
+                )
+                .fill(SURFACE2)
+                .stroke(Stroke::new(
+                    1.0,
+                    if sync_active {
+                        INFO.gamma_multiply(0.55)
+                    } else {
+                        BORDER_HI
+                    },
+                ))
+                .corner_radius(4);
+                let sync_resp = ui
+                    .add_sized(vec2(sync_w, 22.0), sync_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Calibrate Gate Open / Mistake sync offset, nudge, or copy video time",
+                    );
+
+                // Compact `Sync ▾` Popover (`G12`, `F1`): viewport-safe, explicit Gate & Mistake
+                // calibration, inline Play/Pause (never promising Space while open due to shell.rs:27).
+                let popup_id = ui.make_persistent_id("review_sync_popover");
+                if app.open_sync_popover {
+                    egui::Popup::open_id(ui.ctx(), popup_id);
+                    app.open_sync_popover = false;
+                }
+                egui::Popup::from_toggle_button_response(&sync_resp)
+                    .id(popup_id)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(SURFACE)
+                            .stroke(Stroke::new(1.0, BORDER_HI))
+                            .corner_radius(8)
+                            .inner_margin(Margin::same(12))
+                            .shadow(egui::Shadow {
+                                offset: [0, 8],
+                                blur: 20,
+                                spread: 0,
+                                color: egui::Color32::from_black_alpha(190),
+                            }),
+                    )
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(292.0);
+                        ui.set_max_width(308.0);
+                        ui.spacing_mut().item_spacing.y = 7.0;
+
+                        // Header: Video Sync + saved offset + filename
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Video Sync").font(semi(13.0)).color(INK));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let off_txt = format_sync_offset(offset_ms);
+                                    let og = ui.painter().layout_no_wrap(
+                                        off_txt.clone(),
+                                        monob(11.0),
+                                        if offset_ms != 0 { INFO } else { INK2 },
+                                    );
+                                    let (or, _) = ui.allocate_exact_size(
+                                        vec2(og.size().x + 12.0, 20.0),
+                                        Sense::hover(),
+                                    );
+                                    pill(
+                                        ui.painter(),
+                                        or,
+                                        &off_txt,
+                                        monob(11.0),
+                                        if offset_ms != 0 { INFO } else { INK2 },
+                                        WELL,
+                                        if offset_ms != 0 {
+                                            INFO.gamma_multiply(0.55)
+                                        } else {
+                                            BORDER_HI
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(RichText::new(&file_name).font(mono(10.5)).color(MUTED));
+
+                        // Optional SyncAlignmentInfo warning banner
+                        if let Some(warn) = matched.alignment.warning {
+                            let (w_text, w_fg, w_bg, w_bd) = match warn {
+                                SyncWarning::RecordingTruncated => (
+                                    format!(
+                                        "Recording truncated: container ends at {} (sidecar {}). Late moments disabled.",
+                                        replay_bridge::format_mm_ss(
+                                            matched.alignment.effective_duration_ms
+                                        ),
+                                        replay_bridge::format_mm_ss(
+                                            matched.alignment.sidecar_duration_ms
+                                        ),
+                                    ),
+                                    LOSS,
+                                    LOSS_BG,
+                                    LOSS_BORDER,
+                                ),
+                                SyncWarning::TimelineSkewDetected => (
+                                    "Timeline skew detected between combat log and sidecar. Calibrate on Gate Open."
+                                        .to_string(),
+                                    GOLD,
+                                    NEUTRAL_BG,
+                                    GOLD.gamma_multiply(0.5),
+                                ),
+                                SyncWarning::KeyframePreRollLikely => {
+                                    let delta_s = matched
+                                        .alignment
+                                        .duration_delta_ms
+                                        .unwrap_or(0) as f64
+                                        / 1_000.0;
+                                    (
+                                        format!(
+                                            "Container is +{delta_s:.1} s longer than sidecar (likely keyframe pre-roll)."
+                                        ),
+                                        GOLD,
+                                        NEUTRAL_BG,
+                                        GOLD.gamma_multiply(0.5),
+                                    )
+                                }
+                            };
+                            egui::Frame::new()
+                                .fill(w_bg)
+                                .stroke(Stroke::new(1.0, w_bd))
+                                .corner_radius(5)
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    wrapped(ui, &w_text, body(11.0), w_fg);
+                                });
+                        }
+
+                        // 1-Click Gate-Open landmark jump
+                        let gate_btn = egui::Button::new(
+                            RichText::new("Jump to Gate Open (0:00)")
+                                .font(semi(11.5))
+                                .color(INK),
+                        )
+                        .fill(SURFACE2)
+                        .stroke(Stroke::new(1.0, BORDER_HI))
+                        .corner_radius(4);
+                        if ui
+                            .add_sized(vec2(ui.available_width(), 26.0), gate_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            gate_jump_clicked = true;
+                        }
+
+                        // Explicit Two-Button Calibration (`Gate is here` & `Mistake is here`)
+                        ui.label(
+                            RichText::new("ONE-CLICK LIVE CALIBRATION (MPV)")
+                                .font(semi(10.0))
+                                .color(MUTED),
+                        );
+                        let can_cal_gate = live_video_matches
+                            && matches!(
+                                matched.round_coverage.get(app.round),
+                                Some(RoundReplayCoverage::Covered { .. })
+                            );
+                        let can_cal_mistake = can_cal_gate
+                            && playable
+                            && (selected.is_some() || app.last_watched_anchor.is_some());
+                        ui.horizontal(|ui| {
+                            let gate_cal = egui::Button::new(
+                                RichText::new("Gate is here")
+                                    .font(semi(11.5))
+                                    .color(if can_cal_gate { INFO } else { MUTED }),
+                            )
+                            .fill(if can_cal_gate {
+                                INFO.gamma_multiply(0.14)
+                            } else {
+                                WELL
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if can_cal_gate {
+                                    INFO.gamma_multiply(0.55)
+                                } else {
+                                    BORDER
+                                },
+                            ))
+                            .corner_radius(4);
+                            if ui
+                                .add_enabled(can_cal_gate, gate_cal)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Lock Round 0:00 (Gate Open) to mpv's current frame",
+                                )
+                                .clicked()
+                            {
+                                cal_gate_clicked = true;
+                            }
+                            let mis_cal = egui::Button::new(
+                                RichText::new("Mistake is here")
+                                    .font(semi(11.5))
+                                    .color(if can_cal_mistake { INK } else { MUTED }),
+                            )
+                            .fill(if can_cal_mistake { SURFACE2 } else { WELL })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if can_cal_mistake { BORDER_HI } else { BORDER },
+                            ))
+                            .corner_radius(4);
+                            if ui
+                                .add_enabled(can_cal_mistake, mis_cal)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Lock the watched/selected mistake to mpv's current frame",
+                                )
+                                .clicked()
+                            {
+                                cal_mistake_clicked = true;
+                            }
+                        });
+
+                        // Inline Play/Pause inside popover when mpv is connected (`G12`: shell.rs:27 suppresses Space)
+                        if mpv_connected {
+                            let live_pos = app
+                                .replays
+                                .live_video_state()
+                                .map(|s| replay_bridge::format_mm_ss(s.pos_ms))
+                                .unwrap_or_else(|| "00:00".into());
+                            let state_word = if mpv_paused { "Paused" } else { "Playing" };
+                            ui.horizontal(|ui| {
+                                let pp_txt = if mpv_paused {
+                                    "▶ Play video"
+                                } else {
+                                    "⏸ Pause video"
+                                };
+                                let pp = egui::Button::new(
+                                    RichText::new(pp_txt).font(semi(11.0)).color(INK),
+                                )
+                                .fill(SURFACE2)
+                                .stroke(Stroke::new(1.0, INFO.gamma_multiply(0.5)))
+                                .corner_radius(4);
+                                if ui
+                                    .add_sized(vec2(110.0, 24.0), pp)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    toggle_pause_clicked = true;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("Live {live_pos} · {state_word}"))
+                                                .font(mono(10.5))
+                                                .color(INFO),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+
+                        // Manual Nudge (±0.5 s / Shift ±0.1 s + direct ±0.1 s + Reset)
+                        ui.label(
+                            RichText::new("MANUAL NUDGE (±30 S LIMIT)")
+                                .font(semi(10.0))
+                                .color(MUTED),
+                        );
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let step_big = if shift { 100 } else { 500 };
+                            for (lbl, delta, tip) in [
+                                (
+                                    "−0.5 s",
+                                    -step_big,
+                                    "Shift earlier by 0.5 s (Shift-click: 0.1 s)",
+                                ),
+                                ("−0.1 s", -100, "Fine nudge earlier by 0.1 s"),
+                                ("+0.1 s", 100, "Fine nudge later by 0.1 s"),
+                                (
+                                    "+0.5 s",
+                                    step_big,
+                                    "Shift later by 0.5 s (Shift-click: 0.1 s)",
+                                ),
+                            ] {
+                                let b = egui::Button::new(
+                                    RichText::new(lbl).font(mono(10.5)).color(INK2),
+                                )
+                                .fill(WELL)
+                                .stroke(Stroke::new(1.0, BORDER_HI))
+                                .corner_radius(3.5);
+                                if ui
+                                    .add_sized(vec2(0.0, 23.0), b)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    nudge_delta = Some(delta);
+                                }
+                            }
+                            let rst = egui::Button::new(
+                                RichText::new("Reset").font(semi(10.5)).color(INK2),
+                            )
+                            .fill(SURFACE2)
+                            .stroke(Stroke::new(1.0, BORDER_HI))
+                            .corner_radius(3.5);
+                            if ui
+                                .add_sized(vec2(0.0, 23.0), rst)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Reset this recording back to default sync offset")
+                                .clicked()
+                            {
+                                reset_offset_clicked = true;
+                            }
+                        });
+
+                        // Footer utilities: Copy time | Open folder
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let cp = egui::Button::new(
+                                RichText::new("Copy time").font(semi(11.0)).color(INK2),
+                            )
+                            .fill(SURFACE2)
+                            .stroke(Stroke::new(1.0, BORDER_HI))
+                            .corner_radius(4);
+                            if ui
+                                .add_enabled(playable, cp)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                copy_ms = Some(vref.watch_start_ms);
+                            }
+                            let fd = egui::Button::new(
+                                RichText::new("Open folder").font(semi(11.0)).color(INK2),
+                            )
+                            .fill(SURFACE2)
+                            .stroke(Stroke::new(1.0, BORDER_HI))
+                            .corner_radius(4);
+                            if ui
+                                .add(fd)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                open_folder_clicked = true;
+                            }
+                        });
+
+                        if !is_mpv_backend {
+                            wrapped(
+                                ui,
+                                "Switch player to mpv in Settings for live sync, looping, and 1-click calibration.",
+                                body(10.5),
+                                MUTED,
+                            );
+                        }
+                    });
+            });
+        });
+    });
+
+    if watch_clicked {
+        let loop_eligible = app.is_active_selection_loop_eligible(app.round, selected);
+        app.watch_mistake_at(at_ms, time_kind, loop_eligible, now);
+    } else if toggle_pause_clicked {
+        app.toggle_replay_pause();
+    } else if toggle_loop_clicked {
+        app.toggle_replay_loop(now);
+    } else if let Some(sp) = set_speed_to {
+        app.set_replay_speed(sp, now);
+    } else if gate_jump_clicked {
+        app.jump_to_gate_open(now);
+    } else if cal_gate_clicked {
+        app.calibrate_replay_gate_open(now);
+    } else if cal_mistake_clicked {
+        app.calibrate_replay_from_mistake(now);
+    } else if let Some(delta) = nudge_delta {
+        app.nudge_replay_offset(delta, now);
+    } else if reset_offset_clicked {
+        app.reset_replay_offset(now);
+    } else if let Some(ms) = copy_ms {
+        app.copy_replay_timestamp(ui.ctx(), ms, now);
+    } else if open_folder_clicked && let Some(parent) = matched.replay.video_path.parent() {
+        crate::paths::open_folder(parent);
+    }
 }
 
 fn card_title(ui: &mut Ui, title: &str, note: &str) {
@@ -1981,16 +2873,27 @@ fn casts_card(
     ui.add_space(5.0);
 
     let area = ui.available_rect_before_wrap();
-    let grid_h = 84.0_f32.min((area.height() * 0.46).max(74.0));
-    let raw_list_h = (area.height() - grid_h - 6.0).max(29.0);
-    let visible_rows = (raw_list_h / 29.0).floor().max(1.0) as usize;
-    let list_h = (visible_rows as f32 * 29.0).min(raw_list_h);
+    let grid_h = 80.0_f32.min((area.height() * 0.44).max(72.0));
+    let raw_list_h = (area.height() - grid_h - 6.0).max(26.0);
+    let row_step = 26.0_f32;
+    let visible_rows = (raw_list_h / row_step).floor().max(1.0) as usize;
+    let list_h = (visible_rows as f32 * row_step).min(raw_list_h);
     let list_rect = Rect::from_min_size(area.min, vec2(area.width(), list_h));
     let scroll_key = (r.id.clone(), at_ms, app.all_casts);
-    let mut should_align = app.casts_scroll_key.as_ref() != Some(&scroll_key);
+    let should_align = app.casts_scroll_key.as_ref() != Some(&scroll_key);
+    let held_ready_spell = selected
+        .filter(|m| m.who.is_none() && m.time_kind() == MistakeTimeKind::DeathWindow)
+        .and_then(|m| m.spell.as_deref())
+        .filter(|sp| {
+            r.cooldowns
+                .iter()
+                .find(|c| c.spell == *sp)
+                .is_some_and(|c| matches!(t.cooldown_readiness(at_ms, c), Readiness::Ready))
+        });
     let center_idx = rows
         .iter()
         .position(|row| row.you && spell == Some(row.spell.as_str()) && row.offset.abs() <= 250)
+        .or_else(|| rows.iter().position(|row| row.offset == 0))
         .or_else(|| rows.iter().position(|row| row.offset >= 0))
         .unwrap_or(0);
     let before = (visible_rows / 2).max(1);
@@ -2004,18 +2907,15 @@ fn casts_card(
             return;
         }
         let needs_scroll = rows.len() > visible_rows;
-        let mut draw_rows = |ui: &mut Ui| {
+        let draw_rows = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let row_w = (ui.available_width() - if needs_scroll { 8.0 } else { 0.0 }).max(40.0);
             for (idx, row) in rows.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::hover());
-                if needs_scroll && should_align && idx == anchor_idx {
-                    resp.scroll_to_me(Some(egui::Align::TOP));
-                    should_align = false;
-                }
+                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 23.0), Sense::hover());
                 ui.add_space(3.0);
                 let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                let hot = row.you && spell == Some(row.spell.as_str()) && row.offset.abs() <= 250;
+                let hot = (row.you && spell == Some(row.spell.as_str()) && row.offset.abs() <= 250)
+                    || (held_ready_spell.is_some() && idx == center_idx);
                 let causal = !hot
                     && !row.spell.is_empty()
                     && focus_text.is_some_and(|ft| ft.contains(row.spell.as_str()))
@@ -2041,7 +2941,7 @@ fn casts_card(
                     pos2(rect.left() + 7.0, y),
                     Align2::LEFT_CENTER,
                     offset_text(row.offset),
-                    monob(11.5),
+                    monob(11.0),
                     if hot {
                         ORANGE_HI
                     } else if causal {
@@ -2050,26 +2950,51 @@ fn casts_card(
                         MUTED
                     },
                 );
+                // Protected non-truncating right-aligned `READY` badge on the `0.00s` death cast row (Variant A).
+                let mut badge_reserve = 0.0;
+                if hot && let Some(sp_name) = held_ready_spell {
+                    let short_sp = sp_name.split_whitespace().last().unwrap_or(sp_name);
+                    let badge_txt = format!("{short_sp} READY");
+                    let bg = p.layout_no_wrap(badge_txt.clone(), monob(10.0), ORANGE_HI);
+                    let bw = bg.size().x + 12.0;
+                    let br = Rect::from_min_max(
+                        pos2(rect.right() - bw - 5.0, rect.top() + 3.0),
+                        pos2(rect.right() - 5.0, rect.bottom() - 3.0),
+                    );
+                    pill(
+                        &p,
+                        br,
+                        &badge_txt,
+                        monob(10.0),
+                        ORANGE_HI,
+                        ORANGE_BG,
+                        ORANGE,
+                    );
+                    badge_reserve = bw + 12.0;
+                }
                 // The log names your current target on a self-cast defensive. That is noise.
                 let own_buff = row.you
                     && r.cooldowns.iter().any(|c| {
                         c.id == row.id && matches!(c.category.as_str(), "defense" | "trinket")
                     });
                 let mut job = row_job(row, own_buff);
-                job.wrap.max_width = (rect.width() - 62.0).max(24.0);
+                job.wrap.max_width = (rect.width() - 62.0 - badge_reserve).max(24.0);
                 job.wrap.max_rows = 1;
                 job.wrap.break_anywhere = true;
                 let text = job.text.clone();
                 let g = p.layout_job(job);
-                p.galley(pos2(rect.left() + 58.0, y - g.size().y / 2.0), g, INK);
+                p.galley(pos2(rect.left() + 56.0, y - g.size().y / 2.0), g, INK);
                 resp.on_hover_text(format!("{text} (spell {})", row.id));
             }
         };
         if needs_scroll {
-            egui::ScrollArea::vertical()
+            let mut sa = egui::ScrollArea::vertical()
                 .id_salt(("casts-scroll", &r.id, at_ms, app.all_casts))
-                .auto_shrink([false, false])
-                .show(ui, draw_rows);
+                .auto_shrink([false, false]);
+            if should_align {
+                sa = sa.vertical_scroll_offset(anchor_idx as f32 * row_step);
+            }
+            sa.show(ui, draw_rows);
         } else {
             draw_rows(ui);
         }

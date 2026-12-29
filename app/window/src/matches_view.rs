@@ -6,7 +6,10 @@ use crate::{
     util::*,
 };
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use engine::{Match, Outcome};
+use engine::{
+    Match, Outcome,
+    local_replays::{MatchedReplay, RoundReplayCoverage},
+};
 
 pub const RAIL_W: f32 = 216.0;
 pub(crate) const ROW_H: f32 = 68.0;
@@ -299,22 +302,14 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
                             );
                             let star_resp =
                                 ui.interact(star_rect, row_id.with("star"), Sense::click());
-                            let replay_file_name = app.replays.matched_for(&m.id).map(|mr| {
-                                mr.replay
-                                    .video_path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| {
-                                        mr.replay.video_path.to_string_lossy().into_owned()
-                                    })
-                            });
-                            let seg_click = row(
+                            let matched_replay = app.replays.matched_for(&m.id);
+                            let (seg_click, replay_clicked) = row(
                                 ui,
                                 rect,
                                 m,
                                 row_id,
                                 *mistake_count,
-                                replay_file_name.as_deref().map(|f| (player_label, f)),
+                                matched_replay.map(|mr| (player_label, mr)),
                                 selected,
                                 resp.hovered() || star_resp.hovered(),
                                 resp.has_focus(),
@@ -357,6 +352,13 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
                                 star = Some(m.id.clone());
                             } else if let Some(ri) = seg_click {
                                 open = Some((i, Some(ri)));
+                            } else if replay_clicked {
+                                let first_covered = matched_replay.and_then(|mr| {
+                                    mr.round_coverage
+                                        .iter()
+                                        .position(|c| matches!(c, RoundReplayCoverage::Covered { .. }))
+                                });
+                                open = Some((i, first_covered));
                             } else if resp.clicked() {
                                 open = Some((i, None));
                             }
@@ -457,11 +459,11 @@ fn row(
     m: &Match,
     row_id: egui::Id,
     mistake_count: usize,
-    matched_replay: Option<(&str, &str)>,
+    matched_replay: Option<(&str, &MatchedReplay)>,
     selected: bool,
     hovered: bool,
     focused: bool,
-) -> Option<usize> {
+) -> (Option<usize>, bool) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let o = outcome(m);
     let (fg, bg, edge) = outcome_colors(o);
@@ -586,8 +588,22 @@ fn row(
 
     let coach_w = if narrow { 112.0 } else { 124.0 };
     let coach_x = rect.right() - if narrow { 222.0 } else { 268.0 };
+    let covered_rounds = matched_replay.map_or(0, |(_, mr)| {
+        mr.round_coverage
+            .iter()
+            .filter(|c| matches!(c, RoundReplayCoverage::Covered { .. }))
+            .count()
+    });
+    let total_rounds = m.rounds.len();
+    let partial_shuffle_replay =
+        matched_replay.is_some() && shuffle && total_rounds > 1 && covered_rounds < total_rounds;
+    let replay_badge_w = if matched_replay.is_some() {
+        if partial_shuffle_replay { 50.0 } else { 22.0 }
+    } else {
+        0.0
+    };
     let enemies_limit = if matched_replay.is_some() {
-        coach_x - 36.0
+        coach_x - replay_badge_w - 14.0
     } else {
         coach_x - 10.0
     };
@@ -629,24 +645,71 @@ fn row(
         }
     }
 
-    if let Some((player_name, file_name)) = matched_replay {
-        let replay_r = Rect::from_min_size(pos2(coach_x - 28.0, y - 11.0), vec2(22.0, 22.0));
-        p.rect_filled(replay_r, 4.0, WELL);
+    let mut replay_clicked = false;
+    if let Some((player_name, mr)) = matched_replay {
+        let file_name = mr
+            .replay
+            .video_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| mr.replay.video_path.to_string_lossy().into_owned());
+        let replay_r = Rect::from_min_size(
+            pos2(coach_x - 6.0 - replay_badge_w, y - 11.0),
+            vec2(replay_badge_w, 22.0),
+        );
+        let tip = if shuffle && total_rounds > 0 {
+            format!(
+                "Local replay · {covered_rounds}/{total_rounds} rounds covered ({player_name}): {file_name}\nClick to open in Review"
+            )
+        } else {
+            format!("Local replay ({player_name}): {file_name}\nClick to open in Review")
+        };
+        let badge_resp = ui
+            .interact(replay_r, row_id.with("replay-badge"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        p.rect_filled(
+            replay_r,
+            4.0,
+            if badge_resp.hovered() { SURFACE2 } else { WELL },
+        );
         p.rect_stroke(
             replay_r,
             4.0,
-            Stroke::new(1.0, INFO.gamma_multiply(0.55)),
+            Stroke::new(
+                1.0,
+                if badge_resp.hovered() {
+                    INFO
+                } else {
+                    INFO.gamma_multiply(0.55)
+                },
+            ),
             StrokeKind::Inside,
         );
-        let c = replay_r.center();
+        let tri_cx = if partial_shuffle_replay {
+            replay_r.left() + 10.0
+        } else {
+            replay_r.center().x
+        };
+        let c = pos2(tri_cx, replay_r.center().y);
         let tri = vec![
             pos2(c.x - 3.0, c.y - 4.5),
             pos2(c.x - 3.0, c.y + 4.5),
             pos2(c.x + 4.5, c.y),
         ];
         p.add(egui::Shape::convex_polygon(tri, INFO, Stroke::NONE));
-        ui.interact(replay_r, row_id.with("replay-badge"), Sense::hover())
-            .on_hover_text(format!("Local replay ({player_name}): {file_name}"));
+        if partial_shuffle_replay {
+            p.text(
+                pos2(replay_r.right() - 6.0, replay_r.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{covered_rounds}/{total_rounds}"),
+                monob(10.5),
+                INFO,
+            );
+        }
+        if badge_resp.clicked() {
+            replay_clicked = true;
+        }
     }
 
     let n = mistake_count;
@@ -719,7 +782,7 @@ fn row(
     );
 
     if !shuffle {
-        return None;
+        return (None, replay_clicked);
     }
 
     // Slim 6-segment per-round win/loss strip tucked along the bottom edge of Shuffle rows.
@@ -763,30 +826,61 @@ fn row(
             Outcome::Draw => "D",
             Outcome::Unknown => "?",
         };
+        let round_cov = matched_replay.and_then(|(_, mr)| mr.round_coverage.get(ri));
+        let is_covered = matches!(round_cov, Some(RoundReplayCoverage::Covered { .. }));
+        let cov_note = if partial_shuffle_replay {
+            if is_covered {
+                " · Replay covered"
+            } else {
+                " · Outside local recording"
+            }
+        } else {
+            ""
+        };
         let seg_resp = ui
             .interact(seg, row_id.with(("rseg", ri)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!(
-                "Round {} · {} · {} — click to inspect",
+                "Round {} · {} · {}{cov_note} — click to inspect",
                 ri + 1,
                 outcome_word(ro),
                 clock(round.duration_ms)
             ));
-        let seg_border = if seg_resp.hovered() { ORANGE_HI } else { redge };
-        p.rect_filled(seg, 3.0, rbg);
+        let dimmed_uncovered = partial_shuffle_replay && !is_covered;
+        let seg_fill = if dimmed_uncovered { WELL } else { rbg };
+        let seg_border = if seg_resp.hovered() {
+            ORANGE_HI
+        } else if dimmed_uncovered {
+            BORDER
+        } else {
+            redge
+        };
+        let seg_fg = if dimmed_uncovered {
+            rfg.gamma_multiply(0.55)
+        } else {
+            rfg
+        };
+        p.rect_filled(seg, 3.0, seg_fill);
         p.rect_stroke(seg, 3.0, Stroke::new(1.0, seg_border), StrokeKind::Inside);
+        if partial_shuffle_replay && is_covered {
+            p.hline(
+                (seg.left() + 3.0)..=(seg.right() - 3.0),
+                seg.bottom() - 2.0,
+                Stroke::new(2.0, INFO),
+            );
+        }
         p.text(
             seg.center(),
             Align2::CENTER_CENTER,
             format!("R{} {letter}", ri + 1),
             monob(11.0),
-            rfg,
+            seg_fg,
         );
         if seg_resp.clicked() {
             clicked = Some(ri);
         }
     }
-    clicked
+    (clicked, replay_clicked)
 }
 
 #[cfg(test)]

@@ -13,7 +13,9 @@ use crate::{
         self, CalibrationStore, CalibrationVerdict, ImpactFilter, LogModes, ReplayPlayerKind,
         Settings,
     },
-    replay_bridge::{self, LaunchOutcome, ReplayLaunchError},
+    replay_bridge::{
+        self, LaunchOutcome, LoopAction, LoopWindow, PlayMode, ReplayLaunchError, ReplaySpeed,
+    },
     theme::install,
     updater::Updater,
     util::{
@@ -25,7 +27,10 @@ use crate::{
 use eframe::egui;
 use engine::{
     Match, Outcome, Report, Round,
-    local_replays::{MatchedReplay, RoundReplayCoverage},
+    local_replays::{
+        MISTAKE_LOOP_POST_ROLL_SECS, MatchedReplay, MistakeTimeKind, MomentVideoRef,
+        MomentVideoStatus, OutsideReason, RoundReplayCoverage,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -37,6 +42,16 @@ use std::{
 
 /// No click or key for this long means a new result may open by itself.
 const BUSY_S: f64 = 20.0;
+
+/// Last watched or inspected mistake anchor used by explicit "Mistake is here" calibration (`B4`, `F1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedVideoAnchor {
+    pub match_id: String,
+    pub round: usize,
+    /// Round-relative timestamp (`0` for `RoundSpan` `cd.unused`, never `r.duration_ms`).
+    pub round_at_ms: u32,
+    pub video_path: PathBuf,
+}
 
 /// UI wrapper over `engine::Report` holding `Arc<Match>` so Review and exports never deep-clone.
 #[derive(Default)]
@@ -82,6 +97,26 @@ pub enum TrendTab {
     Matchups,
     Maps,
     Charts,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub enum SettingsTab {
+    #[default]
+    Capture,
+    Replays,
+    Rules,
+    Data,
+}
+
+impl SettingsTab {
+    pub fn from_arg(name: &str) -> Self {
+        match name {
+            "replays" => Self::Replays,
+            "rules" => Self::Rules,
+            "data" => Self::Data,
+            _ => Self::Capture,
+        }
+    }
 }
 
 /// The left rail of the Matches tab.
@@ -318,7 +353,10 @@ pub struct App {
     pub replay_lead_in_secs: u8,
     pub replay_default_offset_ms: i32,
     pub replay_follow_video: bool,
+    pub replay_loop_mistake: bool,
+    pub replay_speed: ReplaySpeed,
     pub replay_offsets: BTreeMap<String, i32>,
+    pub last_watched_anchor: Option<WatchedVideoAnchor>,
     pub(crate) last_observed_video_round: Option<(PathBuf, usize)>,
     pub(crate) logger: LoggerState,
     pub folder: Folder,
@@ -349,8 +387,10 @@ pub struct App {
     pub(crate) worker: Worker,
     pub updater: Updater,
     pub(crate) scroll_list: bool,
-    /// Countdown frames to scroll Settings ScrollArea to the Local Replays card (`--page settings --tab replays`).
-    pub(crate) scroll_settings_to_replays: u8,
+    /// One-shot flag to open the Review `Sync ▾` popover on render (used by `--open-sync`).
+    pub open_sync_popover: bool,
+    /// Active category sub-tab inside Settings (`--page settings --tab replays` selects `Replays` on frame 1).
+    pub settings_tab: SettingsTab,
     pub(crate) started: Instant,
     pub(crate) first_frame: bool,
     pub(crate) load_ms: f64,
@@ -380,6 +420,10 @@ impl App {
         started: Instant,
     ) -> Self {
         install(&cc.egui_ctx);
+        if args.shot.is_some() {
+            // Avoid capturing egui Popup/Area fade-in transitions mid-opacity during `--shot`.
+            cc.egui_ctx.global_style_mut(|s| s.animation_time = 0.0);
+        }
         let (mut settings, mut settings_notice, settings_read_failed) =
             match Settings::load_with_notice(&data) {
                 Ok((s, notice)) => (s, notice, false),
@@ -453,6 +497,8 @@ impl App {
         let replay_default_offset_ms =
             paths::clamp_replay_offset_ms(settings.replay_default_offset_ms);
         let replay_follow_video = settings.replay_follow_video;
+        let replay_loop_mistake = settings.replay_loop_mistake;
+        let replay_speed = settings.replay_speed;
         let replay_offsets = settings.replay_offsets.clone();
         // P2-2: Move startup SQLite load off the UI thread; the worker sends Msg::InitialReport first.
         let worker = worker::spawn(
@@ -539,7 +585,10 @@ impl App {
             replay_lead_in_secs,
             replay_default_offset_ms,
             replay_follow_video,
+            replay_loop_mistake,
+            replay_speed,
             replay_offsets,
+            last_watched_anchor: None,
             last_observed_video_round: None,
             logger,
             log_files: 0,
@@ -568,12 +617,14 @@ impl App {
             worker,
             updater,
             scroll_list: true,
-            scroll_settings_to_replays: if args.page.as_deref() == Some("settings")
-                && args.tab.as_deref() == Some("replays")
-            {
-                3
+            open_sync_popover: args.open_sync,
+            settings_tab: if args.page.as_deref() == Some("settings") {
+                args.tab
+                    .as_deref()
+                    .map(SettingsTab::from_arg)
+                    .unwrap_or(SettingsTab::Capture)
             } else {
-                0
+                SettingsTab::Capture
             },
             started,
             first_frame: true,
@@ -620,8 +671,10 @@ impl App {
             self.sel = Some(i);
             self.round = 0;
             self.focus = None;
+            self.last_watched_anchor = None;
             self.tab = ReviewTab::Mistakes;
             self.scroll_list = true;
+            self.clear_replay_loop_if_connected();
         }
     }
 
@@ -634,7 +687,7 @@ impl App {
     /// Select a match and exact round on the Review tab.
     pub fn open_round(&mut self, i: usize, round: usize) {
         self.select(i);
-        self.set_round(round);
+        self.set_round_manual(round);
         self.page = Page::Review;
     }
 
@@ -644,7 +697,7 @@ impl App {
             return;
         };
         self.select(idx);
-        self.set_round(r.round);
+        self.set_round_manual(r.round);
         self.tab = tab;
         if let Some(at_ms) = r.at_ms {
             self.set_focus(r.round, at_ms, 0.0);
@@ -660,10 +713,22 @@ impl App {
             .then(|| "Marksmanship Hunter".to_string())
     }
 
+    /// Change active round without emitting IPC commands (`R3`: called by passive `replay_follow_video`
+    /// auto-follow so auto-follow emits zero IPC commands). Clears `last_watched_anchor`.
     pub fn set_round(&mut self, round: usize) {
         if self.round != round {
             self.round = round;
             self.focus = None;
+            self.last_watched_anchor = None;
+        }
+    }
+
+    /// Manual user-initiated round switch: updates round, clears `last_watched_anchor`, and clears
+    /// any active `mpv` Mistake Loop Window (`F3`, `R3`).
+    pub fn set_round_manual(&mut self, round: usize) {
+        if self.round != round {
+            self.set_round(round);
+            self.clear_replay_loop_if_connected();
         }
     }
 
@@ -1504,6 +1569,7 @@ impl App {
         }
         if self.replays.live_video_state().is_none_or(|s| !s.connected) {
             self.last_observed_video_round = None;
+            self.last_watched_anchor = None;
         }
         loop {
             match self.worker.rx.try_recv() {
@@ -1928,80 +1994,359 @@ impl App {
         self.replays.matched_for(&m.id)
     }
 
-    pub fn replay_target_for_at_ms(
+    /// Unified Review active moment & mistake selection (`S10`, `F2b`, `G11`).
+    /// Built directly on `model::resolve_anchored_selection` and `Mistake::time_kind()`,
+    /// honoring `self.focus`, `self.review_impact_filter` (`CriticalHigh`), and `self.show_dismissed`.
+    pub fn active_review_selection(
+        &mut self,
+        r: &Round,
+    ) -> (u32, Option<crate::model::Mistake>, MistakeTimeKind) {
+        let all_unmuted = self.cached_mistakes_with_dismissed(r);
+        let visible_feed: Vec<crate::model::Mistake> = all_unmuted
+            .iter()
+            .filter(|m| {
+                (self.show_dismissed || !m.dismissed)
+                    && (self.review_impact_filter == ImpactFilter::All
+                        || m.impact != crate::model::Impact::Opportunity)
+            })
+            .cloned()
+            .collect();
+        let active_for_stage: Vec<crate::model::Mistake> = all_unmuted
+            .iter()
+            .filter(|m| {
+                !m.dismissed
+                    && (self.review_impact_filter == ImpactFilter::All
+                        || m.impact != crate::model::Impact::Opportunity)
+            })
+            .cloned()
+            .collect();
+        let default_list = if !visible_feed.is_empty() {
+            &visible_feed
+        } else {
+            &active_for_stage
+        };
+
+        let at_ms = crate::review_view::moment(self, r, default_list);
+        let focus_for_round = self.focus.as_ref().filter(|f| f.round == self.round);
+        let pick = focus_for_round.and_then(|f| f.pick.as_deref());
+        let pick_identity = focus_for_round.and_then(|f| f.pick_identity.as_ref());
+
+        let mut selected = crate::model::resolve_anchored_selection(
+            &all_unmuted,
+            &visible_feed,
+            pick,
+            pick_identity,
+            at_ms,
+        )
+        .cloned();
+        if pick.is_none()
+            && pick_identity.is_none()
+            && self.review_impact_filter == ImpactFilter::CriticalHigh
+            && selected
+                .as_ref()
+                .is_some_and(|m| m.impact == crate::model::Impact::Opportunity)
+        {
+            selected = None;
+        }
+        let time_kind = selected.as_ref().map_or(
+            MistakeTimeKind::PointInTime,
+            crate::model::Mistake::time_kind,
+        );
+        (at_ms, selected, time_kind)
+    }
+
+    /// Resolve a `MomentVideoRef` for `(at_ms, time_kind, apply_lead_in)` on the active match & round.
+    pub fn resolve_current_moment_video(
         &self,
         at_ms: u32,
+        time_kind: MistakeTimeKind,
         apply_lead_in: bool,
-    ) -> Option<(PathBuf, u64)> {
+    ) -> Option<(String, usize, PathBuf, MomentVideoRef)> {
         let m = self.current()?;
         let mr = self.replays.matched_for(&m.id)?;
         let ri = self.round.min(m.rounds.len().saturating_sub(1));
-        let RoundReplayCoverage::Covered { round_base_ms } = *mr.round_coverage.get(ri)? else {
-            return None;
-        };
+        let coverage =
+            mr.round_coverage
+                .get(ri)
+                .copied()
+                .unwrap_or(RoundReplayCoverage::OutsideRecording(
+                    OutsideReason::AfterRecording,
+                ));
         let offset_ms = self.replay_offset_for_stem(&mr.replay.stem_key);
-        let seek_ms = engine::local_replays::forward_seek_ms(
-            round_base_ms,
+        let video_ref = engine::local_replays::resolve_moment_video(
+            &mr.replay,
+            coverage,
             at_ms,
             offset_ms,
             self.replay_lead_in_secs,
             apply_lead_in,
-            mr.replay.duration_s,
+            time_kind,
+            MISTAKE_LOOP_POST_ROLL_SECS,
         );
-        Some((mr.replay.video_path.clone(), seek_ms))
+        Some((m.id.clone(), ri, mr.replay.video_path.clone(), video_ref))
     }
 
-    pub fn current_replay_target_ms(&self, apply_lead_in: bool) -> Option<(PathBuf, u64)> {
-        let m = self.current()?;
+    fn compute_loop_action(&self, video_ref: &MomentVideoRef, loop_eligible: bool) -> LoopAction {
+        if self.replay_loop_mistake
+            && loop_eligible
+            && video_ref.exact_video_ms.is_some()
+            && video_ref.time_kind != MistakeTimeKind::RoundSpan
+            && video_ref.loop_end_ms > video_ref.watch_start_ms
+        {
+            LoopAction::Arm(LoopWindow {
+                start_ms: video_ref.watch_start_ms,
+                end_ms: video_ref.loop_end_ms,
+            })
+        } else {
+            LoopAction::Clear
+        }
+    }
+
+    fn clear_replay_loop_if_connected(&mut self) {
+        if self.replays.is_mpv_connected() {
+            let _ = self.replays.set_loop(LoopAction::Clear);
+        }
+    }
+
+    fn active_selection_loop_action(&mut self) -> LoopAction {
+        if !self.replay_loop_mistake {
+            return LoopAction::Clear;
+        }
+        let Some(m) = self.current().cloned() else {
+            return LoopAction::Clear;
+        };
         let ri = self.round.min(m.rounds.len().saturating_sub(1));
-        let r = m.rounds.get(ri)?;
-        let at_ms = self
-            .focus
-            .as_ref()
-            .filter(|f| f.round == ri)
-            .map(|f| f.at_ms)
-            .unwrap_or_else(|| {
-                let filter = self.mistake_filter();
-                crate::model::mistakes_filtered(r, self.lobby, &filter)
-                    .first()
-                    .map(|x| x.at_ms)
-                    .unwrap_or(r.duration_ms)
-            });
-        self.replay_target_for_at_ms(at_ms, apply_lead_in)
+        let Some(r) = m.rounds.get(ri) else {
+            return LoopAction::Clear;
+        };
+        let (at_ms, selected, time_kind) = self.active_review_selection(r);
+        let loop_eligible = selected.is_some()
+            || self
+                .focus
+                .as_ref()
+                .is_some_and(|f| f.round == ri && f.moment_identity.is_some());
+        if let Some((_, _, _, video_ref)) =
+            self.resolve_current_moment_video(at_ms, time_kind, true)
+        {
+            self.compute_loop_action(&video_ref, loop_eligible)
+        } else {
+            LoopAction::Clear
+        }
     }
 
-    pub fn launch_or_seek_replay_at(
+    /// Whether the active Review selection represents an eligible mistake, death, or timeline key moment
+    /// (never a free-scrubbed non-mistake second or raw Event row).
+    pub(crate) fn is_active_selection_loop_eligible(
+        &self,
+        ri: usize,
+        selected: Option<&model::Mistake>,
+    ) -> bool {
+        selected.is_some()
+            || self
+                .focus
+                .as_ref()
+                .is_some_and(|f| f.round == ri && f.moment_identity.is_some())
+    }
+
+    /// Explicitly watch a mistake or moment (`PlayMode::Play`, launches any configured player).
+    /// Emits a clear warning toast without silent clamping when out of recording bounds.
+    /// `loop_eligible` is true ONLY for mistake, death, or timeline key-moment targets (F1):
+    /// non-mistake targets (Event rows, free-scrubbed `V` presses) neither arm `ab-loop-a/b`
+    /// nor write `last_watched_anchor`.
+    pub fn watch_mistake_at(
         &mut self,
         at_ms: u32,
-        apply_lead_in: bool,
-        is_drag: bool,
+        time_kind: MistakeTimeKind,
+        loop_eligible: bool,
         now: f64,
     ) {
-        let Some((video_path, target_ms)) = self.replay_target_for_at_ms(at_ms, apply_lead_in)
+        let Some((match_id, ri, video_path, video_ref)) =
+            self.resolve_current_moment_video(at_ms, time_kind, true)
         else {
             return;
         };
-        self.dispatch_replay_seek(&video_path, target_ms, is_drag, now);
+        match video_ref.status {
+            MomentVideoStatus::RoundOutside(_) => {
+                self.toast = Some(Toast::export_warning(
+                    "This round falls outside the local recording.",
+                    now,
+                ));
+                self.clear_replay_loop_if_connected();
+                return;
+            }
+            MomentVideoStatus::BeforeRecordingStart { .. } => {
+                self.toast = Some(Toast::export_warning(
+                    "This moment occurred before the local recording started.",
+                    now,
+                ));
+                self.clear_replay_loop_if_connected();
+                return;
+            }
+            MomentVideoStatus::AfterRecordingEnd { .. } => {
+                self.toast = Some(Toast::export_warning(
+                    "This moment occurred past the end of the local recording.",
+                    now,
+                ));
+                self.clear_replay_loop_if_connected();
+                return;
+            }
+            MomentVideoStatus::InRecording | MomentVideoStatus::ClampedToStart { .. } => {}
+        }
+
+        if loop_eligible {
+            self.last_watched_anchor = Some(WatchedVideoAnchor {
+                match_id,
+                round: ri,
+                round_at_ms: video_ref.round_at_ms,
+                video_path: video_path.clone(),
+            });
+        }
+        let loop_action = self.compute_loop_action(&video_ref, loop_eligible);
+        let speed = Some(self.replay_speed);
+        self.dispatch_replay_seek(
+            &video_path,
+            video_ref.watch_start_ms,
+            PlayMode::Play,
+            loop_action,
+            speed,
+            false,
+            now,
+        );
     }
 
-    pub fn launch_or_seek_replay(&mut self, apply_lead_in: bool, is_drag: bool, now: f64) {
-        let Some((video_path, target_ms)) = self.current_replay_target_ms(apply_lead_in) else {
+    /// Watch the currently active Review moment (`V` hotkey, unified with Review UI via `active_review_selection`).
+    pub fn watch_active_moment(&mut self, now: f64) {
+        let Some(m) = self.current().cloned() else {
             return;
         };
-        self.dispatch_replay_seek(&video_path, target_ms, is_drag, now);
+        let ri = self.round.min(m.rounds.len().saturating_sub(1));
+        let Some(r) = m.rounds.get(ri) else {
+            return;
+        };
+        let (at_ms, selected, time_kind) = self.active_review_selection(r);
+        let loop_eligible = self.is_active_selection_loop_eligible(ri, selected.as_ref());
+        self.watch_mistake_at(at_ms, time_kind, loop_eligible, now);
     }
 
+    /// Inspect-seek live `mpv` through `MomentVideoRef` with `PlayMode::Preserve` (`G9`).
+    /// Used by card body click, Death link, Event row, Timeline marker, Key Moment chip, `[`/`]`,
+    /// and ruler scrub (`loop_eligible = false` on free ruler scrub clears loop without overwriting `last_watched_anchor`).
+    pub fn inspect_replay_at(
+        &mut self,
+        at_ms: u32,
+        time_kind: MistakeTimeKind,
+        apply_lead_in: bool,
+        loop_eligible: bool,
+        is_drag: bool,
+        now: f64,
+    ) {
+        if !self.replays.is_mpv_connected() {
+            return;
+        }
+        let Some((match_id, ri, video_path, video_ref)) =
+            self.resolve_current_moment_video(at_ms, time_kind, apply_lead_in)
+        else {
+            return;
+        };
+        if video_ref.exact_video_ms.is_none() {
+            if !is_drag {
+                self.clear_replay_loop_if_connected();
+            }
+            return;
+        }
+        if loop_eligible {
+            self.last_watched_anchor = Some(WatchedVideoAnchor {
+                match_id,
+                round: ri,
+                round_at_ms: video_ref.round_at_ms,
+                video_path: video_path.clone(),
+            });
+        }
+        let loop_action = self.compute_loop_action(&video_ref, loop_eligible);
+        self.dispatch_replay_seek(
+            &video_path,
+            video_ref.watch_start_ms,
+            PlayMode::Preserve,
+            loop_action,
+            None,
+            is_drag,
+            now,
+        );
+    }
+
+    /// Jump to Round Gate Open (`0:00`, `apply_lead_in = false`, `PlayMode::Play`, `LoopAction::Clear`).
+    /// Deliberately does NOT write `last_watched_anchor` (`B4`, `F1`).
+    pub fn jump_to_gate_open(&mut self, now: f64) {
+        let Some((_, _, video_path, video_ref)) =
+            self.resolve_current_moment_video(0, MistakeTimeKind::PointInTime, false)
+        else {
+            return;
+        };
+        if video_ref.exact_video_ms.is_none() {
+            self.toast = Some(Toast::export_warning(
+                "Gate open falls outside the local recording.",
+                now,
+            ));
+            self.clear_replay_loop_if_connected();
+            return;
+        }
+        let speed = Some(self.replay_speed);
+        self.dispatch_replay_seek(
+            &video_path,
+            video_ref.watch_start_ms,
+            PlayMode::Play,
+            LoopAction::Clear,
+            speed,
+            false,
+            now,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn launch_or_seek_replay(&mut self, apply_lead_in: bool, is_drag: bool, now: f64) {
+        let Some(m) = self.current().cloned() else {
+            return;
+        };
+        let ri = self.round.min(m.rounds.len().saturating_sub(1));
+        let Some(r) = m.rounds.get(ri) else {
+            return;
+        };
+        let (at_ms, _selected, time_kind) = self.active_review_selection(r);
+        let Some((_, _, video_path, video_ref)) =
+            self.resolve_current_moment_video(at_ms, time_kind, apply_lead_in)
+        else {
+            return;
+        };
+        if video_ref.exact_video_ms.is_none() {
+            return;
+        }
+        let loop_action = self.compute_loop_action(&video_ref, true);
+        self.dispatch_replay_seek(
+            &video_path,
+            video_ref.watch_start_ms,
+            PlayMode::Play,
+            loop_action,
+            Some(self.replay_speed),
+            is_drag,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_replay_seek(
         &mut self,
         video_path: &std::path::Path,
         target_ms: u64,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+        speed: Option<ReplaySpeed>,
         is_drag: bool,
         now: f64,
     ) {
         let kind = self.replay_player;
         let custom_exe = self.replay_custom_exe.clone();
         let custom_args = self.replay_custom_args.clone();
-        let res = self.replays.launch_or_seek(
+        let res = self.replays.launch_or_seek_with_options(
             ReplayPlayerConfig {
                 kind,
                 custom_exe: custom_exe.as_deref(),
@@ -2009,6 +2354,9 @@ impl App {
             },
             video_path,
             target_ms,
+            play_mode,
+            loop_action,
+            speed,
             is_drag,
             now,
         );
@@ -2050,6 +2398,70 @@ impl App {
         self.replays.toggle_pause()
     }
 
+    /// Persist playback speed preset (`0.5x`, `0.75x`, `1x`) and forward to live `mpv` IPC (`B3`).
+    pub fn set_replay_speed(&mut self, speed: ReplaySpeed, _now: f64) {
+        self.replay_speed = speed;
+        let _ = self.update_settings(|s| {
+            s.replay_speed = speed;
+        });
+        if self.replays.is_mpv_connected() {
+            let _ = self.replays.set_speed(speed);
+        }
+    }
+
+    /// Toggle Mistake Loop Window (`L` hotkey / button), persisting setting and immediately
+    /// arming or clearing the active mistake loop over `mpv` IPC (`B2`).
+    pub fn toggle_replay_loop(&mut self, _now: f64) {
+        let next = !self.replay_loop_mistake;
+        self.replay_loop_mistake = next;
+        let _ = self.update_settings(|s| {
+            s.replay_loop_mistake = next;
+        });
+        if self.replays.is_mpv_connected() {
+            let action = if next {
+                self.active_selection_loop_action()
+            } else {
+                LoopAction::Clear
+            };
+            let _ = self.replays.set_loop(action);
+        }
+    }
+
+    fn persist_replay_offset(&mut self, stem: &str, offset_ms: i32) {
+        let clamped = paths::clamp_replay_offset_ms(offset_ms);
+        if let Ok(updated) = self.update_settings(|s| {
+            s.set_replay_offset(stem, clamped);
+        }) {
+            self.replay_offsets = updated.replay_offsets;
+        } else {
+            let mut tmp = Settings {
+                replay_default_offset_ms: self.replay_default_offset_ms,
+                replay_offsets: self.replay_offsets.clone(),
+                ..Settings::default()
+            };
+            tmp.set_replay_offset(stem, clamped);
+            self.replay_offsets = tmp.replay_offsets;
+        }
+    }
+
+    fn reseek_active_after_offset_change(&mut self, now: f64) {
+        if !self.replays.is_mpv_connected() {
+            return;
+        }
+        let Some(m) = self.current().cloned() else {
+            return;
+        };
+        let ri = self.round.min(m.rounds.len().saturating_sub(1));
+        let Some(r) = m.rounds.get(ri) else {
+            return;
+        };
+        let (at_ms, selected, time_kind) = self.active_review_selection(r);
+        let loop_eligible = self.is_active_selection_loop_eligible(ri, selected.as_ref());
+        self.inspect_replay_at(at_ms, time_kind, true, loop_eligible, false, now);
+    }
+
+    /// Nudge per-replay sync offset (supports standard `±500 ms` and fine `±100 ms` steps),
+    /// persisting and re-seeking live `mpv` with `PlayMode::Preserve` + recomputed `LoopAction`.
     pub fn nudge_replay_offset(&mut self, delta_ms: i32, now: f64) {
         let Some(stem) = self
             .current_matched_replay()
@@ -2059,22 +2471,205 @@ impl App {
         };
         let current = self.replay_offset_for_stem(&stem);
         let next = paths::clamp_replay_offset_ms(current.saturating_add(delta_ms));
-        if let Ok(updated) = self.update_settings(|s| {
-            s.set_replay_offset(&stem, next);
-        }) {
-            self.replay_offsets = updated.replay_offsets;
-        } else {
-            let mut tmp = Settings {
-                replay_default_offset_ms: self.replay_default_offset_ms,
-                replay_offsets: self.replay_offsets.clone(),
-                ..Settings::default()
+        self.persist_replay_offset(&stem, next);
+        self.reseek_active_after_offset_change(now);
+    }
+
+    /// Reset per-replay sync offset override back to `replay_default_offset_ms` and re-seek live `mpv`
+    /// with `PlayMode::Preserve` + recomputed `LoopAction`.
+    pub fn reset_replay_offset(&mut self, now: f64) {
+        let Some(stem) = self
+            .current_matched_replay()
+            .map(|mr| mr.replay.stem_key.clone())
+        else {
+            return;
+        };
+        let default_ms = paths::clamp_replay_offset_ms(self.replay_default_offset_ms);
+        self.persist_replay_offset(&stem, default_ms);
+        self.reseek_active_after_offset_change(now);
+    }
+
+    /// Validate shared preconditions for both explicit calibration methods (`F1`, `G7`, `R1`):
+    /// (a) `mpv` IPC connected, (b) `live.video_path == matched.replay.video_path`,
+    /// (c) active round is `RoundReplayCoverage::Covered`, and
+    /// (d) `live.paused == true || live.updated_at.elapsed() <= 500 ms`.
+    fn validate_calibration_context(
+        &self,
+        now: f64,
+    ) -> Result<(String, usize, PathBuf, String, i64, u64), Toast> {
+        let Some(m) = self.current() else {
+            return Err(Toast::export_warning("No active match selected.", now));
+        };
+        let Some(mr) = self.replays.matched_for(&m.id) else {
+            return Err(Toast::export_warning(
+                "No matched local replay for this match.",
+                now,
+            ));
+        };
+        let Some(live) = self.replays.live_video_state().filter(|s| s.connected) else {
+            return Err(Toast::export_warning(
+                "Connect mpv to calibrate replay sync.",
+                now,
+            ));
+        };
+        if live.video_path != mr.replay.video_path {
+            return Err(Toast::export_warning(
+                "mpv is playing a different video than the active match.",
+                now,
+            ));
+        }
+        let ri = self.round.min(m.rounds.len().saturating_sub(1));
+        let Some(RoundReplayCoverage::Covered { round_base_ms }) =
+            mr.round_coverage.get(ri).copied()
+        else {
+            return Err(Toast::export_warning(
+                "Active round falls outside the local recording.",
+                now,
+            ));
+        };
+        if !live.paused && live.updated_at.elapsed() > std::time::Duration::from_millis(500) {
+            return Err(Toast::export_warning(
+                "Pause video or wait a moment for live position before calibrating.",
+                now,
+            ));
+        }
+        Ok((
+            m.id.clone(),
+            ri,
+            mr.replay.video_path.clone(),
+            mr.replay.stem_key.clone(),
+            round_base_ms,
+            live.pos_ms,
+        ))
+    }
+
+    fn apply_calibrated_offset(
+        &mut self,
+        stem: &str,
+        round_base_ms: i64,
+        live_pos_ms: u64,
+        anchor_round_at_ms: u32,
+        now: f64,
+    ) -> bool {
+        let raw_offset = (live_pos_ms as i64)
+            .saturating_sub(round_base_ms)
+            .saturating_sub(i64::from(anchor_round_at_ms));
+        if raw_offset.abs() > i64::from(paths::MAX_REPLAY_OFFSET_MS) {
+            self.toast = Some(Toast::export_warning(
+                "Calibration rejected: live video is more than 30 s from this moment. Confirm you paused on the right round.",
+                now,
+            ));
+            return false;
+        }
+        // R4 / AC 4: Round to nearest 50 ms using round-half-toward-+infinity (`div_euclid`).
+        let rounded = ((raw_offset + 25).div_euclid(50)) * 50;
+        let clamped = paths::clamp_replay_offset_ms(rounded as i32);
+        self.persist_replay_offset(stem, clamped);
+        let secs = f64::from(clamped) / 1_000.0;
+        let sign = if clamped > 0 { "+" } else { "" };
+        self.toast = Some(Toast::info(
+            format!("Calibrated replay sync to {sign}{secs:.2} s"),
+            now,
+        ));
+        true
+    }
+
+    /// Explicit **"Gate is here"** calibration: always anchors to Round `0:00` (`F1`, `G7`, `R4`).
+    pub fn calibrate_replay_gate_open(&mut self, now: f64) -> bool {
+        let (_match_id, _ri, _video_path, stem, round_base_ms, live_pos_ms) =
+            match self.validate_calibration_context(now) {
+                Ok(v) => v,
+                Err(toast) => {
+                    self.toast = Some(toast);
+                    return false;
+                }
             };
-            tmp.set_replay_offset(&stem, next);
-            self.replay_offsets = tmp.replay_offsets;
+        if !self.apply_calibrated_offset(&stem, round_base_ms, live_pos_ms, 0, now) {
+            return false;
+        }
+        let action = self.active_selection_loop_action();
+        if self.replays.is_mpv_connected() {
+            let _ = self.replays.set_loop(action);
+        }
+        true
+    }
+
+    /// Explicit **"Mistake is here"** calibration: anchors to matching `last_watched_anchor.round_at_ms`,
+    /// else active selected mistake's `MomentVideoRef.round_at_ms` (`0` for `RoundSpan`, never `r.duration_ms`).
+    /// Warns without saving when no mistake is watched or selected (`F1`, `G7`, `R4`).
+    pub fn calibrate_replay_from_mistake(&mut self, now: f64) -> bool {
+        let (match_id, ri, video_path, stem, round_base_ms, live_pos_ms) =
+            match self.validate_calibration_context(now) {
+                Ok(v) => v,
+                Err(toast) => {
+                    self.toast = Some(toast);
+                    return false;
+                }
+            };
+
+        let anchor_from_watched = self
+            .last_watched_anchor
+            .as_ref()
+            .filter(|a| a.match_id == match_id && a.round == ri && a.video_path == video_path)
+            .map(|a| a.round_at_ms);
+
+        let (anchor_round_at_ms, anchor_time_kind) = if let Some(at_ms) = anchor_from_watched {
+            let tk = self
+                .current()
+                .cloned()
+                .and_then(|m| m.rounds.get(ri).cloned())
+                .map(|r| self.active_review_selection(&r))
+                .and_then(|(_, sel, tk)| {
+                    sel.filter(|m| {
+                        let ref_at = if tk == MistakeTimeKind::RoundSpan {
+                            0
+                        } else {
+                            m.at_ms
+                        };
+                        ref_at == at_ms
+                    })
+                    .map(|_| tk)
+                })
+                .unwrap_or(MistakeTimeKind::PointInTime);
+            (at_ms, tk)
+        } else {
+            let Some(m) = self.current().cloned() else {
+                return false;
+            };
+            let Some(r) = m.rounds.get(ri) else {
+                return false;
+            };
+            let (at_ms, selected, time_kind) = self.active_review_selection(r);
+            if selected.is_none() {
+                self.toast = Some(Toast::export_warning(
+                    "Select or watch a mistake before using Mistake is here.",
+                    now,
+                ));
+                return false;
+            }
+            let effective_at_ms = if time_kind == MistakeTimeKind::RoundSpan {
+                0
+            } else {
+                at_ms
+            };
+            (effective_at_ms, time_kind)
+        };
+
+        if !self.apply_calibrated_offset(&stem, round_base_ms, live_pos_ms, anchor_round_at_ms, now)
+        {
+            return false;
         }
         if self.replays.is_mpv_connected() {
-            self.launch_or_seek_replay(true, false, now);
+            let action = if let Some((_, _, _, video_ref)) =
+                self.resolve_current_moment_video(anchor_round_at_ms, anchor_time_kind, true)
+            {
+                self.compute_loop_action(&video_ref, true)
+            } else {
+                LoopAction::Clear
+            };
+            let _ = self.replays.set_loop(action);
         }
+        true
     }
 
     pub fn copy_replay_timestamp(&mut self, ctx: &egui::Context, target_ms: u64, now: f64) {
@@ -2090,6 +2685,9 @@ impl App {
 
     #[cfg(test)]
     pub fn set_live_video_state_for_test(&mut self, state: Option<LiveVideoState>) {
+        if state.as_ref().is_none_or(|s| !s.connected) {
+            self.last_watched_anchor = None;
+        }
         self.replays.set_live_video_state_for_test(state);
     }
 
@@ -2154,8 +2752,10 @@ impl App {
         if self.report.matches.is_empty() {
             if let Some(p) = &args.page {
                 self.page = page_named(p);
-                if p == "settings" && args.tab.as_deref() == Some("replays") {
-                    self.scroll_settings_to_replays = 3;
+                if p == "settings"
+                    && let Some(t) = args.tab.as_deref()
+                {
+                    self.settings_tab = SettingsTab::from_arg(t);
                 }
             }
             return;
@@ -2178,8 +2778,10 @@ impl App {
         }
         if let Some(p) = &args.page {
             self.page = page_named(p);
-            if p == "settings" && args.tab.as_deref() == Some("replays") {
-                self.scroll_settings_to_replays = 3;
+            if p == "settings"
+                && let Some(t) = args.tab.as_deref()
+            {
+                self.settings_tab = SettingsTab::from_arg(t);
             }
         }
         if let Some(r) = args.round {
@@ -2328,11 +2930,904 @@ mod replay_lifecycle_tests {
             paused: false,
             connected: true,
             mapped_round: Some((0, 4_550)),
+            updated_at: Instant::now(),
         }));
         assert!(app.replays.is_mpv_connected());
         assert!(app.toggle_replay_pause());
         assert_eq!(app.recorded_ipc_commands_for_test().len(), 1);
         app.set_live_video_state_for_test(None);
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_app(data: PathBuf, replays: Option<PathBuf>) -> App {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let args = Args {
+            data_dir: Some(data.clone()),
+            replays,
+            no_detect: true,
+            ..Default::default()
+        };
+        App::new(&cc, args, data, Instant::now())
+    }
+
+    #[test]
+    fn t03_unified_active_review_selection_parity_under_critical_high_and_show_dismissed() {
+        use engine::local_replays::MistakeTimeKind;
+
+        let base = std::env::temp_dir().join(format!("mc-app-t03-sel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut app = test_app(data.clone(), None);
+
+        let owner_p = engine::Participant {
+            side: engine::Side::Owner,
+            slot: 1,
+            spec: engine::Spec {
+                id: 256,
+                class: "Priest".into(),
+                name: "Discipline".into(),
+            },
+        };
+        let enemy_mage = engine::Participant {
+            side: engine::Side::Enemy,
+            slot: 1,
+            spec: engine::Spec {
+                id: 64,
+                class: "Mage".into(),
+                name: "Frost".into(),
+            },
+        };
+        let r = engine::Round {
+            id: "r-t03-sel".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 120_000,
+            kicks: vec![
+                engine::Kick {
+                    at_ms: 10_000,
+                    spell: "Counter Shot".into(),
+                    target: enemy_mage.spec.clone(),
+                    target_participant: Some(enemy_mage.clone()),
+                    landed: false,
+                    reason: "Late by 40 ms after Polymorph completed.".into(),
+                    precognition: false,
+                    outcome: Some(engine::KickOutcome::Late {
+                        spell: "Polymorph".into(),
+                        late_ms: 40,
+                    }),
+                },
+                engine::Kick {
+                    at_ms: 40_000,
+                    spell: "Counter Shot".into(),
+                    target: enemy_mage.spec.clone(),
+                    target_participant: Some(enemy_mage),
+                    landed: false,
+                    reason: "Late by 40 ms after Polymorph completed.".into(),
+                    precognition: true,
+                    outcome: Some(engine::KickOutcome::Late {
+                        spell: "Polymorph".into(),
+                        late_ms: 40,
+                    }),
+                },
+            ],
+            death_findings: vec![engine::DeathFinding {
+                rule: engine::DeathRule::D2,
+                actor: owner_p.clone(),
+                victim: owner_p,
+                spell_id: 33206,
+                spell: "Pain Suppression".into(),
+                lethal_source: "Chaos Bolt".into(),
+                distance_yd: None,
+                finding: engine::Finding {
+                    round: 1,
+                    at_ms: 85_000,
+                    fact: "Pain Suppression ready when you died.".into(),
+                    tip: "Press Pain Suppression earlier.".into(),
+                    confidence: "High".into(),
+                    ..Default::default()
+                },
+            }],
+            all_findings: vec![engine::Finding {
+                round: 1,
+                at_ms: 120_000,
+                kind: Some(engine::FindingKind::UnusedCooldown {
+                    spell_id: 19236,
+                    spell: "Desperate Prayer".into(),
+                    seconds: 120,
+                }),
+                fact: "Desperate Prayer was never used in 120 s.".into(),
+                tip: "Use Desperate Prayer.".into(),
+                confidence: "High".into(),
+            }],
+            ..Default::default()
+        };
+
+        // Dismiss the Critical death.d2 mistake so it is hidden when show_dismissed == false.
+        app.calibration.entries.push(paths::CalibrationEntry {
+            round_id: r.id.clone(),
+            at_ms: 85_000,
+            rule: "death.d2".into(),
+            fact: "Pain Suppression ready when you died.".into(),
+            verdict: paths::CalibrationVerdict::NotFair,
+        });
+        app.filter_gen = app.filter_gen.wrapping_add(1);
+        app.report.matches = vec![Arc::new(engine::Match {
+            id: "m-t03-sel".into(),
+            date: r.date.clone(),
+            bracket: engine::Bracket::Arena3v3,
+            duration_ms: 120_000,
+            rounds: vec![r.clone()],
+            ..Default::default()
+        })];
+        app.caches.bump_report();
+        app.sel = Some(0);
+        app.round = 0;
+
+        // 1. CriticalHigh + show_dismissed=false + focus=None -> selects High kick.miss at 40_000.
+        app.review_impact_filter = ImpactFilter::CriticalHigh;
+        app.show_dismissed = false;
+        app.focus = None;
+        let (at1, sel1, kind1) = app.active_review_selection(&r);
+        assert_eq!(at1, 40_000);
+        assert_eq!(
+            sel1.as_ref().and_then(|m| m.rule.as_deref()),
+            Some("kick.miss")
+        );
+        assert_eq!(kind1, MistakeTimeKind::PointInTime);
+
+        // 2. CriticalHigh + show_dismissed=true + focus=None -> selects dismissed Critical death.d2 at 85_000.
+        app.show_dismissed = true;
+        let (at2, sel2, kind2) = app.active_review_selection(&r);
+        assert_eq!(at2, 85_000);
+        assert_eq!(
+            sel2.as_ref().and_then(|m| m.rule.as_deref()),
+            Some("death.d2")
+        );
+        assert_eq!(kind2, MistakeTimeKind::DeathWindow);
+
+        // 3. Round with ONLY an Opportunity cd.unused under CriticalHigh + focus=None -> no hidden mistake leaked.
+        let r_opp_only = engine::Round {
+            id: "r-t03-opp".into(),
+            duration_ms: 120_000,
+            all_findings: r.all_findings.clone(),
+            ..Default::default()
+        };
+        app.show_dismissed = false;
+        app.review_impact_filter = ImpactFilter::CriticalHigh;
+        let (at3, sel3, kind3) = app.active_review_selection(&r_opp_only);
+        assert_eq!(at3, 120_000);
+        assert!(sel3.is_none());
+        assert_eq!(kind3, MistakeTimeKind::PointInTime);
+
+        // 4. Under ImpactFilter::All, cd.unused resolves to RoundSpan.
+        app.review_impact_filter = ImpactFilter::All;
+        let (at4, sel4, kind4) = app.active_review_selection(&r_opp_only);
+        assert_eq!(at4, 120_000);
+        assert_eq!(
+            sel4.as_ref().and_then(|m| m.rule.as_deref()),
+            Some("cd.unused")
+        );
+        assert_eq!(kind4, MistakeTimeKind::RoundSpan);
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t03_calibration_preconditions_anchors_freshness_out_of_range_and_r4_rounding() {
+        use crate::replay_bridge::{MockProcessLauncher, stale_instant};
+        use engine::local_replays::MistakeTimeKind;
+
+        let base = std::env::temp_dir().join(format!("mc-app-t03-cal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let replays_dir = base.join("replays");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&replays_dir).unwrap();
+
+        let mp4 = replays_dir.join("2026-12-14_15-13-20_-_3v3.mp4");
+        let json = replays_dir.join("2026-12-14_15-13-20_-_3v3.json");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+        // start = 1797290000000; R1 start = 12/14/2026 15:13:20.450-8 -> round_base_ms = 450
+        // R2 start = +200_000 ms -> OutsideRecording(AfterRecording)
+        std::fs::write(
+            &json,
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        let mut app = test_app(data.clone(), None);
+        let launcher = Arc::new(MockProcessLauncher::new());
+        app.set_launcher_for_test(launcher);
+        app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+            "mock-mpv.exe",
+        )))));
+        app.set_replays_folder(Some(replays_dir));
+
+        let r1 = engine::Round {
+            id: "r1-cal".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 120_000,
+            all_findings: vec![engine::Finding {
+                round: 1,
+                at_ms: 120_000,
+                kind: Some(engine::FindingKind::UnusedCooldown {
+                    spell_id: 19236,
+                    spell: "Desperate Prayer".into(),
+                    seconds: 120,
+                }),
+                fact: "Desperate Prayer was never used.".into(),
+                tip: "Use it.".into(),
+                confidence: "High".into(),
+            }],
+            ..Default::default()
+        };
+        let r2_outside = engine::Round {
+            id: "r2-cal-out".into(),
+            date: "12/14/2026 15:16:40.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 60_000,
+            ..Default::default()
+        };
+        let r_no_mistakes = engine::Round {
+            id: "r-clean".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 120_000,
+            ..Default::default()
+        };
+        app.report.matches = vec![
+            Arc::new(engine::Match {
+                id: "m-cal".into(),
+                date: r1.date.clone(),
+                bracket: engine::Bracket::Arena3v3,
+                duration_ms: 120_000,
+                rounds: vec![r1, r2_outside],
+                ..Default::default()
+            }),
+            Arc::new(engine::Match {
+                id: "m-clean".into(),
+                date: r_no_mistakes.date.clone(),
+                bracket: engine::Bracket::Arena3v3,
+                duration_ms: 120_000,
+                rounds: vec![r_no_mistakes],
+                ..Default::default()
+            }),
+        ];
+        app.caches.bump_report();
+        app.sel = Some(0);
+        app.round = 0;
+
+        let start = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+        assert!(app.current_matched_replay().is_some());
+        let stem = "2026-12-14_15-13-20_-_3v3";
+
+        // 1. Disconnected mpv -> BOTH calibration methods reject with warning toast and do NOT save.
+        assert!(!app.calibrate_replay_gate_open(1.0));
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert!(!app.calibrate_replay_from_mistake(1.0));
+        assert_eq!(app.replay_offset_for_stem(stem), 0);
+
+        // 2. Wrong video_path -> BOTH reject without saving.
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: PathBuf::from("other_match.mp4"),
+            pos_ms: 2_000,
+            paused: true,
+            connected: true,
+            mapped_round: None,
+            updated_at: Instant::now(),
+        }));
+        assert!(!app.calibrate_replay_gate_open(1.1));
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert!(!app.calibrate_replay_from_mistake(1.1));
+        assert_eq!(app.replay_offset_for_stem(stem), 0);
+
+        // 3. Uncovered round (R2 OutsideRecording) -> BOTH reject without saving.
+        app.set_round(1);
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 2_000,
+            paused: true,
+            connected: true,
+            mapped_round: None,
+            updated_at: Instant::now(),
+        }));
+        assert!(!app.calibrate_replay_gate_open(1.2));
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert!(!app.calibrate_replay_from_mistake(1.2));
+        assert_eq!(app.replay_offset_for_stem(stem), 0);
+        app.set_round(0);
+
+        // 4. Unpaused AND stale updated_at (> 500 ms) -> rejected with specific warning toast.
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 2_000,
+            paused: false,
+            connected: true,
+            mapped_round: Some((0, 1_550)),
+            updated_at: stale_instant(),
+        }));
+        assert!(!app.calibrate_replay_gate_open(1.3));
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert!(app.toast.as_ref().unwrap().text.contains("Pause video"));
+        assert_eq!(app.replay_offset_for_stem(stem), 0);
+
+        // 5. Out-of-range (> ±30 s) -> rejected without saving or overwriting existing offset.
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 1_950, // raw_offset = 1950 - 450 = +1500
+            paused: true,
+            connected: true,
+            mapped_round: Some((0, 1_500)),
+            updated_at: stale_instant(), // paused=true allows stale updated_at
+        }));
+        assert!(app.calibrate_replay_gate_open(1.4));
+        assert_eq!(app.replay_offset_for_stem(stem), 1_500);
+
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 45_000, // raw_offset = 45000 - 450 = +44_550 > 30_000
+            paused: true,
+            connected: true,
+            mapped_round: None,
+            updated_at: Instant::now(),
+        }));
+        assert!(!app.calibrate_replay_gate_open(1.5));
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert!(app.toast.as_ref().unwrap().text.contains("more than 30 s"));
+        assert_eq!(
+            app.replay_offset_for_stem(stem),
+            1_500,
+            "F1: out-of-range calibration must NOT overwrite saved offset"
+        );
+
+        // 6. R4 exact div_euclid rounding: ((raw_offset + 25).div_euclid(50)) * 50.
+        // Anchor = mistake at round_at_ms = 20_000, round_base_ms = 450 -> expected video = 20_450.
+        app.watch_mistake_at(20_000, MistakeTimeKind::PointInTime, true, 1.6);
+        assert_eq!(
+            app.last_watched_anchor.as_ref().map(|a| a.round_at_ms),
+            Some(20_000)
+        );
+        // jump_to_gate_open must NOT overwrite last_watched_anchor!
+        app.jump_to_gate_open(1.7);
+        assert_eq!(
+            app.last_watched_anchor.as_ref().map(|a| a.round_at_ms),
+            Some(20_000),
+            "jump_to_gate_open must NOT touch last_watched_anchor"
+        );
+        for (raw_delta, expected_rounded) in [
+            (-1_430i64, -1_450i32),
+            (-1_420, -1_400),
+            (1_430, 1_450),
+            (1_420, 1_400),
+            (25, 50),
+            (-25, 0),
+        ] {
+            let live_pos = (20_450i64 + raw_delta) as u64;
+            app.set_live_video_state_for_test(Some(LiveVideoState {
+                video_path: mp4.clone(),
+                pos_ms: live_pos,
+                paused: false,
+                connected: true,
+                mapped_round: Some((0, 20_000)),
+                updated_at: Instant::now(), // fresh <= 500 ms allows unpaused calibration
+            }));
+            assert!(
+                app.calibrate_replay_from_mistake(1.8),
+                "calibration for raw_delta={raw_delta} must succeed"
+            );
+            assert_eq!(
+                app.replay_offset_for_stem(stem),
+                expected_rounded,
+                "R4: raw_delta={raw_delta} must round to {expected_rounded}"
+            );
+        }
+
+        // 7. cd.unused (RoundSpan) watched -> last_watched_anchor stores round_at_ms = 0 (never r.duration_ms),
+        //    so calibrate_replay_from_mistake anchors to 0:00!
+        app.watch_mistake_at(120_000, MistakeTimeKind::RoundSpan, true, 1.9);
+        assert_eq!(
+            app.last_watched_anchor.as_ref().map(|a| a.round_at_ms),
+            Some(0)
+        );
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 1_250, // 1250 - 450 - 0 = +800
+            paused: true,
+            connected: true,
+            mapped_round: Some((0, 800)),
+            updated_at: Instant::now(),
+        }));
+        assert!(app.calibrate_replay_from_mistake(2.0));
+        assert_eq!(app.replay_offset_for_stem(stem), 800);
+
+        // 8. Clean match with no selected mistake and no last_watched_anchor -> Mistake is here warns & does not save,
+        //    while Gate is here succeeds anchored to 0:00.
+        app.select(1);
+        assert!(
+            app.last_watched_anchor.is_none(),
+            "select() must clear last_watched_anchor"
+        );
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 1_450, // 1450 - 450 = +1000
+            paused: true,
+            connected: true,
+            mapped_round: Some((0, 1_000)),
+            updated_at: Instant::now(),
+        }));
+        assert!(!app.calibrate_replay_from_mistake(2.1));
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert_eq!(app.replay_offset_for_stem(stem), 800);
+        assert!(app.calibrate_replay_gate_open(2.2));
+        assert_eq!(app.replay_offset_for_stem(stem), 1_000);
+
+        // 9. mpv disconnect clears last_watched_anchor.
+        app.watch_mistake_at(15_000, MistakeTimeKind::PointInTime, true, 2.3);
+        assert!(app.last_watched_anchor.is_some());
+        app.set_live_video_state_for_test(None);
+        assert!(app.last_watched_anchor.is_none());
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t03_loop_invariant_speed_nudge_reset_and_r3_auto_follow_zero_ipc() {
+        use crate::replay_bridge::MockProcessLauncher;
+        use engine::local_replays::MistakeTimeKind;
+
+        let base = std::env::temp_dir().join(format!("mc-app-t03-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let replays_dir = base.join("replays");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&replays_dir).unwrap();
+
+        let mp4 = replays_dir.join("2026-12-14_15-13-20_-_3v3.mp4");
+        let json = replays_dir.join("2026-12-14_15-13-20_-_3v3.json");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+        std::fs::write(
+            &json,
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        let mut app = test_app(data.clone(), None);
+        let launcher = Arc::new(MockProcessLauncher::new());
+        app.set_launcher_for_test(launcher.clone());
+        app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+            "mock-mpv.exe",
+        )))));
+        app.set_replays_folder(Some(replays_dir));
+
+        let enemy_mage = engine::Participant {
+            side: engine::Side::Enemy,
+            slot: 1,
+            spec: engine::Spec {
+                id: 64,
+                class: "Mage".into(),
+                name: "Frost".into(),
+            },
+        };
+        let r1 = engine::Round {
+            id: "r1-loop".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 120_000,
+            kicks: vec![engine::Kick {
+                at_ms: 30_000,
+                spell: "Counter Shot".into(),
+                target: enemy_mage.spec.clone(),
+                target_participant: Some(enemy_mage),
+                landed: false,
+                reason: "Late by 40 ms after Polymorph completed.".into(),
+                precognition: false,
+                outcome: Some(engine::KickOutcome::Late {
+                    spell: "Polymorph".into(),
+                    late_ms: 40,
+                }),
+            }],
+            ..Default::default()
+        };
+        let r2 = engine::Round {
+            id: "r2-loop".into(),
+            date: "12/14/2026 15:14:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 60_000,
+            ..Default::default()
+        };
+        app.report.matches = vec![Arc::new(engine::Match {
+            id: "m-loop".into(),
+            date: r1.date.clone(),
+            bracket: engine::Bracket::Arena3v3,
+            duration_ms: 120_000,
+            rounds: vec![r1, r2],
+            ..Default::default()
+        })];
+        app.caches.bump_report();
+        app.sel = Some(0);
+        app.round = 0;
+
+        let start = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+
+        // Launch mpv by watching the active mistake (PlayMode::Play -> no --pause).
+        app.watch_active_moment(1.0);
+        assert_eq!(launcher.calls().len(), 1);
+        assert!(!launcher.calls()[0].1.iter().any(|a| a == "--pause"));
+
+        // Persist speed & forward to mpv IPC.
+        let before_speed = app.recorded_ipc_commands_for_test().len();
+        app.set_replay_speed(paths::ReplaySpeed::Half, 1.1);
+        assert_eq!(
+            Settings::load(&data).unwrap().replay_speed,
+            paths::ReplaySpeed::Half
+        );
+        assert_eq!(
+            &app.recorded_ipc_commands_for_test()[before_speed..],
+            &["{\"command\":[\"set_property\",\"speed\",0.5]}\n"]
+        );
+
+        // Toggle loop ON -> persists replay_loop_mistake=true and immediately arms active mistake window!
+        // round_base_ms=450, at_ms=30_000, lead_in=3 -> watch_start=27_450, exact=30_450, loop_end=34_450.
+        let before_loop_on = app.recorded_ipc_commands_for_test().len();
+        app.toggle_replay_loop(1.2);
+        assert!(app.replay_loop_mistake);
+        assert!(Settings::load(&data).unwrap().replay_loop_mistake);
+        assert_eq!(
+            &app.recorded_ipc_commands_for_test()[before_loop_on..],
+            &[
+                "{\"command\":[\"set_property\",\"ab-loop-a\",27.450]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",34.450]}\n",
+            ]
+        );
+
+        // Inspect switch to RoundSpan (cd.unused) while looping -> Clear!
+        let before_span = app.recorded_ipc_commands_for_test().len();
+        app.inspect_replay_at(120_000, MistakeTimeKind::RoundSpan, true, true, false, 1.3);
+        assert!(
+            app.recorded_ipc_commands_for_test()[before_span..]
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n")
+        );
+
+        // Inspect switch back to PointInTime mistake at 30_000 -> Re-arms loop with PlayMode::Preserve!
+        let before_pt = app.recorded_ipc_commands_for_test().len();
+        app.inspect_replay_at(30_000, MistakeTimeKind::PointInTime, true, true, false, 1.4);
+        let pt_cmds = &app.recorded_ipc_commands_for_test()[before_pt..];
+        assert!(
+            pt_cmds
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"ab-loop-a\",27.450]}\n")
+        );
+        assert!(!pt_cmds.iter().any(|c| c.contains("\"pause\",false")));
+
+        // Fine nudge (+100 ms) while looping -> re-seeks & re-arms to 27.550..34.550!
+        let before_nudge = app.recorded_ipc_commands_for_test().len();
+        app.nudge_replay_offset(100, 1.5);
+        assert_eq!(
+            &app.recorded_ipc_commands_for_test()[before_nudge..],
+            &[
+                "{\"command\":[\"seek\",27.550,\"absolute\",\"exact\"]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-a\",27.550]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",34.550]}\n",
+            ]
+        );
+
+        // Calibrate while looping -> updates loop window to calibrated offset (+1000 -> 28.450..35.450)!
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 31_450, // 31450 - 450 - 30000 = +1000
+            paused: true,
+            connected: true,
+            mapped_round: Some((0, 30_000)),
+            updated_at: Instant::now(),
+        }));
+        let before_cal = app.recorded_ipc_commands_for_test().len();
+        assert!(app.calibrate_replay_from_mistake(1.6));
+        assert_eq!(
+            &app.recorded_ipc_commands_for_test()[before_cal..],
+            &[
+                "{\"command\":[\"set_property\",\"ab-loop-a\",28.450]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",35.450]}\n",
+            ]
+        );
+
+        // Reset offset while looping -> restores default (0) & re-seeks/re-arms to 27.450..34.450!
+        let before_reset = app.recorded_ipc_commands_for_test().len();
+        app.reset_replay_offset(1.7);
+        assert_eq!(app.replay_offset_for_stem("2026-12-14_15-13-20_-_3v3"), 0);
+        assert_eq!(
+            &app.recorded_ipc_commands_for_test()[before_reset..],
+            &[
+                "{\"command\":[\"seek\",27.450,\"absolute\",\"exact\"]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-a\",27.450]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",34.450]}\n",
+            ]
+        );
+
+        // Free ruler scrub (loop_eligible=false) -> Clear!
+        let before_scrub = app.recorded_ipc_commands_for_test().len();
+        app.inspect_replay_at(
+            50_000,
+            MistakeTimeKind::PointInTime,
+            false,
+            false,
+            false,
+            1.8,
+        );
+        assert!(
+            app.recorded_ipc_commands_for_test()[before_scrub..]
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n")
+        );
+
+        // Gate-Open jump -> PlayMode::Play + Clear!
+        let before_gate = app.recorded_ipc_commands_for_test().len();
+        app.jump_to_gate_open(1.9);
+        assert!(
+            app.recorded_ipc_commands_for_test()[before_gate..]
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"pause\",false]}\n")
+        );
+        assert!(
+            app.recorded_ipc_commands_for_test()[before_gate..]
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n")
+        );
+
+        // R3: Passive auto-follow calls App::set_round(1) -> MUST emit ZERO IPC commands!
+        let before_passive = app.recorded_ipc_commands_for_test().len();
+        app.set_round(1);
+        assert_eq!(app.round, 1);
+        assert_eq!(
+            app.recorded_ipc_commands_for_test().len(),
+            before_passive,
+            "R3: App::set_round must NOT emit LoopAction::Clear because passive auto-follow calls it"
+        );
+
+        // Manual round switch via set_round_manual(0) -> emits LoopAction::Clear!
+        let before_manual = app.recorded_ipc_commands_for_test().len();
+        app.set_round_manual(0);
+        assert_eq!(app.round, 0);
+        assert_eq!(
+            &app.recorded_ipc_commands_for_test()[before_manual..],
+            &[
+                "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",\"no\"]}\n",
+            ]
+        );
+
+        // Out-of-recording watch (AfterRecordingEnd: at_ms=140_000 on 123 s video) -> warning toast, no silent seek!
+        let before_oob = app.recorded_ipc_commands_for_test().len();
+        app.watch_mistake_at(140_000, MistakeTimeKind::PointInTime, true, 2.0);
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        assert!(
+            !app.recorded_ipc_commands_for_test()[before_oob..]
+                .iter()
+                .any(|c| c.contains("\"seek\"")),
+            "AfterRecordingEnd must NOT silently clamp and seek"
+        );
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f1_loop_eligible_guard_blocks_event_row_and_free_scrub_v_from_loop_or_anchor() {
+        use crate::replay_bridge::MockProcessLauncher;
+
+        let base =
+            std::env::temp_dir().join(format!("mc-app-f1-loop-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let replays_dir = base.join("replays");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&replays_dir).unwrap();
+
+        let mp4 = replays_dir.join("2026-12-14_15-13-20_-_3v3.mp4");
+        let json = replays_dir.join("2026-12-14_15-13-20_-_3v3.json");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+        std::fs::write(
+            &json,
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        let mut app = test_app(data.clone(), None);
+        let launcher = Arc::new(MockProcessLauncher::new());
+        app.set_launcher_for_test(launcher);
+        app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+            "mock-mpv.exe",
+        )))));
+        app.set_replays_folder(Some(replays_dir));
+
+        let enemy_mage = engine::Participant {
+            side: engine::Side::Enemy,
+            slot: 1,
+            spec: engine::Spec {
+                id: 64,
+                class: "Mage".into(),
+                name: "Frost".into(),
+            },
+        };
+        let r1 = engine::Round {
+            id: "r1-f1".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map_id: 1505,
+            duration_ms: 120_000,
+            kicks: vec![engine::Kick {
+                at_ms: 40_000,
+                spell: "Counter Shot".into(),
+                target: enemy_mage.spec.clone(),
+                target_participant: Some(enemy_mage),
+                landed: false,
+                reason: "Late by 40 ms after Polymorph completed.".into(),
+                precognition: true,
+                outcome: Some(engine::KickOutcome::Late {
+                    spell: "Polymorph".into(),
+                    late_ms: 40,
+                }),
+            }],
+            ..Default::default()
+        };
+        app.report.matches = vec![Arc::new(engine::Match {
+            id: "m-f1".into(),
+            date: r1.date.clone(),
+            bracket: engine::Bracket::Arena3v3,
+            duration_ms: 120_000,
+            rounds: vec![r1],
+            ..Default::default()
+        })];
+        app.caches.bump_report();
+        app.sel = Some(0);
+        app.round = 0;
+
+        let start = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+
+        app.replay_loop_mistake = true;
+        // 0. Fresh-launch Event-row watch (`loop_eligible = false`) before mpv is running:
+        //    must NOT pass --ab-loop-a and must NOT write last_watched_anchor.
+        app.set_focus(0, 45_000, 0.9);
+        app.watch_mistake_at(45_000, MistakeTimeKind::PointInTime, false, 0.95);
+        assert!(
+            app.last_watched_anchor.is_none(),
+            "F1: Fresh-launch Event-row watch must NOT write last_watched_anchor"
+        );
+        // Simulate connected live mpv session (now IPC recorder is active on the bridge).
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 45_800,
+            paused: true,
+            connected: true,
+            mapped_round: Some((0, 45_000)),
+            updated_at: Instant::now(),
+        }));
+
+        // 1. Event-row Watch (`loop_eligible = false`) on a non-mistake timestamp (45_000 ms):
+        //    must NOT arm ab-loop-a/b, must emit Clear, must NOT write last_watched_anchor,
+        //    and "Mistake is here" must warn and save ZERO offset.
+        app.set_focus(0, 45_000, 1.0);
+        assert!(app.last_watched_anchor.is_none());
+        let before_ev_watch = app.recorded_ipc_commands_for_test().len();
+        app.watch_mistake_at(45_000, MistakeTimeKind::PointInTime, false, 1.1);
+        let ev_watch_cmds = &app.recorded_ipc_commands_for_test()[before_ev_watch..];
+        assert!(
+            !ev_watch_cmds
+                .iter()
+                .any(|c| c.contains("\"ab-loop-a\"") && !c.contains("\"no\"")),
+            "F1: Event-row watch must NOT arm numeric ab-loop-a: {ev_watch_cmds:?}"
+        );
+        assert!(
+            ev_watch_cmds
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n"),
+            "F1: Event-row watch must emit LoopAction::Clear: {ev_watch_cmds:?}"
+        );
+        assert!(
+            app.last_watched_anchor.is_none(),
+            "F1: Event-row watch must NOT write last_watched_anchor"
+        );
+        assert!(
+            !app.calibrate_replay_from_mistake(1.2),
+            "F1: Mistake is here must reject after non-mistake Event-row watch"
+        );
+        assert_eq!(app.replay_offset_for_stem("2026-12-14_15-13-20_-_3v3"), 0);
+
+        // 2. Event-row Inspect (`loop_eligible = false`): same guard!
+        let before_ev_insp = app.recorded_ipc_commands_for_test().len();
+        app.inspect_replay_at(
+            45_000,
+            MistakeTimeKind::PointInTime,
+            true,
+            false,
+            false,
+            1.3,
+        );
+        let ev_insp_cmds = &app.recorded_ipc_commands_for_test()[before_ev_insp..];
+        assert!(
+            !ev_insp_cmds
+                .iter()
+                .any(|c| c.contains("\"ab-loop-a\"") && !c.contains("\"no\"")),
+            "F1: Event-row inspect must NOT arm numeric ab-loop-a: {ev_insp_cmds:?}"
+        );
+        assert!(app.last_watched_anchor.is_none());
+
+        // 3. Free-scrub V hotkey (`watch_active_moment` on non-mistake focus at 52_000 ms):
+        //    must NOT arm loop, must emit Clear, must NOT write last_watched_anchor,
+        //    and "Mistake is here" must reject without saving.
+        app.set_focus(0, 52_000, 1.4);
+        let before_v = app.recorded_ipc_commands_for_test().len();
+        app.watch_active_moment(1.5);
+        let v_cmds = &app.recorded_ipc_commands_for_test()[before_v..];
+        assert!(
+            !v_cmds
+                .iter()
+                .any(|c| c.contains("\"ab-loop-a\"") && !c.contains("\"no\"")),
+            "F1: Free-scrub V hotkey must NOT arm numeric ab-loop-a: {v_cmds:?}"
+        );
+        assert!(
+            v_cmds
+                .iter()
+                .any(|c| c == "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n"),
+            "F1: Free-scrub V hotkey must emit LoopAction::Clear: {v_cmds:?}"
+        );
+        assert!(
+            app.last_watched_anchor.is_none(),
+            "F1: Free-scrub V hotkey must NOT write last_watched_anchor"
+        );
+        assert!(
+            !app.calibrate_replay_from_mistake(1.6),
+            "F1: Mistake is here must reject after free-scrub V hotkey"
+        );
+        assert_eq!(app.replay_offset_for_stem("2026-12-14_15-13-20_-_3v3"), 0);
+
+        // 4. Positive path: selecting an actual mistake and pressing V arms loop AND writes anchor.
+        app.focus = None; // Defaults to active mistake at 40_000 ms in Round 1.
+        let before_pos = app.recorded_ipc_commands_for_test().len();
+        app.watch_active_moment(1.7);
+        let pos_cmds = &app.recorded_ipc_commands_for_test()[before_pos..];
+        assert!(
+            pos_cmds
+                .iter()
+                .any(|c| c.contains("\"ab-loop-a\"") && !c.contains("\"no\"")),
+            "F1 positive: Mistake V hotkey MUST arm ab-loop-a: {pos_cmds:?}"
+        );
+        assert_eq!(
+            app.last_watched_anchor.as_ref().map(|a| a.round_at_ms),
+            Some(40_000),
+            "F1 positive: Mistake V hotkey MUST write last_watched_anchor"
+        );
 
         app.release_background_workers();
         let _ = std::fs::remove_dir_all(&base);

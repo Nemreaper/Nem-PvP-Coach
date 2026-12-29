@@ -244,11 +244,57 @@ impl<'de> Deserialize<'de> for ReplayPlayerKind {
     }
 }
 
+/// External video player playback speed preset (`0.5x`, `0.75x`, `1.0x`).
+/// Uses a lenient deserializer so unrecognized strings fall back to `Normal` without
+/// triggering a `.bad` settings quarantine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaySpeed {
+    Half,
+    ThreeQuarter,
+    #[default]
+    Normal,
+}
+
+impl ReplaySpeed {
+    pub const ALL: [Self; 3] = [Self::Half, Self::ThreeQuarter, Self::Normal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Half => "0.5x",
+            Self::ThreeQuarter => "0.75x",
+            Self::Normal => "1x",
+        }
+    }
+
+    pub const fn arg_value(self) -> &'static str {
+        match self {
+            Self::Half => "0.5",
+            Self::ThreeQuarter => "0.75",
+            Self::Normal => "1.0",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReplaySpeed {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            Some("half") => Self::Half,
+            Some("three_quarter") => Self::ThreeQuarter,
+            _ => Self::Normal,
+        })
+    }
+}
+
 pub const DEFAULT_REPLAY_CUSTOM_ARGS: &str = "--start={seconds} {file}";
 pub const DEFAULT_REPLAY_LEAD_IN_SECS: u8 = 3;
 pub const MAX_REPLAY_LEAD_IN_SECS: u8 = 10;
-pub const MIN_REPLAY_OFFSET_MS: i32 = -15_000;
-pub const MAX_REPLAY_OFFSET_MS: i32 = 15_000;
+pub const MIN_REPLAY_OFFSET_MS: i32 = -30_000;
+pub const MAX_REPLAY_OFFSET_MS: i32 = 30_000;
 pub const MAX_REPLAY_OFFSETS: usize = 256;
 
 fn default_replay_custom_args() -> String {
@@ -316,6 +362,10 @@ pub struct Settings {
     pub replay_default_offset_ms: i32,
     #[serde(default = "default_replay_follow_video")]
     pub replay_follow_video: bool,
+    #[serde(default)]
+    pub replay_loop_mistake: bool,
+    #[serde(default)]
+    pub replay_speed: ReplaySpeed,
     /// Per-replay sync offsets (ms), keyed strictly by ASCII-lowercased `.mp4` stem.
     #[serde(default)]
     pub replay_offsets: BTreeMap<String, i32>,
@@ -339,6 +389,8 @@ impl Default for Settings {
             replay_lead_in_secs: default_replay_lead_in_secs(),
             replay_default_offset_ms: 0,
             replay_follow_video: default_replay_follow_video(),
+            replay_loop_mistake: false,
+            replay_speed: ReplaySpeed::Normal,
             replay_offsets: BTreeMap::new(),
         }
     }
@@ -346,7 +398,7 @@ impl Default for Settings {
 
 impl Settings {
     /// Update a per-replay sync offset keyed strictly by the ASCII-lowercased `.mp4` stem.
-    /// Clamps values to `-15_000..=15_000`, removes the key when the value matches the global
+    /// Clamps values to `-30_000..=30_000`, removes the key when the value matches the global
     /// `replay_default_offset_ms` (so explicit `0` overrides stay reachable when default != `0`),
     /// and evicts the lexicographically earliest key via `pop_first()` before inserting once `len >= 256`.
     pub fn set_replay_offset(&mut self, stem_or_path: &str, offset_ms: i32) {
@@ -1895,6 +1947,8 @@ mod tests {
         assert_eq!(fresh.replay_lead_in_secs, 3);
         assert_eq!(fresh.replay_default_offset_ms, 0);
         assert!(fresh.replay_follow_video);
+        assert!(!fresh.replay_loop_mistake);
+        assert_eq!(fresh.replay_speed, ReplaySpeed::Normal);
         assert!(fresh.replay_offsets.is_empty());
 
         // v1.1.0 settings.json with zero replay_* fields gets exact non-zero defaults & zero .bad backup.
@@ -1908,28 +1962,51 @@ mod tests {
         assert!(!dir.join("settings.json.bad").exists());
         assert_eq!(loaded.replay_lead_in_secs, 3);
         assert!(loaded.replay_follow_video);
+        assert!(!loaded.replay_loop_mistake);
+        assert_eq!(loaded.replay_speed, ReplaySpeed::Normal);
         assert_eq!(loaded.replay_custom_args, "--start={seconds} {file}");
         assert_eq!(loaded.replay_player, ReplayPlayerKind::Auto);
 
-        // Unknown replay_player string falls back leniently to Auto without .bad quarantine.
+        // Unknown replay_player and replay_speed strings fall back leniently without .bad quarantine.
         fs::write(
             dir.join("settings.json"),
-            r#"{"logs_dir":null,"replay_player":"future_player_99","rule_split_migration":1}"#,
+            r#"{"logs_dir":null,"replay_player":"future_player_99","replay_speed":"warp_9","replay_loop_mistake":true,"rule_split_migration":1}"#,
         )
         .unwrap();
         let (lenient, notice2) = Settings::load_with_notice(&dir).unwrap();
         assert!(notice2.is_none());
         assert!(!dir.join("settings.json.bad").exists());
         assert_eq!(lenient.replay_player, ReplayPlayerKind::Auto);
+        assert_eq!(lenient.replay_speed, ReplaySpeed::Normal);
+        assert!(lenient.replay_loop_mistake);
 
-        // set_replay_offset: lowercased stem key (both Windows and POSIX paths), clamping, 0-removal, and 256-cap pop_first eviction.
+        // Known replay_speed round-trip serialization.
+        for sp in [
+            ReplaySpeed::Half,
+            ReplaySpeed::ThreeQuarter,
+            ReplaySpeed::Normal,
+        ] {
+            let s_sp = Settings {
+                replay_speed: sp,
+                replay_loop_mistake: true,
+                rule_split_migration: 1,
+                ..Settings::default()
+            };
+            s_sp.save(&dir).unwrap();
+            let (rt, n) = Settings::load_with_notice(&dir).unwrap();
+            assert!(n.is_none());
+            assert_eq!(rt.replay_speed, sp);
+            assert!(rt.replay_loop_mistake);
+        }
+
+        // set_replay_offset: lowercased stem key (both Windows and POSIX paths), ±30 s clamping, 0-removal, and 256-cap pop_first eviction.
         let mut s = Settings::default();
         s.set_replay_offset(r"C:\Videos\2026-12-14_Match_A.MP4", 99_999);
-        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&15_000));
-        s.set_replay_offset("/Users/player/Videos/2026-12-14_Match_A.MP4", 12_345);
-        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&12_345));
+        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&30_000));
+        s.set_replay_offset("/Users/player/Videos/2026-12-14_Match_A.MP4", 22_345);
+        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&22_345));
         s.set_replay_offset("2026-12-14_MATCH_A.mp4", -99_999);
-        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&-15_000));
+        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&-30_000));
         s.set_replay_offset("2026-12-14_Match_A", 0);
         assert!(!s.replay_offsets.contains_key("2026-12-14_match_a"));
 

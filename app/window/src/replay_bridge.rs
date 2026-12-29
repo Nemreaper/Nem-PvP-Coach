@@ -5,6 +5,7 @@
 //! worker thread communicating through non-blocking channels.
 
 use crate::paths::ReplayPlayerKind;
+pub use crate::paths::ReplaySpeed;
 use std::{
     fmt,
     io::{BufRead, BufReader, Write},
@@ -110,6 +111,38 @@ pub enum LaunchOutcome {
     },
 }
 
+/// Playback pause policy for a replay launch or seek (`G5`, `G6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayMode {
+    /// Start or resume playback immediately from the seek target (Watch actions).
+    Play,
+    /// Preserve current pause/play state on live `mpv`, or launch paused on fresh start (inspect/scrub/nudge).
+    Preserve,
+}
+
+/// Inclusive A-B loop range in video milliseconds for a Mistake Loop Window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopWindow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Atomic Mistake Loop Window action carried on every `mpv` seek/load (`F3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopAction {
+    Arm(LoopWindow),
+    Clear,
+}
+
+/// Return an `Instant` guaranteed to be older than 500 ms for stale/unpolled `LiveVideoState` (`R1`).
+pub fn stale_instant() -> Instant {
+    let now = Instant::now();
+    now.checked_sub(Duration::from_secs(60))
+        .or_else(|| now.checked_sub(Duration::from_secs(5)))
+        .or_else(|| now.checked_sub(Duration::from_millis(1_000)))
+        .unwrap_or(now)
+}
+
 /// Live playback state reported by an active `mpv` IPC session (or test stub).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveVideoState {
@@ -118,6 +151,8 @@ pub struct LiveVideoState {
     pub paused: bool,
     pub connected: bool,
     pub mapped_round: Option<(usize, u32)>,
+    /// Timestamp stamped ONLY in the IPC worker on a successful `time-pos` reply (`R1`).
+    pub updated_at: Instant,
 }
 
 /// Extra standard install locations searched in addition to `PATH`.
@@ -422,6 +457,37 @@ pub fn mpv_cycle_pause_cmd() -> String {
     "{\"command\":[\"cycle\",\"pause\"]}\n".to_string()
 }
 
+pub fn mpv_set_pause_cmd(paused: bool) -> String {
+    format!("{{\"command\":[\"set_property\",\"pause\",{paused}]}}\n")
+}
+
+pub fn mpv_set_ab_loop_a_cmd(start_ms: Option<u64>) -> String {
+    match start_ms {
+        Some(ms) => format!(
+            "{{\"command\":[\"set_property\",\"ab-loop-a\",{:.3}]}}\n",
+            ms as f64 / 1_000.0
+        ),
+        None => "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n".to_string(),
+    }
+}
+
+pub fn mpv_set_ab_loop_b_cmd(end_ms: Option<u64>) -> String {
+    match end_ms {
+        Some(ms) => format!(
+            "{{\"command\":[\"set_property\",\"ab-loop-b\",{:.3}]}}\n",
+            ms as f64 / 1_000.0
+        ),
+        None => "{\"command\":[\"set_property\",\"ab-loop-b\",\"no\"]}\n".to_string(),
+    }
+}
+
+pub fn mpv_set_speed_cmd(speed: ReplaySpeed) -> String {
+    format!(
+        "{{\"command\":[\"set_property\",\"speed\",{}]}}\n",
+        speed.arg_value()
+    )
+}
+
 pub fn mpv_get_time_pos_cmd(request_id: u64) -> String {
     format!("{{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":{request_id}}}\n")
 }
@@ -437,7 +503,10 @@ pub fn mpv_quit_cmd() -> String {
 /// Parsed newline-delimited `mpv` JSON IPC message (event or request reply).
 #[derive(Clone, Debug, PartialEq)]
 pub enum MpvIpcMessage {
-    Event(String),
+    Event {
+        name: String,
+        reason: Option<String>,
+    },
     Reply {
         request_id: u64,
         success: bool,
@@ -449,7 +518,14 @@ pub fn parse_mpv_ipc_message(line: &str) -> Option<MpvIpcMessage> {
     let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let obj = val.as_object()?;
     if let Some(ev) = obj.get("event").and_then(serde_json::Value::as_str) {
-        return Some(MpvIpcMessage::Event(ev.to_string()));
+        let reason = obj
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        return Some(MpvIpcMessage::Event {
+            name: ev.to_string(),
+            reason,
+        });
     }
     let request_id = obj.get("request_id").and_then(serde_json::Value::as_u64)?;
     let success = obj.get("error").and_then(serde_json::Value::as_str) == Some("success");
@@ -582,8 +658,20 @@ impl ProcessLauncher for MockProcessLauncher {
 // ---------------------------------------------------------------------------
 
 enum MpvCommand {
-    Seek(u64),
-    LoadAndSeek { video_path: PathBuf, target_ms: u64 },
+    Seek {
+        target_ms: u64,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+    },
+    LoadAndSeek {
+        video_path: PathBuf,
+        target_ms: u64,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+        speed: Option<ReplaySpeed>,
+    },
+    SetLoop(LoopAction),
+    SetSpeed(ReplaySpeed),
     TogglePause,
     Quit,
 }
@@ -596,7 +684,10 @@ enum MpvEvent {
         video_path: PathBuf,
         pos_ms: u64,
         paused: bool,
+        /// Stamped ONLY inside the IPC worker on a successful `time-pos` reply (`R1`).
+        updated_at: Option<Instant>,
     },
+    FileError,
     Disconnected,
 }
 
@@ -669,6 +760,104 @@ fn connect_mpv_stream(endpoint: &str) -> std::io::Result<std::os::unix::net::Uni
     Ok(stream)
 }
 
+fn write_loop_action<W: Write>(writer: &mut W, action: LoopAction) -> std::io::Result<()> {
+    match action {
+        LoopAction::Arm(win) => {
+            writer.write_all(mpv_set_ab_loop_a_cmd(Some(win.start_ms)).as_bytes())?;
+            writer.write_all(mpv_set_ab_loop_b_cmd(Some(win.end_ms)).as_bytes())?;
+        }
+        LoopAction::Clear => {
+            writer.write_all(mpv_set_ab_loop_a_cmd(None).as_bytes())?;
+            writer.write_all(mpv_set_ab_loop_b_cmd(None).as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+struct MpvLoopState {
+    current_video: PathBuf,
+    file_ready: bool,
+    awaiting_file_loaded: bool,
+    loadfile_reply_seen: bool,
+    pending_load_req_id: Option<u64>,
+    min_ready_time_req_id: u64,
+    pending_seek_after_load: Option<u64>,
+    pending_unpause_after_load: bool,
+    pending_loop_after_load: Option<LoopAction>,
+    pending_speed_after_load: Option<ReplaySpeed>,
+    pending_after_load_from_load: bool,
+}
+
+fn flush_pending_after_ready<W: Write>(writer: &mut W, st: &mut MpvLoopState) -> bool {
+    st.pending_after_load_from_load = false;
+    let mut wrote = false;
+    if let Some(seek_ms) = st.pending_seek_after_load.take() {
+        if writer.write_all(mpv_seek_cmd(seek_ms).as_bytes()).is_err() {
+            return false;
+        }
+        wrote = true;
+    }
+    if std::mem::take(&mut st.pending_unpause_after_load) {
+        if writer
+            .write_all(mpv_set_pause_cmd(false).as_bytes())
+            .is_err()
+        {
+            return false;
+        }
+        wrote = true;
+    }
+    if let Some(loop_action) = st.pending_loop_after_load.take() {
+        if write_loop_action(writer, loop_action).is_err() {
+            return false;
+        }
+        wrote = true;
+    }
+    if let Some(speed) = st.pending_speed_after_load.take() {
+        if writer
+            .write_all(mpv_set_speed_cmd(speed).as_bytes())
+            .is_err()
+        {
+            return false;
+        }
+        wrote = true;
+    }
+    !wrote || writer.flush().is_ok()
+}
+
+/// Handle an incoming `mpv` event; returns `false` on fatal stream write error.
+fn handle_mpv_event<W: Write>(
+    writer: &mut W,
+    st: &mut MpvLoopState,
+    name: &str,
+    reason: Option<&str>,
+    evt_tx: &mpsc::Sender<MpvEvent>,
+    on_event: &(dyn Fn() + Send + Sync),
+) -> bool {
+    if name == "file-loaded" {
+        // Ignore stale `file-loaded` emitted before the active `loadfile` reply.
+        if st.loadfile_reply_seen {
+            st.file_ready = true;
+            st.awaiting_file_loaded = false;
+            return flush_pending_after_ready(writer, st);
+        }
+    } else if name == "end-file" && reason == Some("error") {
+        // G6: Ignore outgoing file's `end-file` error while `!loadfile_reply_seen`.
+        // Only clear pending load state once `loadfile_reply_seen` is true (or outside an in-flight loadfile).
+        if st.loadfile_reply_seen {
+            st.current_video.clear();
+            st.file_ready = false;
+            st.awaiting_file_loaded = false;
+            st.pending_seek_after_load = None;
+            st.pending_unpause_after_load = false;
+            st.pending_loop_after_load = None;
+            st.pending_after_load_from_load = false;
+            let _ = evt_tx.send(MpvEvent::FileError);
+            on_event();
+        }
+    }
+    true
+}
+
 fn run_mpv_ipc_loop<S: std::io::Read + Write>(
     stream: S,
     initial_video: PathBuf,
@@ -678,9 +867,8 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
     on_event: &(dyn Fn() + Send + Sync),
 ) {
     let mut reader = BufReader::new(stream);
-    let mut current_video = initial_video;
     let _ = evt_tx.send(MpvEvent::Connected {
-        video_path: current_video.clone(),
+        video_path: initial_video.clone(),
     });
     on_event();
 
@@ -688,23 +876,39 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let mut last_pos_ms: u64 = 0;
     let mut last_paused = true;
-    // B1: Never send `seek` until the active file is confirmed loaded (`file_ready`).
-    // On fresh connect, `loadfile_reply_seen` starts true so either `file-loaded` or a
-    // post-connect `time-pos` success (connect-after-initial-load) marks `file_ready = true`.
-    // On match switch (`LoadAndSeek`), both reset to false so any stale `file-loaded` or
-    // pre-loadfile `time-pos` reply is ignored until the new `loadfile` reply arrives.
-    let mut file_ready = false;
-    let mut loadfile_reply_seen = true;
-    let mut pending_load_req_id: Option<u64> = None;
-    let mut min_ready_time_req_id: u64 = 1;
-    let mut pending_seek_after_load: Option<u64> = None;
+    // R1: Stamped ONLY on a successful `time-pos` reply inside this IPC worker.
+    let mut last_time_pos_at: Option<Instant> = None;
+
+    // B1 / R1 (match-switch) / R2:
+    // - On fresh connect, `awaiting_file_loaded` starts false and `loadfile_reply_seen` starts true,
+    //   so either `file-loaded` or a post-connect `time-pos` success marks `file_ready = true` and
+    //   flushes queued seek, PlayMode::Play unpause, LoopAction, and ReplaySpeed.
+    // - On match switch (`LoadAndSeek`), `awaiting_file_loaded` becomes true and `loadfile_reply_seen`
+    //   resets to false so stale `time-pos` replies NEVER mark the new file ready; pending commands
+    //   wait strictly for `Event("file-loaded")` after the `loadfile` reply.
+    let mut st = MpvLoopState {
+        current_video: initial_video,
+        file_ready: false,
+        awaiting_file_loaded: false,
+        loadfile_reply_seen: true,
+        pending_load_req_id: None,
+        min_ready_time_req_id: 1,
+        pending_seek_after_load: None,
+        pending_unpause_after_load: false,
+        pending_loop_after_load: None,
+        pending_speed_after_load: None,
+        pending_after_load_from_load: false,
+    };
     let mut line = String::new();
 
     while !stop.load(Ordering::Acquire) {
-        // Drain pending commands, coalescing rapid consecutive seeks to the latest position.
+        // Drain pending commands with documented PlayMode/LoopAction/Speed coalescing (G6, R2).
         let mut quit = false;
-        let mut pending_load: Option<(PathBuf, u64)> = None;
-        let mut pending_seek: Option<u64> = None;
+        let mut pending_load: Option<(PathBuf, u64, PlayMode, LoopAction, Option<ReplaySpeed>)> =
+            None;
+        let mut pending_seek: Option<(u64, PlayMode, LoopAction)> = None;
+        let mut pending_standalone_loop: Option<LoopAction> = None;
+        let mut pending_standalone_speed: Option<ReplaySpeed> = None;
         let mut toggle_count: usize = 0;
 
         let mut ingest = |cmd: MpvCommand| match cmd {
@@ -712,15 +916,49 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
             MpvCommand::LoadAndSeek {
                 video_path,
                 target_ms,
+                play_mode,
+                loop_action,
+                speed,
             } => {
-                pending_load = Some((video_path, target_ms));
+                let merged_speed = speed.or(pending_standalone_speed);
+                pending_load = Some((video_path, target_ms, play_mode, loop_action, merged_speed));
                 pending_seek = None;
+                pending_standalone_loop = None;
+                pending_standalone_speed = None;
             }
-            MpvCommand::Seek(ms) => {
-                if let Some((_, ref mut target)) = pending_load {
-                    *target = ms;
+            MpvCommand::Seek {
+                target_ms,
+                play_mode,
+                loop_action,
+            } => {
+                if let Some((_, ref mut p_target, ref mut p_mode, ref mut p_loop, _)) = pending_load
+                {
+                    *p_target = target_ms;
+                    *p_loop = loop_action;
+                    // Sticky Play on Seek coalesced onto pending LoadAndSeek (G6).
+                    if play_mode == PlayMode::Play {
+                        *p_mode = PlayMode::Play;
+                    }
                 } else {
-                    pending_seek = Some(ms);
+                    // Seek coalesced onto prior Seek uses the latest Seek's target, PlayMode, and LoopAction.
+                    pending_seek = Some((target_ms, play_mode, loop_action));
+                    pending_standalone_loop = None;
+                }
+            }
+            MpvCommand::SetLoop(action) => {
+                if let Some((_, _, _, ref mut p_loop, _)) = pending_load {
+                    *p_loop = action;
+                } else if let Some((_, _, ref mut p_loop)) = pending_seek {
+                    *p_loop = action;
+                } else {
+                    pending_standalone_loop = Some(action);
+                }
+            }
+            MpvCommand::SetSpeed(speed) => {
+                if let Some((_, _, _, _, ref mut p_speed)) = pending_load {
+                    *p_speed = Some(speed);
+                } else {
+                    pending_standalone_speed = Some(speed);
                 }
             }
             MpvCommand::TogglePause => toggle_count += 1,
@@ -743,21 +981,26 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
             break;
         }
 
-        if let Some((path, target_ms)) = pending_load {
-            current_video = path;
-            // F2 / B1: Clear global `start` before `loadfile` so the initial CLI `--start=`
-            // never leaks into subsequent matches; reset `file_ready` and `loadfile_reply_seen`
-            // so stale `file-loaded` events from the prior file are ignored.
-            file_ready = false;
-            loadfile_reply_seen = false;
-            pending_seek_after_load = Some(target_ms);
+        if let Some((path, target_ms, play_mode, loop_action, speed)) = pending_load {
+            st.current_video = path;
+            st.file_ready = false;
+            st.awaiting_file_loaded = true;
+            st.loadfile_reply_seen = false;
+            st.pending_seek_after_load = Some(target_ms);
+            st.pending_unpause_after_load = play_mode == PlayMode::Play;
+            st.pending_loop_after_load = Some(loop_action);
+            if let Some(sp) = speed {
+                st.pending_speed_after_load = Some(sp);
+            }
+            st.pending_after_load_from_load = true;
+
             let reset_id = req_seq;
             req_seq += 1;
             let load_id = req_seq;
             req_seq += 1;
-            pending_load_req_id = Some(load_id);
+            st.pending_load_req_id = Some(load_id);
             let reset_cmd = mpv_set_start_none_cmd(reset_id);
-            let load_cmd = mpv_loadfile_cmd_with_id(&current_video, load_id);
+            let load_cmd = mpv_loadfile_cmd_with_id(&st.current_video, load_id);
             if reader.get_mut().write_all(reset_cmd.as_bytes()).is_err()
                 || reader.get_mut().write_all(load_cmd.as_bytes()).is_err()
                 || reader.get_mut().flush().is_err()
@@ -767,7 +1010,7 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
 
             let mut reset_replied = false;
             for _ in 0..128 {
-                if stop.load(Ordering::Acquire) || (reset_replied && loadfile_reply_seen) {
+                if stop.load(Ordering::Acquire) || (reset_replied && st.loadfile_reply_seen) {
                     break;
                 }
                 line.clear();
@@ -778,29 +1021,27 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                         return;
                     }
                     Ok(_) => match parse_mpv_ipc_message(&line) {
-                        Some(MpvIpcMessage::Event(ev)) if ev == "file-loaded" => {
-                            // Ignore stale `file-loaded` read before the new `loadfile` reply.
-                            if loadfile_reply_seen {
-                                file_ready = true;
-                                if let Some(seek_ms) = pending_seek_after_load.take() {
-                                    let seek = mpv_seek_cmd(seek_ms);
-                                    if reader.get_mut().write_all(seek.as_bytes()).is_err()
-                                        || reader.get_mut().flush().is_err()
-                                    {
-                                        let _ = evt_tx.send(MpvEvent::Disconnected);
-                                        on_event();
-                                        return;
-                                    }
-                                }
+                        Some(MpvIpcMessage::Event { name, reason }) => {
+                            if !handle_mpv_event(
+                                reader.get_mut(),
+                                &mut st,
+                                &name,
+                                reason.as_deref(),
+                                evt_tx,
+                                on_event,
+                            ) {
+                                let _ = evt_tx.send(MpvEvent::Disconnected);
+                                on_event();
+                                return;
                             }
                         }
                         Some(MpvIpcMessage::Reply { request_id, .. }) => {
                             if request_id == reset_id {
                                 reset_replied = true;
-                            } else if pending_load_req_id == Some(request_id) {
-                                pending_load_req_id = None;
-                                loadfile_reply_seen = true;
-                                min_ready_time_req_id = req_seq;
+                            } else if st.pending_load_req_id == Some(request_id) {
+                                st.pending_load_req_id = None;
+                                st.loadfile_reply_seen = true;
+                                st.min_ready_time_req_id = req_seq;
                             }
                         }
                         _ => {}
@@ -820,17 +1061,59 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                     }
                 }
             }
-        } else if let Some(target_ms) = pending_seek {
-            if !file_ready {
-                // B1: Hold the latest seek target until the active file becomes ready.
-                pending_seek_after_load = Some(target_ms);
+        } else if let Some((target_ms, play_mode, loop_action)) = pending_seek {
+            if !st.file_ready {
+                st.pending_seek_after_load = Some(target_ms);
+                if st.pending_after_load_from_load {
+                    if play_mode == PlayMode::Play {
+                        st.pending_unpause_after_load = true;
+                    }
+                } else {
+                    st.pending_unpause_after_load = play_mode == PlayMode::Play;
+                }
+                st.pending_loop_after_load = Some(loop_action);
             } else {
-                let seek = mpv_seek_cmd(target_ms);
-                if reader.get_mut().write_all(seek.as_bytes()).is_err()
-                    || reader.get_mut().flush().is_err()
-                {
+                let mut ok = reader
+                    .get_mut()
+                    .write_all(mpv_seek_cmd(target_ms).as_bytes())
+                    .is_ok();
+                if ok && play_mode == PlayMode::Play {
+                    ok = reader
+                        .get_mut()
+                        .write_all(mpv_set_pause_cmd(false).as_bytes())
+                        .is_ok();
+                }
+                if ok {
+                    ok = write_loop_action(reader.get_mut(), loop_action).is_ok();
+                }
+                if !ok || reader.get_mut().flush().is_err() {
                     break;
                 }
+            }
+        }
+
+        // R2: Hold/order standalone `set_loop` while `!file_ready` so an `Arm` for the new file
+        // is not prematurely sent or overwritten by a pending load action.
+        if let Some(loop_action) = pending_standalone_loop {
+            if !st.file_ready {
+                st.pending_loop_after_load = Some(loop_action);
+            } else if write_loop_action(reader.get_mut(), loop_action).is_err()
+                || reader.get_mut().flush().is_err()
+            {
+                break;
+            }
+        }
+
+        if let Some(speed) = pending_standalone_speed {
+            if !st.file_ready {
+                st.pending_speed_after_load = Some(speed);
+            } else if reader
+                .get_mut()
+                .write_all(mpv_set_speed_cmd(speed).as_bytes())
+                .is_err()
+                || reader.get_mut().flush().is_err()
+            {
+                break;
             }
         }
 
@@ -845,7 +1128,7 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
             }
         }
 
-        let poll_interval = if !file_ready || pending_seek_after_load.is_some() {
+        let poll_interval = if !st.file_ready || st.pending_seek_after_load.is_some() {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(250)
@@ -865,8 +1148,6 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                 break;
             }
 
-            // F1: Track request_id replies regardless of success/error (e.g. `property unavailable`)
-            // so blocking Windows named pipes never deadlock while mpv initializes a file.
             let mut time_replied = false;
             let mut pause_replied = false;
             let mut got_valid_status = false;
@@ -882,19 +1163,18 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                         return;
                     }
                     Ok(_) => match parse_mpv_ipc_message(&line) {
-                        Some(MpvIpcMessage::Event(ev)) if ev == "file-loaded" => {
-                            if loadfile_reply_seen {
-                                file_ready = true;
-                                if let Some(seek_ms) = pending_seek_after_load.take() {
-                                    let seek = mpv_seek_cmd(seek_ms);
-                                    if reader.get_mut().write_all(seek.as_bytes()).is_err()
-                                        || reader.get_mut().flush().is_err()
-                                    {
-                                        let _ = evt_tx.send(MpvEvent::Disconnected);
-                                        on_event();
-                                        return;
-                                    }
-                                }
+                        Some(MpvIpcMessage::Event { name, reason }) => {
+                            if !handle_mpv_event(
+                                reader.get_mut(),
+                                &mut st,
+                                &name,
+                                reason.as_deref(),
+                                evt_tx,
+                                on_event,
+                            ) {
+                                let _ = evt_tx.send(MpvEvent::Disconnected);
+                                on_event();
+                                return;
                             }
                         }
                         Some(MpvIpcMessage::Reply {
@@ -902,10 +1182,10 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                             success,
                             data,
                         }) => {
-                            if pending_load_req_id == Some(request_id) {
-                                pending_load_req_id = None;
-                                loadfile_reply_seen = true;
-                                min_ready_time_req_id = req_seq;
+                            if st.pending_load_req_id == Some(request_id) {
+                                st.pending_load_req_id = None;
+                                st.loadfile_reply_seen = true;
+                                st.min_ready_time_req_id = req_seq;
                             } else if request_id == time_id {
                                 time_replied = true;
                                 if success
@@ -915,21 +1195,24 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                                         .filter(|s| s.is_finite() && *s >= 0.0)
                                 {
                                     last_pos_ms = (secs * 1_000.0).round() as u64;
+                                    // R1: Stamp updated_at ONLY on successful time-pos reply.
+                                    last_time_pos_at = Some(Instant::now());
                                     got_valid_status = true;
-                                    if !file_ready
-                                        && loadfile_reply_seen
-                                        && request_id >= min_ready_time_req_id
+                                    // G5 / G6: On initial connect (`!awaiting_file_loaded`),
+                                    // a post-connect `time-pos` success marks `file_ready = true`
+                                    // and flushes queued seek, unpause, loop, and speed properties.
+                                    // During `LoadAndSeek` (`awaiting_file_loaded == true`), ignore
+                                    // `time-pos` for readiness and wait strictly for `file-loaded`.
+                                    if !st.file_ready
+                                        && !st.awaiting_file_loaded
+                                        && st.loadfile_reply_seen
+                                        && request_id >= st.min_ready_time_req_id
                                     {
-                                        file_ready = true;
-                                        if let Some(seek_ms) = pending_seek_after_load.take() {
-                                            let seek = mpv_seek_cmd(seek_ms);
-                                            if reader.get_mut().write_all(seek.as_bytes()).is_err()
-                                                || reader.get_mut().flush().is_err()
-                                            {
-                                                let _ = evt_tx.send(MpvEvent::Disconnected);
-                                                on_event();
-                                                return;
-                                            }
+                                        st.file_ready = true;
+                                        if !flush_pending_after_ready(reader.get_mut(), &mut st) {
+                                            let _ = evt_tx.send(MpvEvent::Disconnected);
+                                            on_event();
+                                            return;
                                         }
                                     }
                                 }
@@ -962,11 +1245,15 @@ fn run_mpv_ipc_loop<S: std::io::Read + Write>(
                 }
             }
 
-            if got_valid_status {
+            if got_valid_status
+                && !st.awaiting_file_loaded
+                && !st.current_video.as_os_str().is_empty()
+            {
                 let _ = evt_tx.send(MpvEvent::Status {
-                    video_path: current_video.clone(),
+                    video_path: st.current_video.clone(),
                     pos_ms: last_pos_ms,
                     paused: last_paused,
+                    updated_at: last_time_pos_at,
                 });
                 on_event();
             }
@@ -1105,12 +1392,14 @@ impl PlayerBridge {
                     MpvEvent::Connected { video_path } => {
                         mpv.connected = true;
                         mpv.active_video = video_path.clone();
+                        // R1: Never stamp `updated_at` fresh on Connected; wait for a successful time-pos reply.
                         self.live_state = Some(LiveVideoState {
                             video_path,
                             pos_ms: 0,
                             paused: true,
                             connected: true,
                             mapped_round: None,
+                            updated_at: stale_instant(),
                         });
                         changed = true;
                     }
@@ -1118,16 +1407,33 @@ impl PlayerBridge {
                         video_path,
                         pos_ms,
                         paused,
+                        updated_at,
                     } => {
                         mpv.connected = true;
                         mpv.active_video = video_path.clone();
+                        // R1: Preserve the worker's `time-pos` timestamp verbatim (never re-stamp at drain time
+                        // or on pause-only replies where `updated_at` is `None`).
+                        let effective_updated_at = updated_at.unwrap_or_else(|| {
+                            self.live_state
+                                .as_ref()
+                                .map_or_else(stale_instant, |s| s.updated_at)
+                        });
                         self.live_state = Some(LiveVideoState {
                             video_path,
                             pos_ms,
                             paused,
                             connected: true,
                             mapped_round: None,
+                            updated_at: effective_updated_at,
                         });
+                        changed = true;
+                    }
+                    MpvEvent::FileError => {
+                        mpv.active_video.clear();
+                        if let Some(live) = self.live_state.as_mut() {
+                            live.video_path.clear();
+                            live.mapped_round = None;
+                        }
                         changed = true;
                     }
                     MpvEvent::Disconnected => {
@@ -1148,7 +1454,9 @@ impl PlayerBridge {
         changed
     }
 
-    /// Launch or seek `video_path` at `target_ms` using the resolved external player backend.
+    /// Thin compatibility wrapper delegating to `launch_or_seek_with_options` with
+    /// `PlayMode::Preserve`, `LoopAction::Clear`, and `speed: None`.
+    #[allow(dead_code)] // Compatibility wrapper exercised by bridge unit tests.
     pub fn launch_or_seek(
         &mut self,
         backend: &ResolvedBackend,
@@ -1156,12 +1464,38 @@ impl PlayerBridge {
         target_ms: u64,
         custom_args: &str,
     ) -> Result<LaunchOutcome, ReplayLaunchError> {
+        self.launch_or_seek_with_options(
+            backend,
+            video_path,
+            target_ms,
+            custom_args,
+            PlayMode::Preserve,
+            LoopAction::Clear,
+            None,
+        )
+    }
+
+    /// Launch or seek `video_path` at `target_ms` with explicit `PlayMode`, atomic `LoopAction`,
+    /// and optional `ReplaySpeed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_or_seek_with_options(
+        &mut self,
+        backend: &ResolvedBackend,
+        video_path: &Path,
+        target_ms: u64,
+        custom_args: &str,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+        speed: Option<ReplaySpeed>,
+    ) -> Result<LaunchOutcome, ReplayLaunchError> {
         if !video_path.is_file() {
             return Err(ReplayLaunchError::MissingFile(video_path.to_path_buf()));
         }
 
         match backend {
-            ResolvedBackend::Mpv(exe) => self.launch_or_seek_mpv(exe, video_path, target_ms),
+            ResolvedBackend::Mpv(exe) => {
+                self.launch_or_seek_mpv(exe, video_path, target_ms, play_mode, loop_action, speed)
+            }
             ResolvedBackend::Ffplay(exe) => {
                 self.stop_mpv();
                 if let Some(mut prev) = self.ffplay_child.take() {
@@ -1186,9 +1520,14 @@ impl PlayerBridge {
             }
             ResolvedBackend::Vlc(exe) => {
                 self.stop_mpv();
+                // G8: Pass sub-second `--start-time` without queuing duplicate playlist items.
+                // Fallback note: if a host Windows VLC build ignores global `--start-time` on
+                // reused single-instance invocations, pass per-item `:start-time=<sec:.3>` after
+                // the media path instead.
                 let args = vec![
                     "--one-instance".to_string(),
-                    format!("--start-time={}", target_ms / 1_000),
+                    "--no-playlist-enqueue".to_string(),
+                    format!("--start-time={:.3}", target_ms as f64 / 1_000.0),
                     video_path.to_string_lossy().into_owned(),
                 ];
                 let _child = self
@@ -1228,11 +1567,30 @@ impl PlayerBridge {
         }
     }
 
+    #[cfg(test)]
+    fn record_loop_action(&mut self, action: LoopAction) {
+        match action {
+            LoopAction::Arm(win) => {
+                self.recorded_ipc
+                    .push(mpv_set_ab_loop_a_cmd(Some(win.start_ms)));
+                self.recorded_ipc
+                    .push(mpv_set_ab_loop_b_cmd(Some(win.end_ms)));
+            }
+            LoopAction::Clear => {
+                self.recorded_ipc.push(mpv_set_ab_loop_a_cmd(None));
+                self.recorded_ipc.push(mpv_set_ab_loop_b_cmd(None));
+            }
+        }
+    }
+
     fn launch_or_seek_mpv(
         &mut self,
         exe: &Path,
         video_path: &Path,
         target_ms: u64,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+        speed: Option<ReplaySpeed>,
     ) -> Result<LaunchOutcome, ReplayLaunchError> {
         let reuse = self
             .mpv
@@ -1240,42 +1598,78 @@ impl PlayerBridge {
             .is_some_and(|m| m.child.as_mut().is_some_and(|c| c.is_alive()));
 
         if reuse && let Some(mpv) = self.mpv.as_mut() {
-            if mpv.active_video == video_path {
+            let same_video =
+                !mpv.active_video.as_os_str().is_empty() && mpv.active_video == video_path;
+            if same_video {
+                let _ = mpv.cmd_tx.send(MpvCommand::Seek {
+                    target_ms,
+                    play_mode,
+                    loop_action,
+                });
+                if let Some(sp) = speed {
+                    let _ = mpv.cmd_tx.send(MpvCommand::SetSpeed(sp));
+                }
                 #[cfg(test)]
                 if !self.connect_real_ipc {
                     self.recorded_ipc.push(mpv_seek_cmd(target_ms));
+                    if play_mode == PlayMode::Play {
+                        self.recorded_ipc.push(mpv_set_pause_cmd(false));
+                    }
+                    self.record_loop_action(loop_action);
+                    if let Some(sp) = speed {
+                        self.recorded_ipc.push(mpv_set_speed_cmd(sp));
+                    }
                 }
-                let _ = mpv.cmd_tx.send(MpvCommand::Seek(target_ms));
             } else {
                 mpv.active_video = video_path.to_path_buf();
+                let _ = mpv.cmd_tx.send(MpvCommand::LoadAndSeek {
+                    video_path: video_path.to_path_buf(),
+                    target_ms,
+                    play_mode,
+                    loop_action,
+                    speed,
+                });
                 #[cfg(test)]
                 if !self.connect_real_ipc {
                     self.recorded_ipc.push(mpv_set_start_none_cmd(0));
                     self.recorded_ipc
                         .push(mpv_loadfile_cmd_with_id(video_path, 0));
                     self.recorded_ipc.push(mpv_seek_cmd(target_ms));
+                    if play_mode == PlayMode::Play {
+                        self.recorded_ipc.push(mpv_set_pause_cmd(false));
+                    }
+                    self.record_loop_action(loop_action);
+                    if let Some(sp) = speed {
+                        self.recorded_ipc.push(mpv_set_speed_cmd(sp));
+                    }
                 }
-                let _ = mpv.cmd_tx.send(MpvCommand::LoadAndSeek {
-                    video_path: video_path.to_path_buf(),
-                    target_ms,
-                });
             }
             return Ok(LaunchOutcome::LiveSeeked { target_ms });
         }
 
-        // Fresh mpv launch.
+        // Fresh mpv launch (G5): PlayMode::Play omits --pause; PlayMode::Preserve passes --pause.
         self.stop_mpv();
         let endpoint = next_mpv_ipc_endpoint();
-        let args = vec![
+        let mut args = vec![
             "--force-window=yes".to_string(),
             "--keep-open=yes".to_string(),
-            "--pause".to_string(),
-            format!("--start={:.3}", target_ms as f64 / 1_000.0),
-            format!("--input-ipc-server={endpoint}"),
-            "--title=Nem PvP Coach Replay".to_string(),
-            "--".to_string(),
-            video_path.to_string_lossy().into_owned(),
         ];
+        if play_mode == PlayMode::Preserve {
+            args.push("--pause".to_string());
+        }
+        args.push(format!("--start={:.3}", target_ms as f64 / 1_000.0));
+        if let Some(sp) = speed {
+            args.push(format!("--speed={}", sp.arg_value()));
+        }
+        if let LoopAction::Arm(win) = loop_action {
+            args.push(format!("--ab-loop-a={:.3}", win.start_ms as f64 / 1_000.0));
+            args.push(format!("--ab-loop-b={:.3}", win.end_ms as f64 / 1_000.0));
+        }
+        args.push(format!("--input-ipc-server={endpoint}"));
+        args.push("--title=Nem PvP Coach Replay".to_string());
+        args.push("--".to_string());
+        args.push(video_path.to_string_lossy().into_owned());
+
         let child = self
             .launcher
             .spawn(exe, &args)
@@ -1307,6 +1701,46 @@ impl PlayerBridge {
             backend_label: "mpv",
             target_ms,
         })
+    }
+
+    /// Standalone `mpv` A-B Mistake Loop Window update (`B2`).
+    pub fn set_loop(&mut self, action: LoopAction) -> bool {
+        if let Some(mpv) = self.mpv.as_ref()
+            && mpv.connected
+        {
+            let _ = mpv.cmd_tx.send(MpvCommand::SetLoop(action));
+            #[cfg(test)]
+            if !self.connect_real_ipc {
+                self.record_loop_action(action);
+            }
+            return true;
+        }
+        #[cfg(test)]
+        if self.live_state.as_ref().is_some_and(|s| s.connected) {
+            self.record_loop_action(action);
+            return true;
+        }
+        false
+    }
+
+    /// Standalone `mpv` playback speed update (`B3`).
+    pub fn set_speed(&mut self, speed: ReplaySpeed) -> bool {
+        if let Some(mpv) = self.mpv.as_ref()
+            && mpv.connected
+        {
+            let _ = mpv.cmd_tx.send(MpvCommand::SetSpeed(speed));
+            #[cfg(test)]
+            if !self.connect_real_ipc {
+                self.recorded_ipc.push(mpv_set_speed_cmd(speed));
+            }
+            return true;
+        }
+        #[cfg(test)]
+        if self.live_state.as_ref().is_some_and(|s| s.connected) {
+            self.recorded_ipc.push(mpv_set_speed_cmd(speed));
+            return true;
+        }
+        false
     }
 
     /// Toggle `mpv` playback pause state when an `mpv` session is active/connected.
@@ -1543,7 +1977,17 @@ mod tests {
         );
         assert_eq!(
             parse_mpv_ipc_message(r#"{"event":"playback-restart"}"#),
-            Some(MpvIpcMessage::Event("playback-restart".into()))
+            Some(MpvIpcMessage::Event {
+                name: "playback-restart".into(),
+                reason: None,
+            })
+        );
+        assert_eq!(
+            parse_mpv_ipc_message(r#"{"event":"end-file","reason":"error"}"#),
+            Some(MpvIpcMessage::Event {
+                name: "end-file".into(),
+                reason: Some("error".into()),
+            })
         );
 
         // Exercise the IPC worker loop over an in-memory Read+Write stream off-thread.
@@ -1581,7 +2025,13 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
-        cmd_tx.send(MpvCommand::Seek(12_345)).unwrap();
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 12_345,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+            })
+            .unwrap();
         let handle = thread::Builder::new()
             .name("mpv-ipc-test".into())
             .spawn(move || {
@@ -1894,6 +2344,9 @@ mod tests {
             .send(MpvCommand::LoadAndSeek {
                 video_path: PathBuf::from("match_b.mp4"),
                 target_ms: 45_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+                speed: None,
             })
             .unwrap();
 
@@ -2018,7 +2471,13 @@ mod tests {
         let stop_bg = Arc::clone(&stop);
 
         // Send a seek immediately on fresh connect before initial `file-loaded` arrives.
-        cmd_tx.send(MpvCommand::Seek(33_000)).unwrap();
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 33_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+            })
+            .unwrap();
 
         let worker = thread::spawn(move || {
             run_mpv_ipc_loop(
@@ -2126,7 +2585,13 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
-        cmd_tx.send(MpvCommand::Seek(77_000)).unwrap();
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 77_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+            })
+            .unwrap();
 
         let worker = thread::spawn(move || {
             run_mpv_ipc_loop(
@@ -2287,6 +2752,9 @@ mod tests {
             .send(MpvCommand::LoadAndSeek {
                 video_path: PathBuf::from("match_b.mp4"),
                 target_ms: 45_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+                speed: None,
             })
             .unwrap();
 
@@ -2327,5 +2795,1061 @@ mod tests {
         );
         assert_eq!(st.landed_pos_s, Some(45.0));
         assert!(saw_45s);
+    }
+
+    #[test]
+    fn gv12_fresh_launch_play_mode_speed_loop_standalone_ipc_and_vlc_precision() {
+        let dir = temp_dir("gv12_launch");
+        let video = dir.join("arena.mp4");
+        std::fs::write(&video, b"fake-mp4").unwrap();
+
+        let launcher = Arc::new(MockProcessLauncher::new());
+        let mut bridge = PlayerBridge::with_launcher(launcher.clone());
+        let mpv_backend = ResolvedBackend::Mpv(PathBuf::from("mpv.exe"));
+
+        // 1. Fresh mpv launch with PlayMode::Play omits --pause and passes --speed & --ab-loop-a/b.
+        bridge
+            .launch_or_seek_with_options(
+                &mpv_backend,
+                &video,
+                47_000,
+                "",
+                PlayMode::Play,
+                LoopAction::Arm(LoopWindow {
+                    start_ms: 47_000,
+                    end_ms: 54_000,
+                }),
+                Some(ReplaySpeed::ThreeQuarter),
+            )
+            .unwrap();
+        let calls = launcher.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            !calls[0].1.iter().any(|a| a == "--pause"),
+            "PlayMode::Play fresh launch must omit --pause"
+        );
+        assert!(calls[0].1.iter().any(|a| a == "--start=47.000"));
+        assert!(calls[0].1.iter().any(|a| a == "--speed=0.75"));
+        assert!(calls[0].1.iter().any(|a| a == "--ab-loop-a=47.000"));
+        assert!(calls[0].1.iter().any(|a| a == "--ab-loop-b=54.000"));
+
+        // 2. Live seek with PlayMode::Play emits seek, pause=false, ab-loop-a/b; Preserve omits pause=false.
+        bridge
+            .launch_or_seek_with_options(
+                &mpv_backend,
+                &video,
+                60_000,
+                "",
+                PlayMode::Play,
+                LoopAction::Clear,
+                None,
+            )
+            .unwrap();
+        let ipc = bridge.recorded_ipc_commands();
+        assert_eq!(
+            ipc,
+            &[
+                "{\"command\":[\"seek\",60.000,\"absolute\",\"exact\"]}\n",
+                "{\"command\":[\"set_property\",\"pause\",false]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",\"no\"]}\n",
+            ]
+        );
+
+        let before_preserve = bridge.recorded_ipc_commands().len();
+        bridge
+            .launch_or_seek_with_options(
+                &mpv_backend,
+                &video,
+                62_500,
+                "",
+                PlayMode::Preserve,
+                LoopAction::Arm(LoopWindow {
+                    start_ms: 62_500,
+                    end_ms: 69_500,
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            &bridge.recorded_ipc_commands()[before_preserve..],
+            &[
+                "{\"command\":[\"seek\",62.500,\"absolute\",\"exact\"]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-a\",62.500]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",69.500]}\n",
+            ]
+        );
+
+        // 3. Standalone set_loop and set_speed emit exact mpv IPC JSON commands.
+        let before_standalone = bridge.recorded_ipc_commands().len();
+        assert!(bridge.set_loop(LoopAction::Arm(LoopWindow {
+            start_ms: 10_250,
+            end_ms: 17_750,
+        })));
+        assert!(bridge.set_loop(LoopAction::Clear));
+        assert!(bridge.set_speed(ReplaySpeed::Half));
+        assert!(bridge.set_speed(ReplaySpeed::ThreeQuarter));
+        assert!(bridge.set_speed(ReplaySpeed::Normal));
+        assert_eq!(
+            &bridge.recorded_ipc_commands()[before_standalone..],
+            &[
+                "{\"command\":[\"set_property\",\"ab-loop-a\",10.250]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",17.750]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-a\",\"no\"]}\n",
+                "{\"command\":[\"set_property\",\"ab-loop-b\",\"no\"]}\n",
+                "{\"command\":[\"set_property\",\"speed\",0.5]}\n",
+                "{\"command\":[\"set_property\",\"speed\",0.75]}\n",
+                "{\"command\":[\"set_property\",\"speed\",1.0]}\n",
+            ]
+        );
+
+        // 4. Fresh mpv launch with PlayMode::Preserve includes --pause and omits ab-loop on Clear.
+        bridge.shutdown();
+        bridge
+            .launch_or_seek_with_options(
+                &mpv_backend,
+                &video,
+                15_000,
+                "",
+                PlayMode::Preserve,
+                LoopAction::Clear,
+                Some(ReplaySpeed::Normal),
+            )
+            .unwrap();
+        let calls2 = launcher.calls();
+        assert_eq!(calls2.len(), 2);
+        assert!(calls2[1].1.iter().any(|a| a == "--pause"));
+        assert!(calls2[1].1.iter().any(|a| a == "--speed=1.0"));
+        assert!(!calls2[1].1.iter().any(|a| a.starts_with("--ab-loop-")));
+
+        // 5. VLC sub-second precision + --no-playlist-enqueue + --one-instance.
+        let vlc_backend = ResolvedBackend::Vlc(PathBuf::from("vlc.exe"));
+        bridge
+            .launch_or_seek(&vlc_backend, &video, 42_513, "")
+            .unwrap();
+        let calls3 = launcher.calls();
+        assert_eq!(calls3.len(), 3);
+        assert_eq!(
+            calls3[2].1,
+            vec![
+                "--one-instance".to_string(),
+                "--no-playlist-enqueue".to_string(),
+                "--start-time=42.513".to_string(),
+                video.to_string_lossy().into_owned(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gv12_initial_connect_time_pos_flushes_speed_loop_and_unpause() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let recv_srv = Arc::clone(&received);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                recv_srv.lock().unwrap().push(val.clone());
+                let cmd = val["command"][0].as_str().unwrap_or("");
+                let req_id = val.get("request_id").and_then(serde_json::Value::as_u64);
+                if cmd == "get_property" {
+                    let prop = val["command"][1].as_str().unwrap_or("");
+                    let id = req_id.unwrap();
+                    if prop == "time-pos" {
+                        writer
+                            .write_all(
+                                format!(
+                                    "{{\"request_id\":{id},\"data\":12.0,\"error\":\"success\"}}\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    } else if prop == "pause" {
+                        writer
+                            .write_all(
+                                format!(
+                                    "{{\"request_id\":{id},\"data\":true,\"error\":\"success\"}}\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                    writer.flush().unwrap();
+                } else if cmd == "quit" {
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 50_000,
+                play_mode: PlayMode::Play,
+                loop_action: LoopAction::Arm(LoopWindow {
+                    start_ms: 47_000,
+                    end_ms: 54_000,
+                }),
+            })
+            .unwrap();
+        cmd_tx
+            .send(MpvCommand::SetSpeed(ReplaySpeed::Half))
+            .unwrap();
+
+        let worker = thread::spawn(move || {
+            run_mpv_ipc_loop(
+                client,
+                PathBuf::from("already_loaded.mp4"),
+                &cmd_rx,
+                &evt_tx,
+                &stop_bg,
+                &|| {},
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let _ = evt_rx.recv_timeout(Duration::from_millis(30));
+            let cmds = received.lock().unwrap();
+            let has_speed = cmds
+                .iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "speed", 0.5]));
+            let has_loop_b = cmds
+                .iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "ab-loop-b", 54.0]));
+            let has_unpause = cmds
+                .iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "pause", false]));
+            let has_seek = cmds.iter().any(|v| v["command"][0] == "seek");
+            if has_speed && has_loop_b && has_unpause && has_seek {
+                break;
+            }
+        }
+
+        let _ = cmd_tx.send(MpvCommand::Quit);
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        server.join().unwrap();
+
+        let cmds = received.lock().unwrap();
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"][0] == "seek" && v["command"][1] == 50.0)
+        );
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "pause", false]))
+        );
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "ab-loop-a", 47.0]))
+        );
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "ab-loop-b", 54.0]))
+        );
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "speed", 0.5]))
+        );
+    }
+
+    #[test]
+    fn gv12_r1_awaiting_file_loaded_ignores_stale_time_pos_and_end_file_error_recovery() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        #[derive(Default)]
+        struct Sim {
+            loaded_file: String,
+            new_file_loaded: bool,
+            premature_seek: bool,
+            landed_pos: Option<f64>,
+            unpaused: bool,
+            loop_a: Option<f64>,
+            loop_b: Option<f64>,
+        }
+        let sim = Arc::new(Mutex::new(Sim::default()));
+        let sim_srv = Arc::clone(&sim);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            let mut polls_since_load = 0u32;
+
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let cmd = val["command"][0].as_str().unwrap_or("");
+                let req_id = val.get("request_id").and_then(serde_json::Value::as_u64);
+                let mut st = sim_srv.lock().unwrap();
+                match cmd {
+                    "set_property" => {
+                        let prop = val["command"][1].as_str().unwrap_or("");
+                        if prop == "pause" && val["command"][2].as_bool() == Some(false) {
+                            if !st.new_file_loaded {
+                                st.premature_seek = true;
+                            } else {
+                                st.unpaused = true;
+                            }
+                        } else if prop == "ab-loop-a" {
+                            st.loop_a = val["command"][2].as_f64();
+                        } else if prop == "ab-loop-b" {
+                            st.loop_b = val["command"][2].as_f64();
+                        }
+                        if let Some(id) = req_id {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                            writer.flush().unwrap();
+                        }
+                    }
+                    "loadfile" => {
+                        let path = val["command"][1].as_str().unwrap_or("").to_string();
+                        st.loaded_file = path.clone();
+                        st.new_file_loaded = false;
+                        st.landed_pos = None;
+                        st.unpaused = false;
+                        polls_since_load = 0;
+                        // Emit outgoing file's end-file error BEFORE loadfile reply -> MUST BE IGNORED!
+                        writer
+                            .write_all(b"{\"event\":\"end-file\",\"reason\":\"error\"}\n")
+                            .unwrap();
+                        if let Some(id) = req_id {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                        }
+                        if path == "corrupt.mp4" {
+                            // After loadfile reply, new file fails with end-file reason=error!
+                            writer
+                                .write_all(b"{\"event\":\"end-file\",\"reason\":\"error\"}\n")
+                                .unwrap();
+                        }
+                        writer.flush().unwrap();
+                    }
+                    "seek" => {
+                        if !st.new_file_loaded {
+                            st.premature_seek = true;
+                        } else {
+                            st.landed_pos = val["command"][1].as_f64();
+                        }
+                    }
+                    "get_property" => {
+                        let prop = val["command"][1].as_str().unwrap_or("");
+                        let id = req_id.unwrap();
+                        if prop == "time-pos" {
+                            if st.loaded_file == "match_b.mp4" && !st.new_file_loaded {
+                                polls_since_load += 1;
+                                if polls_since_load <= 2 {
+                                    // R1 race: stale outgoing time-pos succeeds even after loadfile reply!
+                                    writer
+                                        .write_all(
+                                            format!("{{\"request_id\":{id},\"data\":120.0,\"error\":\"success\"}}\n")
+                                                .as_bytes(),
+                                        )
+                                        .unwrap();
+                                } else {
+                                    st.new_file_loaded = true;
+                                    writer.write_all(b"{\"event\":\"file-loaded\"}\n").unwrap();
+                                    writer
+                                        .write_all(
+                                            format!("{{\"request_id\":{id},\"data\":0.0,\"error\":\"success\"}}\n")
+                                                .as_bytes(),
+                                        )
+                                        .unwrap();
+                                }
+                            } else if st.loaded_file == "match_d.mp4" && !st.new_file_loaded {
+                                st.new_file_loaded = true;
+                                writer.write_all(b"{\"event\":\"file-loaded\"}\n").unwrap();
+                                writer
+                                    .write_all(
+                                        format!("{{\"request_id\":{id},\"data\":0.0,\"error\":\"success\"}}\n")
+                                            .as_bytes(),
+                                    )
+                                    .unwrap();
+                            } else {
+                                let pos = st.landed_pos.unwrap_or(0.0);
+                                writer
+                                    .write_all(
+                                        format!("{{\"request_id\":{id},\"data\":{pos},\"error\":\"success\"}}\n")
+                                            .as_bytes(),
+                                    )
+                                    .unwrap();
+                            }
+                        } else if prop == "pause" {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"data\":false,\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                        }
+                        writer.flush().unwrap();
+                    }
+                    "quit" => break,
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let worker = thread::spawn(move || {
+            run_mpv_ipc_loop(
+                client,
+                PathBuf::from("match_a.mp4"),
+                &cmd_rx,
+                &evt_tx,
+                &stop_bg,
+                &|| {},
+            );
+        });
+
+        // Step 1: Load match_b.mp4 (server sends outgoing end-file error before reply, then 2 stale time-pos replies).
+        cmd_tx
+            .send(MpvCommand::LoadAndSeek {
+                video_path: PathBuf::from("match_b.mp4"),
+                target_ms: 45_000,
+                play_mode: PlayMode::Play,
+                loop_action: LoopAction::Arm(LoopWindow {
+                    start_ms: 42_000,
+                    end_ms: 49_000,
+                }),
+                speed: Some(ReplaySpeed::ThreeQuarter),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut landed_b = false;
+        while Instant::now() < deadline {
+            if let Ok(MpvEvent::Status {
+                video_path, pos_ms, ..
+            }) = evt_rx.recv_timeout(Duration::from_millis(40))
+                && video_path == Path::new("match_b.mp4")
+                && pos_ms == 45_000
+            {
+                landed_b = true;
+                break;
+            }
+        }
+        assert!(landed_b, "match_b must finish loading and land at 45_000");
+        {
+            let st = sim.lock().unwrap();
+            assert!(
+                !st.premature_seek,
+                "R1: stale time-pos replies after loadfile reply must NEVER release held seek before file-loaded"
+            );
+            assert!(st.unpaused);
+            assert_eq!(st.loop_a, Some(42.0));
+            assert_eq!(st.loop_b, Some(49.0));
+        }
+
+        // Step 2: Load corrupt.mp4 -> end-file error AFTER loadfile reply clears active state.
+        cmd_tx
+            .send(MpvCommand::LoadAndSeek {
+                video_path: PathBuf::from("corrupt.mp4"),
+                target_ms: 10_000,
+                play_mode: PlayMode::Play,
+                loop_action: LoopAction::Clear,
+                speed: None,
+            })
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut saw_file_err = false;
+        while Instant::now() < deadline2 {
+            if let Ok(MpvEvent::FileError) = evt_rx.recv_timeout(Duration::from_millis(40)) {
+                saw_file_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_file_err,
+            "end-file reason=error after loadfile reply must notify FileError and clear pending state"
+        );
+
+        // Step 3: Subsequent LoadAndSeek to match_d.mp4 recovers cleanly without being trapped.
+        cmd_tx
+            .send(MpvCommand::LoadAndSeek {
+                video_path: PathBuf::from("match_d.mp4"),
+                target_ms: 22_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+                speed: None,
+            })
+            .unwrap();
+        let deadline3 = Instant::now() + Duration::from_secs(3);
+        let mut landed_d = false;
+        while Instant::now() < deadline3 {
+            if let Ok(MpvEvent::Status {
+                video_path, pos_ms, ..
+            }) = evt_rx.recv_timeout(Duration::from_millis(40))
+                && video_path == Path::new("match_d.mp4")
+                && pos_ms == 22_000
+            {
+                landed_d = true;
+                break;
+            }
+        }
+        assert!(
+            landed_d,
+            "match_d must recover cleanly after corrupt.mp4 error"
+        );
+
+        let _ = cmd_tx.send(MpvCommand::Quit);
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gv12_play_mode_coalescing_and_r2_set_loop_held_while_not_file_ready() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let load_replied = Arc::new(AtomicBool::new(false));
+        let release_file_loaded = Arc::new(AtomicBool::new(false));
+        let sent_cmds = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let load_replied_srv = Arc::clone(&load_replied);
+        let release_srv = Arc::clone(&release_file_loaded);
+        let sent_srv = Arc::clone(&sent_cmds);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            let mut file_loaded_sent = false;
+
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                sent_srv.lock().unwrap().push(val.clone());
+                let cmd = val["command"][0].as_str().unwrap_or("");
+                let req_id = val.get("request_id").and_then(serde_json::Value::as_u64);
+                match cmd {
+                    "set_property" => {
+                        if let Some(id) = req_id {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                            writer.flush().unwrap();
+                        }
+                    }
+                    "loadfile" => {
+                        file_loaded_sent = false;
+                        if let Some(id) = req_id {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                            writer.flush().unwrap();
+                        }
+                        load_replied_srv.store(true, Ordering::Release);
+                    }
+                    "get_property" => {
+                        let prop = val["command"][1].as_str().unwrap_or("");
+                        let id = req_id.unwrap();
+                        if prop == "time-pos" {
+                            if !file_loaded_sent && release_srv.load(Ordering::Acquire) {
+                                file_loaded_sent = true;
+                                writer.write_all(b"{\"event\":\"file-loaded\"}\n").unwrap();
+                            }
+                            if !file_loaded_sent {
+                                writer
+                                    .write_all(
+                                        format!("{{\"request_id\":{id},\"error\":\"property unavailable\"}}\n")
+                                            .as_bytes(),
+                                    )
+                                    .unwrap();
+                            } else {
+                                writer
+                                    .write_all(
+                                        format!("{{\"request_id\":{id},\"data\":20.0,\"error\":\"success\"}}\n")
+                                            .as_bytes(),
+                                    )
+                                    .unwrap();
+                            }
+                        } else if prop == "pause" {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"data\":false,\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                        }
+                        writer.flush().unwrap();
+                    }
+                    "quit" => break,
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        // Coalesce Seek(Preserve) onto LoadAndSeek(Play) in one batch -> sticky PlayMode::Play!
+        cmd_tx
+            .send(MpvCommand::LoadAndSeek {
+                video_path: PathBuf::from("match_r2.mp4"),
+                target_ms: 10_000,
+                play_mode: PlayMode::Play,
+                loop_action: LoopAction::Clear,
+                speed: None,
+            })
+            .unwrap();
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 20_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+            })
+            .unwrap();
+
+        let worker = thread::spawn(move || {
+            run_mpv_ipc_loop(
+                client,
+                PathBuf::from("match_a.mp4"),
+                &cmd_rx,
+                &evt_tx,
+                &stop_bg,
+                &|| {},
+            );
+        });
+
+        // Wait until loadfile has been replied to, while !file_ready (release_file_loaded is still false).
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !load_replied.load(Ordering::Acquire) {
+            assert!(Instant::now() < dl);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // R2: Send standalone SetLoop(Arm) while !file_ready!
+        cmd_tx
+            .send(MpvCommand::SetLoop(LoopAction::Arm(LoopWindow {
+                start_ms: 17_000,
+                end_ms: 24_000,
+            })))
+            .unwrap();
+        thread::sleep(Duration::from_millis(80));
+
+        // Verify ab-loop-a was HELD (NOT emitted prematurely before file-loaded).
+        {
+            let cmds = sent_cmds.lock().unwrap();
+            assert!(
+                !cmds.iter().any(|v| v["command"][1] == "ab-loop-a"),
+                "R2: set_loop must be held while !file_ready"
+            );
+        }
+
+        // Now release file-loaded and verify Arm(17..24) + seek 20.0 + sticky pause=false flush (NOT Clear!).
+        release_file_loaded.store(true, Ordering::Release);
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl2 {
+            let _ = evt_rx.recv_timeout(Duration::from_millis(30));
+            let cmds = sent_cmds.lock().unwrap();
+            if cmds
+                .iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "ab-loop-b", 24.0]))
+            {
+                break;
+            }
+        }
+
+        let _ = cmd_tx.send(MpvCommand::Quit);
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        server.join().unwrap();
+
+        let cmds = sent_cmds.lock().unwrap();
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"][0] == "seek" && v["command"][1] == 20.0)
+        );
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "pause", false])),
+            "Seek(Preserve) coalesced onto LoadAndSeek(Play) must keep sticky PlayMode::Play"
+        );
+        let last_loop_a = cmds
+            .iter()
+            .rev()
+            .find(|v| v["command"][1] == "ab-loop-a")
+            .expect("ab-loop-a must be flushed on file-loaded");
+        assert_eq!(
+            last_loop_a["command"],
+            serde_json::json!(["set_property", "ab-loop-a", 17.0]),
+            "R2: SetLoop(Arm) sent while !file_ready must NOT be overwritten by pending load Clear"
+        );
+    }
+
+    #[test]
+    fn gv12_seek_coalesced_onto_prior_seek_uses_latest_play_mode_and_loop_action() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_cmds = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent_srv = Arc::clone(&sent_cmds);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                sent_srv.lock().unwrap().push(val.clone());
+                let cmd = val["command"][0].as_str().unwrap_or("");
+                let req_id = val.get("request_id").and_then(serde_json::Value::as_u64);
+                if cmd == "get_property" {
+                    let prop = val["command"][1].as_str().unwrap_or("");
+                    let id = req_id.unwrap();
+                    if prop == "time-pos" {
+                        writer
+                            .write_all(
+                                format!(
+                                    "{{\"request_id\":{id},\"data\":35.0,\"error\":\"success\"}}\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    } else if prop == "pause" {
+                        writer
+                            .write_all(
+                                format!(
+                                    "{{\"request_id\":{id},\"data\":true,\"error\":\"success\"}}\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                    writer.flush().unwrap();
+                } else if cmd == "quit" {
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        // Two rapid Seeks in one batch: first requests Play+Arm, second requests Preserve+Clear.
+        // Coalescing Seek onto Seek MUST use the latest Seek's target, PlayMode (Preserve -> NO pause=false), and LoopAction (Clear).
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 30_000,
+                play_mode: PlayMode::Play,
+                loop_action: LoopAction::Arm(LoopWindow {
+                    start_ms: 27_000,
+                    end_ms: 34_000,
+                }),
+            })
+            .unwrap();
+        cmd_tx
+            .send(MpvCommand::Seek {
+                target_ms: 35_000,
+                play_mode: PlayMode::Preserve,
+                loop_action: LoopAction::Clear,
+            })
+            .unwrap();
+
+        let worker = thread::spawn(move || {
+            run_mpv_ipc_loop(
+                client,
+                PathBuf::from("seek_coalesce.mp4"),
+                &cmd_rx,
+                &evt_tx,
+                &stop_bg,
+                &|| {},
+            );
+        });
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            let _ = evt_rx.recv_timeout(Duration::from_millis(30));
+            let cmds = sent_cmds.lock().unwrap();
+            if cmds
+                .iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "ab-loop-b", "no"]))
+            {
+                break;
+            }
+        }
+
+        let _ = cmd_tx.send(MpvCommand::Quit);
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        server.join().unwrap();
+
+        let cmds = sent_cmds.lock().unwrap();
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"][0] == "seek" && v["command"][1] == 35.0)
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|v| v["command"][0] == "seek" && v["command"][1] == 30.0)
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "pause", false])),
+            "Seek(Preserve) coalesced onto Seek(Play) must NOT emit pause=false"
+        );
+        assert!(
+            cmds.iter()
+                .any(|v| v["command"] == serde_json::json!(["set_property", "ab-loop-a", "no"]))
+        );
+    }
+
+    #[test]
+    fn r1_updated_at_stamped_only_on_successful_time_pos_never_on_connected_pause_or_drain() {
+        use std::net::{TcpListener, TcpStream};
+
+        // Part A: Connected event must NEVER stamp updated_at fresh.
+        let (cmd_tx_a, _cmd_rx_a) = mpsc::channel();
+        let (evt_tx_a, evt_rx_a) = mpsc::channel();
+        evt_tx_a
+            .send(MpvEvent::Connected {
+                video_path: PathBuf::from("a.mp4"),
+            })
+            .unwrap();
+        let launcher = Arc::new(MockProcessLauncher::new());
+        let mut bridge = PlayerBridge::with_launcher(launcher);
+        bridge.mpv = Some(MpvWorkerHandle {
+            cmd_tx: cmd_tx_a,
+            evt_rx: evt_rx_a,
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            child: None,
+            active_video: PathBuf::from("a.mp4"),
+            connected: false,
+        });
+        assert!(bridge.poll_ipc());
+        assert!(
+            bridge.live_video_state().unwrap().updated_at.elapsed() > Duration::from_millis(500),
+            "R1: Connected must NEVER stamp updated_at as fresh"
+        );
+
+        // Part B & C & D: Real blocking IPC loop:
+        // Poll 1: time-pos unavailable, pause=false -> Status { updated_at: None } -> stays stale!
+        // Poll 2: time-pos=30.0 success, pause=false -> Status { updated_at: Some(t2) }.
+        //         Sleep 70ms BEFORE draining via poll_ipc -> live.updated_at MUST equal t2 (NOT drain time!).
+        // Poll 3: time-pos unavailable, pause=true -> Status { updated_at: Some(t2) } (NOT refreshed!).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let poll_phase = Arc::new(AtomicU64::new(1));
+        let poll_phase_srv = Arc::clone(&poll_phase);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let cmd = val["command"][0].as_str().unwrap_or("");
+                let req_id = val.get("request_id").and_then(serde_json::Value::as_u64);
+                if cmd == "get_property" {
+                    let prop = val["command"][1].as_str().unwrap_or("");
+                    let id = req_id.unwrap();
+                    let phase = poll_phase_srv.load(Ordering::Acquire);
+                    if prop == "time-pos" {
+                        if phase == 2 {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"data\":30.0,\"error\":\"success\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                        } else {
+                            writer
+                                .write_all(
+                                    format!("{{\"request_id\":{id},\"error\":\"property unavailable\"}}\n")
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                        }
+                    } else if prop == "pause" {
+                        let p = phase >= 3;
+                        writer
+                            .write_all(
+                                format!(
+                                    "{{\"request_id\":{id},\"data\":{p},\"error\":\"success\"}}\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                    writer.flush().unwrap();
+                } else if cmd == "quit" {
+                    break;
+                }
+                line.clear();
+            }
+        });
+
+        let client = TcpStream::connect(addr).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let worker = thread::spawn(move || {
+            run_mpv_ipc_loop(
+                client,
+                PathBuf::from("freshness.mp4"),
+                &cmd_rx,
+                &evt_tx,
+                &stop_bg,
+                &|| {},
+            );
+        });
+
+        // Phase 1: pause-only reply -> updated_at MUST be None.
+        let dl1 = Instant::now() + Duration::from_secs(3);
+        let mut saw_phase1 = false;
+        while Instant::now() < dl1 {
+            if let Ok(MpvEvent::Status {
+                paused: false,
+                updated_at,
+                ..
+            }) = evt_rx.recv_timeout(Duration::from_millis(40))
+            {
+                assert_eq!(
+                    updated_at, None,
+                    "R1: pause-only reply without successful time-pos must carry updated_at: None"
+                );
+                saw_phase1 = true;
+                break;
+            }
+        }
+        assert!(saw_phase1);
+
+        // Phase 2: successful time-pos reply -> updated_at stamped in worker.
+        poll_phase.store(2, Ordering::Release);
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        let mut t_pos_stamp: Option<Instant> = None;
+        while Instant::now() < dl2 {
+            if let Ok(MpvEvent::Status {
+                pos_ms: 30_000,
+                updated_at: Some(ts),
+                ..
+            }) = evt_rx.recv_timeout(Duration::from_millis(40))
+            {
+                t_pos_stamp = Some(ts);
+                break;
+            }
+        }
+        let t_pos = t_pos_stamp.expect("R1: successful time-pos must stamp updated_at in worker");
+
+        // Feed this exact Status event into PlayerBridge AFTER sleeping 70ms to prove poll_ipc
+        // preserves the worker timestamp and does NOT re-stamp at drain time!
+        thread::sleep(Duration::from_millis(70));
+        let (cmd_tx_b, _cmd_rx_b) = mpsc::channel();
+        let (evt_tx_b, evt_rx_b) = mpsc::channel();
+        evt_tx_b
+            .send(MpvEvent::Status {
+                video_path: PathBuf::from("freshness.mp4"),
+                pos_ms: 30_000,
+                paused: false,
+                updated_at: Some(t_pos),
+            })
+            .unwrap();
+        bridge.mpv = Some(MpvWorkerHandle {
+            cmd_tx: cmd_tx_b,
+            evt_rx: evt_rx_b,
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            child: None,
+            active_video: PathBuf::from("freshness.mp4"),
+            connected: true,
+        });
+        assert!(bridge.poll_ipc());
+        let drained_ts = bridge.live_video_state().unwrap().updated_at;
+        assert_eq!(
+            drained_ts, t_pos,
+            "R1: poll_ipc must preserve worker updated_at and NEVER stamp at drain time"
+        );
+        assert!(drained_ts.elapsed() >= Duration::from_millis(60));
+
+        // Phase 3: pause-only reply after phase 2 -> must NOT advance updated_at beyond t_pos!
+        // (Drain any queued phase-2 statuses first, then wait for paused=true.)
+        poll_phase.store(3, Ordering::Release);
+        let mut max_phase2_ts = t_pos;
+        let dl3 = Instant::now() + Duration::from_secs(3);
+        let mut saw_phase3 = false;
+        while Instant::now() < dl3 {
+            if let Ok(MpvEvent::Status {
+                paused, updated_at, ..
+            }) = evt_rx.recv_timeout(Duration::from_millis(40))
+            {
+                if !paused {
+                    if let Some(ts) = updated_at {
+                        max_phase2_ts = max_phase2_ts.max(ts);
+                    }
+                } else {
+                    assert_eq!(
+                        updated_at,
+                        Some(max_phase2_ts),
+                        "R1: pause-only reply must NOT refresh updated_at"
+                    );
+                    saw_phase3 = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_phase3);
+
+        let _ = cmd_tx.send(MpvCommand::Quit);
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        server.join().unwrap();
     }
 }

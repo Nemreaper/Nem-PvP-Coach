@@ -14,7 +14,8 @@ use crate::{
     model,
     paths::{LogModes, ReplayPlayerKind},
     replay_bridge::{
-        self, LaunchOutcome, LiveVideoState, PlayerBridge, ReplayLaunchError, ResolvedBackend,
+        self, LaunchOutcome, LiveVideoState, LoopAction, PlayMode, PlayerBridge, ReplayLaunchError,
+        ReplaySpeed, ResolvedBackend,
     },
 };
 use eframe::egui;
@@ -659,6 +660,9 @@ struct PendingLaunch {
     custom_args: String,
     video_path: PathBuf,
     target_ms: u64,
+    play_mode: PlayMode,
+    loop_action: LoopAction,
+    speed: Option<ReplaySpeed>,
 }
 
 /// Off-UI-thread coordinator for WarcraftRecorder Local Replay indexing, lazy mtime refresh,
@@ -1086,6 +1090,9 @@ impl ReplayCoordinator {
                 &pending.custom_args,
                 &pending.video_path,
                 pending.target_ms,
+                pending.play_mode,
+                pending.loop_action,
+                pending.speed,
                 false,
             ));
         }
@@ -1146,6 +1153,9 @@ impl ReplayCoordinator {
         custom_args: &str,
         video_path: &Path,
         target_ms: u64,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+        speed: Option<ReplaySpeed>,
         requeue_on_unavailable: bool,
     ) -> Result<LaunchOutcome, ReplayLaunchError> {
         let backend = match backend_res {
@@ -1157,24 +1167,57 @@ impl ReplayCoordinator {
                 return Err(err);
             }
         };
-        let res = self
-            .bridge
-            .launch_or_seek(&backend, video_path, target_ms, custom_args);
+        let res = self.bridge.launch_or_seek_with_options(
+            &backend,
+            video_path,
+            target_ms,
+            custom_args,
+            play_mode,
+            loop_action,
+            speed,
+        );
         if matches!(res, Err(ReplayLaunchError::SpawnFailed(_))) {
             self.request_resolve_player(kind, custom_exe.map(ToOwned::to_owned));
         }
         res
     }
 
-    /// Launch or seek `video_path` at `target_ms`, enforcing the `100 ms` (~10 Hz) drag-seek gate.
-    /// Strictly non-blocking (`B2`): NEVER calls `resolve_player_backend` on the UI thread; if
-    /// resolution is pending or uncached, queues `pending_launch` for dispatch in `poll()`.
-    /// Returns `Ok(None)` when a drag seek was throttled or the launch was queued pending resolve.
+    /// Compatibility wrapper delegating to `launch_or_seek_with_options` with
+    /// `PlayMode::Preserve`, `LoopAction::Clear`, and `speed: None`.
+    #[cfg(test)]
     pub(crate) fn launch_or_seek(
         &mut self,
         cfg: ReplayPlayerConfig<'_>,
         video_path: &Path,
         target_ms: u64,
+        is_drag: bool,
+        now: f64,
+    ) -> Result<Option<LaunchOutcome>, ReplayLaunchError> {
+        self.launch_or_seek_with_options(
+            cfg,
+            video_path,
+            target_ms,
+            PlayMode::Preserve,
+            LoopAction::Clear,
+            None,
+            is_drag,
+            now,
+        )
+    }
+
+    /// Launch or seek `video_path` at `target_ms` with explicit `PlayMode`, atomic `LoopAction`,
+    /// and optional `ReplaySpeed`, enforcing the `100 ms` (~10 Hz) drag-seek gate.
+    /// Strictly non-blocking (`B2`): NEVER calls `resolve_player_backend` on the UI thread; if
+    /// resolution is pending or uncached, queues `pending_launch` for dispatch in `poll()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_or_seek_with_options(
+        &mut self,
+        cfg: ReplayPlayerConfig<'_>,
+        video_path: &Path,
+        target_ms: u64,
+        play_mode: PlayMode,
+        loop_action: LoopAction,
+        speed: Option<ReplaySpeed>,
         is_drag: bool,
         now: f64,
     ) -> Result<Option<LaunchOutcome>, ReplayLaunchError> {
@@ -1214,6 +1257,9 @@ impl ReplayCoordinator {
                 custom_args: cfg.custom_args.to_string(),
                 video_path: video_path.to_path_buf(),
                 target_ms,
+                play_mode,
+                loop_action,
+                speed,
             });
             return Ok(None);
         }
@@ -1230,6 +1276,9 @@ impl ReplayCoordinator {
             cfg.custom_args,
             video_path,
             target_ms,
+            play_mode,
+            loop_action,
+            speed,
             true,
         )
         .map(Some)
@@ -1242,6 +1291,14 @@ impl ReplayCoordinator {
             self.live_video_state = self.bridge.live_video_state().cloned();
         }
         toggled
+    }
+
+    pub(crate) fn set_loop(&mut self, action: LoopAction) -> bool {
+        self.bridge.set_loop(action)
+    }
+
+    pub(crate) fn set_speed(&mut self, speed: ReplaySpeed) -> bool {
+        self.bridge.set_speed(speed)
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -1477,7 +1534,8 @@ mod tests {
             1,
             "mpv spawns once then seeks over IPC"
         );
-        assert_eq!(coord.recorded_ipc_commands_for_test().len(), 2);
+        // Each live seek via launch_or_seek emits seek + atomic LoopAction::Clear (ab-loop-a/b = "no") -> 3 cmds x 2 seeks = 6.
+        assert_eq!(coord.recorded_ipc_commands_for_test().len(), 6);
 
         // N2: Exercise set_live_video_state_for_test seam and inverse round mapping.
         coord.set_live_video_state_for_test(Some(LiveVideoState {
@@ -1486,6 +1544,7 @@ mod tests {
             paused: false,
             connected: true,
             mapped_round: None,
+            updated_at: Instant::now(),
         }));
         coord.poll(&matches, 1, Some(&m), |_| 0);
         assert_eq!(

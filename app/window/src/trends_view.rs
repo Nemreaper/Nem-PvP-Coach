@@ -930,31 +930,22 @@ fn shuffle_group_pips(
 }
 
 /// Oldest to newest: single W/L pills for 3v3/2v2, compact 6-pip grouped strips for Shuffle.
+/// Left-aligned tiles immediately beside the header summary keep the horizontal gap `<= 160 px`
+/// at `1440x900` (Ticket 06, Variant A).
 fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], nav_list: &[usize]) {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let p = ui.painter().clone();
     p.rect_filled(row, 8.0, SURFACE);
     p.rect_stroke(row, 8.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    p.text(
-        pos2(row.left() + 20.0, row.top() + 23.0),
-        Align2::LEFT_CENTER,
-        "RECENT MATCHES (OLDEST → NEWEST)",
-        semi(11.5),
-        MUTED,
-    );
-    p.text(
-        pos2(row.left() + 20.0, row.top() + 44.0),
-        Align2::LEFT_CENTER,
-        "Click a match or Shuffle round pip to inspect",
-        body(12.0),
-        INK2,
-    );
 
     const ARENA_W: f32 = 34.0;
     const ITEM_GAP: f32 = 8.0;
+    let left_x = row.left() + 18.0;
+    let tiles_left = row.left() + 296.0;
+    let tiles_right = row.right() - 18.0;
+    let budget = (tiles_right - tiles_left).max(120.0);
 
     let item_w = |m: &Match| if is_shuffle(m) { SHUFFLE_W } else { ARENA_W };
-    let budget = (row.width() - 310.0).max(120.0);
     let mut take = 0usize;
     let mut used = 0.0f32;
     for &orig in indices.iter().rev() {
@@ -969,12 +960,66 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], nav_list: &[usize]) {
     }
     let skip = indices.len().saturating_sub(take);
     let shown = &indices[skip..];
-    let mut x = row.right() - 20.0 - used;
+
+    let mut recent_w = 0usize;
+    let mut recent_l = 0usize;
+    let mut linked_count = 0usize;
+    for &orig in shown {
+        let m = &app.report.matches[orig];
+        if app.replays.matched_for(&m.id).is_some() {
+            linked_count += 1;
+        }
+        if is_shuffle(m) {
+            let (w, l) = round_counts(m);
+            recent_w += w;
+            recent_l += l;
+        } else {
+            match outcome(m) {
+                Outcome::Win => recent_w += 1,
+                Outcome::Loss => recent_l += 1,
+                _ => {}
+            }
+        }
+    }
+
+    p.text(
+        pos2(left_x, row.top() + 22.0),
+        Align2::LEFT_CENTER,
+        "RECENT MATCHES (OLDEST → NEWEST)",
+        semi(11.5),
+        MUTED,
+    );
+    let sub_text = if linked_count > 0 {
+        format!(
+            "{recent_w}W–{recent_l}L recent · {linked_count}/{} replay linked",
+            shown.len()
+        )
+    } else {
+        "Click a match or Shuffle round pip to inspect".to_string()
+    };
+    text_fit(
+        &p,
+        pos2(left_x, row.top() + 43.0),
+        Align2::LEFT_CENTER,
+        &sub_text,
+        body(12.0),
+        INK2,
+        (tiles_left - left_x - 16.0).max(120.0),
+    );
+    p.vline(
+        tiles_left - 12.0,
+        (row.top() + 12.0)..=(row.bottom() - 12.0),
+        Stroke::new(1.0, ROW_LINE),
+    );
+
+    let mut x = tiles_left;
     let mut open: Option<(usize, Option<usize>)> = None;
 
     for (i, &orig) in shown.iter().enumerate() {
         let m = &app.report.matches[orig];
         let (day, _, time) = date_parts(&m.date);
+        let has_replay = app.replays.matched_for(&m.id).is_some();
+        let replay_note = if has_replay { " · Local replay" } else { "" };
         if is_shuffle(m) {
             let grp = Rect::from_min_size(pos2(x, row.center().y - 13.0), vec2(SHUFFLE_W, 26.0));
             let (w, l) = round_counts(m);
@@ -983,9 +1028,12 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], nav_list: &[usize]) {
             } else {
                 format!("{} of 6 logged", m.rounds.len())
             };
-            let grp_tip = format!("{} · {w}–{l} · {span} · {day} {time}", m.map);
+            let grp_tip = format!("{} · {w}–{l} · {span} · {day} {time}{replay_note}", m.map);
             if let Some(hit) = shuffle_group_pips(ui, &p, grp, i, orig, m, &grp_tip) {
                 open = Some(hit);
+            }
+            if has_replay {
+                p.circle_filled(pos2(grp.right() - 2.0, grp.top() + 2.0), 3.0, INFO);
             }
             x += SHUFFLE_W + ITEM_GAP;
         } else {
@@ -999,9 +1047,12 @@ fn recent(app: &mut App, ui: &mut Ui, indices: &[usize], nav_list: &[usize]) {
                 Outcome::Unknown => "?",
             };
             pill(&p, r, letter, monob(11.5), fg, bg, edge);
+            if has_replay {
+                p.circle_filled(pos2(r.right() - 2.0, r.top() + 2.0), 3.0, INFO);
+            }
             if ui
                 .interact(r, ui.scope_id().with(("recent", i)), Sense::click())
-                .on_hover_text(format!("{} · {day} {time}", m.map))
+                .on_hover_text(format!("{} · {day} {time}{replay_note}", m.map))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
@@ -1144,9 +1195,31 @@ fn repeat_list(
             pos2(title_r.right() + 10.0, title_r.center().y - 9.0),
             vec2(badge_w, 18.0),
         );
+        let mut right_after_badge = title_r.right();
         if badge_r.right() <= count.left() - 12.0 {
             p.rect_filled(badge_r, 3.0, color.gamma_multiply(0.14));
             p.galley(badge_r.center() - badge_g.size() / 2.0, badge_g, color);
+            right_after_badge = badge_r.right();
+        }
+        let has_replay = app.replays.matched_for(&r.latest.match_id).is_some();
+        if has_replay {
+            let rg = p.layout_no_wrap("▶ Replay".into(), semi(10.5), INFO);
+            let rw = rg.size().x + 12.0;
+            let rr = Rect::from_min_size(
+                pos2(right_after_badge + 8.0, title_r.center().y - 9.0),
+                vec2(rw, 18.0),
+            );
+            if rr.right() <= count.left() - 12.0 {
+                pill(
+                    p,
+                    rr,
+                    "▶ Replay",
+                    semi(10.5),
+                    INFO,
+                    INFO.gamma_multiply(0.12),
+                    INFO.gamma_multiply(0.45),
+                );
+            }
         }
         text_fit(
             p,
@@ -1196,15 +1269,39 @@ fn repeat_list(
                 ORANGE_HI,
             );
             let room = count.left() - rect.left() - 36.0;
-            text_fit(
+            let sr_has_replay = app.replays.matched_for(&sr.latest.match_id).is_some();
+            let title_r = text_fit(
                 p,
                 pos2(rect.left() + 20.0, rect.center().y - 9.0),
                 Align2::LEFT_CENTER,
                 &sr.title,
                 semi(13.5),
                 INK,
-                room,
+                if sr_has_replay {
+                    (room - 72.0).max(80.0)
+                } else {
+                    room
+                },
             );
+            if sr_has_replay {
+                let rg = p.layout_no_wrap("▶ Replay".into(), semi(10.5), INFO);
+                let rw = rg.size().x + 12.0;
+                let rr = Rect::from_min_size(
+                    pos2(title_r.right() + 8.0, title_r.center().y - 9.0),
+                    vec2(rw, 18.0),
+                );
+                if rr.right() <= count.left() - 12.0 {
+                    pill(
+                        p,
+                        rr,
+                        "▶ Replay",
+                        semi(10.5),
+                        INFO,
+                        INFO.gamma_multiply(0.12),
+                        INFO.gamma_multiply(0.45),
+                    );
+                }
+            }
             let sub = if sr.consecutive_end {
                 format!("{} · happened in both final rounds", sr.map)
             } else {
