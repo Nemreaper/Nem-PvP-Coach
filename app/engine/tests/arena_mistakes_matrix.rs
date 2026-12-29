@@ -87,57 +87,61 @@ fn t06_coach_rules_29_slugs_7_groups_p3_labels_and_rule_coverage_doc_parity() {
     assert_eq!(label_of("clr.curse_slow"), "Slow decurse");
     assert_eq!(label_of("clr.haven_slow"), "Slow Sanctuary");
 
-    // 1-to-1 parity with research/RULE-COVERAGE.md (status AND Label column!)
+    // 1-to-1 parity with research/RULE-COVERAGE.md (status AND Label column!).
+    // `research/` is excluded from public-mirror `git archive` exports via `.gitattributes`,
+    // so run the doc-parity block whenever the file exists and skip only that block otherwise.
     let doc_path = repo_root().join("research").join("RULE-COVERAGE.md");
-    let doc = fs::read_to_string(&doc_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
-    assert!(
-        doc.contains("Engine rule version 10"),
-        "RULE-COVERAGE.md must document Engine rule version 10"
-    );
-    for r in COACH_RULES {
-        let expected_status = if r.live_verified {
-            "`Live-verified`"
-        } else {
-            "`Synthetic-only`"
-        };
-        let expected_label_cell = format!("| `{}` |", r.label);
-        let row_prefix = format!("| `{}` |", r.slug);
-        let row = doc
-            .lines()
-            .find(|line| line.starts_with(&row_prefix))
-            .unwrap_or_else(|| panic!("missing row for `{}` in RULE-COVERAGE.md", r.slug));
+    if doc_path.exists() {
+        let doc = fs::read_to_string(&doc_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
         assert!(
-            row.contains(expected_status),
-            "RULE-COVERAGE.md row for `{}` must contain {expected_status}, got: {row}",
-            r.slug
+            doc.contains("Engine rule version 10"),
+            "RULE-COVERAGE.md must document Engine rule version 10"
         );
+        for r in COACH_RULES {
+            let expected_status = if r.live_verified {
+                "`Live-verified`"
+            } else {
+                "`Synthetic-only`"
+            };
+            let expected_label_cell = format!("| `{}` |", r.label);
+            let row_prefix = format!("| `{}` |", r.slug);
+            let row = doc
+                .lines()
+                .find(|line| line.starts_with(&row_prefix))
+                .unwrap_or_else(|| panic!("missing row for `{}` in RULE-COVERAGE.md", r.slug));
+            assert!(
+                row.contains(expected_status),
+                "RULE-COVERAGE.md row for `{}` must contain {expected_status}, got: {row}",
+                r.slug
+            );
+            assert!(
+                row.contains(&expected_label_cell),
+                "RULE-COVERAGE.md Label column for `{}` must match COACH_RULES `{}` 1-to-1, got: {row}",
+                r.slug,
+                r.label
+            );
+        }
+        // Required caveats, omitted whiff rows, corrected Black Arrow citation (Guardrail #4), and P1-P5
+        assert!(doc.contains("splash/cleave") && doc.contains("live-verified"));
+        for omitted in ["197214", "343527", "198013", "262161", "370965"] {
+            assert!(
+                doc.contains(omitted),
+                "RULE-COVERAGE.md must record omitted brst.whiff row {omitted}"
+            );
+        }
         assert!(
-            row.contains(&expected_label_cell),
-            "RULE-COVERAGE.md Label column for `{}` must match COACH_RULES `{}` 1-to-1, got: {row}",
-            r.slug,
-            r.label
+            doc.contains("721007"),
+            "RULE-COVERAGE.md must cite corrected Black Arrow damage line 721007"
         );
+        for checkpoint in ["`P1`", "`P2`", "`P3`", "`P4`", "`P5`"] {
+            assert!(
+                doc.contains(checkpoint),
+                "RULE-COVERAGE.md must record pre-public checkpoint {checkpoint}"
+            );
+        }
+        assert!(doc.contains("catalog-v1.json:183") && doc.contains("LGPL-2.1"));
     }
-    // Required caveats, omitted whiff rows, corrected Black Arrow citation (Guardrail #4), and P1-P5
-    assert!(doc.contains("splash/cleave") && doc.contains("live-verified"));
-    for omitted in ["197214", "343527", "198013", "262161", "370965"] {
-        assert!(
-            doc.contains(omitted),
-            "RULE-COVERAGE.md must record omitted brst.whiff row {omitted}"
-        );
-    }
-    assert!(
-        doc.contains("721007"),
-        "RULE-COVERAGE.md must cite corrected Black Arrow damage line 721007"
-    );
-    for checkpoint in ["`P1`", "`P2`", "`P3`", "`P4`", "`P5`"] {
-        assert!(
-            doc.contains(checkpoint),
-            "RULE-COVERAGE.md must record pre-public checkpoint {checkpoint}"
-        );
-    }
-    assert!(doc.contains("catalog-v1.json:183") && doc.contains("LGPL-2.1"));
 }
 
 #[test]

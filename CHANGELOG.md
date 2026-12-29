@@ -2,6 +2,12 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.2.1] - 2026-12-29
+
+### Release & Public-Mirror Portability
+- Fixed `arena_mistakes_matrix` integration test portability when `research/RULE-COVERAGE.md` is excluded from clean public-mirror exports, keeping all 29-rule, 7-group, and label assertions unconditional while running doc-parity checks when the file is present.
+- First published `1.2.x` release shipping the complete `v1.2.0` **Arena Mistake Coverage (`RULE_VERSION = 10`)** and **Local WarcraftRecorder Replay Integration** feature set.
+
 ## [1.2.0] - 2026-12-29
 
 ### Arena Mistake Coverage (`RULE_VERSION = 10`)
