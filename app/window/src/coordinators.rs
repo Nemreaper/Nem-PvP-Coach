@@ -12,7 +12,12 @@ use crate::{
     export::{self, ExportOutcome},
     logger_addon::{self, AddonStatus},
     model,
+    mpv_installer::{self, InstalledMpvInfo, MpvInstallStatus, MpvInstallerWorker},
     paths::{LogModes, ReplayPlayerKind},
+    recorder::{
+        self, CaptureCapability, RecorderCmd, RecorderConfig, RecorderEvent, RecorderStatus,
+        RecorderTiming, RecorderWorker,
+    },
     replay_bridge::{
         self, LaunchOutcome, LiveVideoState, LoopAction, PlayMode, PlayerBridge, ReplayLaunchError,
         ReplaySpeed, ResolvedBackend,
@@ -21,7 +26,9 @@ use crate::{
 use eframe::egui;
 use engine::{
     Match,
-    local_replays::{MatchedReplay, ReplayIndex, ReplayScanDiagnostics},
+    local_replays::{
+        DualScanResult, MatchedReplay, ReplayIndex, ReplayScanDiagnostics, ReplaySource,
+    },
     replay::RoundSnapshot,
 };
 #[cfg(test)]
@@ -621,10 +628,30 @@ impl ViewCaches {
 const REPLAY_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REPLAY_DRAG_SEEK_THROTTLE_S: f64 = 0.10;
 
+/// Completed asynchronous native recording prune outcome delivered from the `"replays"` worker (`F4`).
+#[derive(Clone, Debug)]
+pub(crate) struct NativePruneCompletion {
+    pub(crate) cap_bytes: u64,
+    pub(crate) result: Result<engine::local_replays::PruneOutcome, String>,
+    pub(crate) truncated_by_safety_cap: bool,
+    pub(crate) announce_if_clean: bool,
+}
+
+struct PruneNativeJob {
+    gen_id: u64,
+    dir: PathBuf,
+    cap_bytes: u64,
+    pinned_stems: BTreeSet<String>,
+    active_video: Option<PathBuf>,
+    truncated_by_safety_cap: bool,
+    announce_if_clean: bool,
+}
+
 enum ReplayWorkerReq {
-    SetDir {
+    SetDirs {
         gen_id: u64,
-        dir: Option<PathBuf>,
+        native_dir: Option<PathBuf>,
+        wr_dir: Option<PathBuf>,
     },
     Rescan {
         gen_id: u64,
@@ -634,12 +661,13 @@ enum ReplayWorkerReq {
         kind: ReplayPlayerKind,
         custom_exe: Option<String>,
     },
+    PruneNative(PruneNativeJob),
 }
 
 enum ReplayWorkerRes {
     Scanned {
         gen_id: u64,
-        result: Result<ReplayIndex, String>,
+        result: DualScanResult,
     },
     Cleared {
         gen_id: u64,
@@ -648,6 +676,22 @@ enum ReplayWorkerRes {
         gen_id: u64,
         result: Result<ResolvedBackend, ReplayLaunchError>,
     },
+    PrunedNative {
+        gen_id: u64,
+        completion: NativePruneCompletion,
+    },
+}
+
+/// Cached disk usage summary for native `Nem-PvP-Coach` recordings (`ADR-0007`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordingStorageStats {
+    pub total_bytes: u64,
+    pub pinned_bytes: u64,
+    pub unpinned_bytes: u64,
+    pub cap_bytes: u64,
+    pub native_count: usize,
+    pub pinned_count: usize,
+    pub cap_exceeded_by_pinned: bool,
 }
 
 fn dir_modified_time(dir: &Path) -> Option<SystemTime> {
@@ -665,14 +709,17 @@ struct PendingLaunch {
     speed: Option<ReplaySpeed>,
 }
 
-/// Off-UI-thread coordinator for WarcraftRecorder Local Replay indexing, lazy mtime refresh,
-/// match-to-sidecar linking, and process-isolated external player control (`ADR-0004`/`ADR-0005`).
+/// Off-UI-thread coordinator for dual-root Local Replay indexing (native recordings + read-only
+/// WarcraftRecorder), dual-root mtime refresh, match-to-sidecar linking, and process-isolated
+/// external player control (`ADR-0004`/`ADR-0005`/`ADR-0007`/`ADR-0008`).
 pub(crate) struct ReplayCoordinator {
-    dir: Option<PathBuf>,
+    native_dir: Option<PathBuf>,
+    wr_dir: Option<PathBuf>,
     index: Arc<ReplayIndex>,
     matched: HashMap<String, MatchedReplay>,
     diagnostics: ReplayScanDiagnostics,
-    last_error: Option<String>,
+    native_error: Option<String>,
+    wr_error: Option<String>,
     index_gen: u64,
     replay_gen: u64,
     matched_index_gen: u64,
@@ -686,6 +733,10 @@ pub(crate) struct ReplayCoordinator {
     next_player_gen: u64,
     pending_player_gen: u64,
     completed_player_gen: u64,
+    next_prune_gen: u64,
+    pending_prune_gen: u64,
+    completed_prune_gen: u64,
+    pending_prune_completions: Vec<NativePruneCompletion>,
     pending_launch: Option<PendingLaunch>,
     req_tx: Option<mpsc::Sender<ReplayWorkerReq>>,
     res_rx: mpsc::Receiver<ReplayWorkerRes>,
@@ -698,6 +749,8 @@ pub(crate) struct ReplayCoordinator {
     player_resolve_count: Arc<AtomicUsize>,
     #[cfg(test)]
     player_resolve_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+    #[cfg(test)]
+    prune_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
     #[cfg(test)]
     test_backend_override: Option<Result<ResolvedBackend, ReplayLaunchError>>,
     #[cfg(test)]
@@ -714,7 +767,9 @@ pub(crate) struct ReplayPlayerConfig<'a> {
 impl ReplayCoordinator {
     pub(crate) fn spawn(
         ctx: egui::Context,
-        dir: Option<PathBuf>,
+        native_dir: Option<PathBuf>,
+        wr_dir: Option<PathBuf>,
+        data_dir: PathBuf,
         watch_mtime: bool,
         player_kind: ReplayPlayerKind,
         player_custom_exe: Option<String>,
@@ -732,26 +787,36 @@ impl ReplayCoordinator {
         let player_resolve_threads = Arc::new(Mutex::new(Vec::new()));
         #[cfg(test)]
         let resolve_threads_worker = Arc::clone(&player_resolve_threads);
+        #[cfg(test)]
+        let prune_threads = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(test)]
+        let prune_threads_worker = Arc::clone(&prune_threads);
 
         let handle = std::thread::Builder::new()
             .name("replays".into())
             .spawn(move || {
-                let mut active_dir: Option<PathBuf> = None;
-                let mut last_mtime: Option<SystemTime> = None;
+                let mut active_native: Option<PathBuf> = None;
+                let mut active_wr: Option<PathBuf> = None;
+                let mut last_mtimes: (Option<SystemTime>, Option<SystemTime>) = (None, None);
                 let mut last_check = Instant::now();
                 let mut auto_gen: u64 = 0;
 
                 while !stop_worker.load(Ordering::Acquire) {
-                    let mut pending_set: Option<(u64, Option<PathBuf>)> = None;
+                    let mut pending_set: Option<(u64, Option<PathBuf>, Option<PathBuf>)> = None;
                     let mut pending_rescan: Option<u64> = None;
                     let mut pending_player: Option<(u64, ReplayPlayerKind, Option<String>)> = None;
+                    let mut pending_prunes: Vec<PruneNativeJob> = Vec::new();
                     let mut ingest = |req: ReplayWorkerReq| match req {
-                        ReplayWorkerReq::SetDir { gen_id, dir } => {
-                            pending_set = Some((gen_id, dir));
+                        ReplayWorkerReq::SetDirs {
+                            gen_id,
+                            native_dir,
+                            wr_dir,
+                        } => {
+                            pending_set = Some((gen_id, native_dir, wr_dir));
                             pending_rescan = None;
                         }
                         ReplayWorkerReq::Rescan { gen_id } => {
-                            if let Some((ref mut g, _)) = pending_set {
+                            if let Some((ref mut g, _, _)) = pending_set {
                                 *g = (*g).max(gen_id);
                             } else {
                                 pending_rescan = Some(gen_id);
@@ -763,6 +828,9 @@ impl ReplayCoordinator {
                             custom_exe,
                         } => {
                             pending_player = Some((gen_id, kind, custom_exe));
+                        }
+                        ReplayWorkerReq::PruneNative(job) => {
+                            pending_prunes.push(job);
                         }
                     };
 
@@ -790,8 +858,11 @@ impl ReplayCoordinator {
                                 .unwrap()
                                 .push(std::thread::current().id());
                         }
-                        let result =
-                            replay_bridge::resolve_player_backend(kind, custom_exe.as_deref());
+                        let result = replay_bridge::resolve_player_backend_with_data_dir(
+                            kind,
+                            custom_exe.as_deref(),
+                            &data_dir,
+                        );
                         if res_tx
                             .send(ReplayWorkerRes::PlayerResolved { gen_id, result })
                             .is_err()
@@ -805,39 +876,71 @@ impl ReplayCoordinator {
                         break;
                     }
 
-                    if let Some((gen_id, new_dir)) = pending_set {
-                        active_dir = new_dir;
-                        last_check = Instant::now();
-                        match active_dir.as_deref() {
-                            Some(d) => {
-                                last_mtime = dir_modified_time(d);
-                                let result =
-                                    engine::local_replays::scan_dir(d).map_err(|e| e.to_string());
-                                if res_tx
-                                    .send(ReplayWorkerRes::Scanned { gen_id, result })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                                ctx_worker.request_repaint();
-                            }
-                            None => {
-                                last_mtime = None;
-                                if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
-                                    break;
-                                }
-                                ctx_worker.request_repaint();
-                            }
+                    // F4: Execute queued native FIFO prune requests off the UI thread BEFORE any
+                    // coalesced scan so the subsequent scan observes post-prune disk state.
+                    for job in pending_prunes {
+                        #[cfg(test)]
+                        {
+                            prune_threads_worker
+                                .lock()
+                                .unwrap()
+                                .push(std::thread::current().id());
                         }
-                        continue;
+                        let prune_res = match engine::local_replays::prune_native_recordings(
+                            &job.dir,
+                            job.cap_bytes,
+                            &job.pinned_stems,
+                            job.active_video.as_deref(),
+                        ) {
+                            Ok(o) => Ok(o),
+                            // C2: Treat NotFound as zero usage before first recording creates folder.
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                Ok(engine::local_replays::PruneOutcome::default())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let completion = NativePruneCompletion {
+                            cap_bytes: job.cap_bytes,
+                            result: prune_res,
+                            truncated_by_safety_cap: job.truncated_by_safety_cap,
+                            announce_if_clean: job.announce_if_clean,
+                        };
+                        if res_tx
+                            .send(ReplayWorkerRes::PrunedNative {
+                                gen_id: job.gen_id,
+                                completion,
+                            })
+                            .is_err()
+                        {
+                            stop_worker.store(true, Ordering::Release);
+                            break;
+                        }
+                        ctx_worker.request_repaint();
                     }
 
-                    if let Some(gen_id) = pending_rescan {
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    if let Some((gen_id, new_native, new_wr)) = pending_set {
+                        active_native = new_native;
+                        active_wr = new_wr;
                         last_check = Instant::now();
-                        if let Some(d) = active_dir.as_deref() {
-                            last_mtime = dir_modified_time(d);
-                            let result =
-                                engine::local_replays::scan_dir(d).map_err(|e| e.to_string());
+                        if active_native.is_none() && active_wr.is_none() {
+                            last_mtimes = (None, None);
+                            if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
+                                break;
+                            }
+                            ctx_worker.request_repaint();
+                        } else {
+                            last_mtimes = (
+                                active_native.as_deref().and_then(dir_modified_time),
+                                active_wr.as_deref().and_then(dir_modified_time),
+                            );
+                            let result = engine::local_replays::scan_dirs(
+                                active_native.as_deref(),
+                                active_wr.as_deref(),
+                            );
                             if res_tx
                                 .send(ReplayWorkerRes::Scanned { gen_id, result })
                                 .is_err()
@@ -845,22 +948,51 @@ impl ReplayCoordinator {
                                 break;
                             }
                             ctx_worker.request_repaint();
-                        } else if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
-                            break;
+                        }
+                        continue;
+                    }
+
+                    if let Some(gen_id) = pending_rescan {
+                        last_check = Instant::now();
+                        if active_native.is_none() && active_wr.is_none() {
+                            if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
+                                break;
+                            }
+                        } else {
+                            last_mtimes = (
+                                active_native.as_deref().and_then(dir_modified_time),
+                                active_wr.as_deref().and_then(dir_modified_time),
+                            );
+                            let result = engine::local_replays::scan_dirs(
+                                active_native.as_deref(),
+                                active_wr.as_deref(),
+                            );
+                            if res_tx
+                                .send(ReplayWorkerRes::Scanned { gen_id, result })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx_worker.request_repaint();
                         }
                         continue;
                     }
 
                     if watch_mtime
                         && last_check.elapsed() >= REPLAY_MTIME_POLL_INTERVAL
-                        && let Some(d) = active_dir.as_deref()
+                        && (active_native.is_some() || active_wr.is_some())
                     {
                         last_check = Instant::now();
-                        let cur_mtime = dir_modified_time(d);
-                        if cur_mtime != last_mtime {
-                            last_mtime = cur_mtime;
-                            let result =
-                                engine::local_replays::scan_dir(d).map_err(|e| e.to_string());
+                        let cur_mtimes = (
+                            active_native.as_deref().and_then(dir_modified_time),
+                            active_wr.as_deref().and_then(dir_modified_time),
+                        );
+                        if cur_mtimes != last_mtimes {
+                            last_mtimes = cur_mtimes;
+                            let result = engine::local_replays::scan_dirs(
+                                active_native.as_deref(),
+                                active_wr.as_deref(),
+                            );
                             auto_gen = auto_gen.wrapping_add(1);
                             if res_tx
                                 .send(ReplayWorkerRes::Scanned { gen_id: 0, result })
@@ -880,11 +1012,13 @@ impl ReplayCoordinator {
         });
 
         let mut coord = Self {
-            dir: None,
+            native_dir: None,
+            wr_dir: None,
             index: Arc::new(ReplayIndex::default()),
             matched: HashMap::new(),
             diagnostics: ReplayScanDiagnostics::default(),
-            last_error: None,
+            native_error: None,
+            wr_error: None,
             index_gen: 0,
             replay_gen: 0,
             matched_index_gen: u64::MAX,
@@ -898,6 +1032,10 @@ impl ReplayCoordinator {
             next_player_gen: 0,
             pending_player_gen: 0,
             completed_player_gen: 0,
+            next_prune_gen: 0,
+            pending_prune_gen: 0,
+            completed_prune_gen: 0,
+            pending_prune_completions: Vec::new(),
             pending_launch: None,
             req_tx: Some(req_tx),
             res_rx,
@@ -911,13 +1049,15 @@ impl ReplayCoordinator {
             #[cfg(test)]
             player_resolve_threads,
             #[cfg(test)]
+            prune_threads,
+            #[cfg(test)]
             test_backend_override: None,
             #[cfg(test)]
             test_live_state_override: false,
         };
         coord.request_resolve_player(player_kind, player_custom_exe);
-        if dir.is_some() {
-            coord.set_dir(dir);
+        if native_dir.is_some() || wr_dir.is_some() {
+            coord.set_dirs(native_dir, wr_dir);
         }
         coord
     }
@@ -942,28 +1082,55 @@ impl ReplayCoordinator {
         }
     }
 
-    pub(crate) fn set_dir(&mut self, dir: Option<PathBuf>) {
-        self.dir = dir.clone();
+    /// Refresh player backend detection immediately after a managed `mpv` install or uninstall.
+    pub(crate) fn refresh_player_after_install(&mut self) {
+        self.request_resolve_player(self.player_kind, self.player_custom_exe.clone());
+    }
+
+    /// Stop any active `mpv` IPC session (called before uninstalling managed `mpv`).
+    pub(crate) fn stop_mpv_session(&mut self) {
+        self.bridge.shutdown();
+        self.live_video_state = None;
+    }
+
+    pub(crate) fn set_dirs(&mut self, native_dir: Option<PathBuf>, wr_dir: Option<PathBuf>) {
+        self.native_dir = native_dir.clone();
+        self.wr_dir = wr_dir.clone();
         self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
         let gen_id = self.next_scan_gen;
         self.pending_scan_gen = gen_id;
-        if dir.is_none() {
+        if native_dir.is_none() && wr_dir.is_none() {
             self.index = Arc::new(ReplayIndex::default());
             self.matched.clear();
             self.diagnostics = ReplayScanDiagnostics::default();
-            self.last_error = None;
+            self.native_error = None;
+            self.wr_error = None;
             self.index_gen = self.index_gen.wrapping_add(1);
             self.replay_gen = self.replay_gen.wrapping_add(1);
             self.completed_scan_gen = gen_id;
         }
         if let Some(tx) = &self.req_tx {
-            let _ = tx.send(ReplayWorkerReq::SetDir { gen_id, dir });
+            let _ = tx.send(ReplayWorkerReq::SetDirs {
+                gen_id,
+                native_dir,
+                wr_dir,
+            });
         }
+    }
+
+    pub(crate) fn set_native_dir(&mut self, native_dir: Option<PathBuf>) {
+        let wr_dir = self.wr_dir.clone();
+        self.set_dirs(native_dir, wr_dir);
+    }
+
+    pub(crate) fn set_dir(&mut self, wr_dir: Option<PathBuf>) {
+        let native_dir = self.native_dir.clone();
+        self.set_dirs(native_dir, wr_dir);
     }
 
     pub(crate) fn request_rescan(&mut self) {
         self.request_resolve_player(self.player_kind, self.player_custom_exe.clone());
-        if self.dir.is_none() {
+        if self.native_dir.is_none() && self.wr_dir.is_none() {
             return;
         }
         self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
@@ -974,9 +1141,41 @@ impl ReplayCoordinator {
         }
     }
 
+    /// Schedule an off-UI-thread native FIFO storage-cap prune on the `"replays"` worker (`F4`).
+    pub(crate) fn request_prune_native(
+        &mut self,
+        dir: PathBuf,
+        cap_bytes: u64,
+        pinned_stems: BTreeSet<String>,
+        active_video: Option<PathBuf>,
+        truncated_by_safety_cap: bool,
+        announce_if_clean: bool,
+    ) {
+        self.next_prune_gen = self.next_prune_gen.wrapping_add(1).max(1);
+        let gen_id = self.next_prune_gen;
+        self.pending_prune_gen = gen_id;
+        if let Some(tx) = &self.req_tx {
+            let _ = tx.send(ReplayWorkerReq::PruneNative(PruneNativeJob {
+                gen_id,
+                dir,
+                cap_bytes,
+                pinned_stems,
+                active_video,
+                truncated_by_safety_cap,
+                announce_if_clean,
+            }));
+        }
+    }
+
+    /// Drain completed asynchronous native prune outcomes produced by the `"replays"` worker (`F4`).
+    pub(crate) fn drain_prune_completions(&mut self) -> Vec<NativePruneCompletion> {
+        std::mem::take(&mut self.pending_prune_completions)
+    }
+
     pub(crate) fn is_scan_idle(&self) -> bool {
         self.completed_scan_gen >= self.pending_scan_gen
             && self.completed_player_gen >= self.pending_player_gen
+            && self.completed_prune_gen >= self.pending_prune_gen
     }
 
     pub(crate) fn replay_gen(&self) -> u64 {
@@ -987,12 +1186,69 @@ impl ReplayCoordinator {
         &self.diagnostics
     }
 
-    pub(crate) fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
+    pub(crate) fn native_error(&self) -> Option<&str> {
+        self.native_error.as_deref()
+    }
+
+    pub(crate) fn wr_error(&self) -> Option<&str> {
+        self.wr_error.as_deref()
     }
 
     pub(crate) fn matched_for(&self, match_id: &str) -> Option<&MatchedReplay> {
         self.matched.get(match_id)
+    }
+
+    /// Resolve the provenance (`ReplaySource`) of an indexed replay stem (`C4`).
+    pub(crate) fn source_for_stem(&self, stem_key: &str) -> Option<ReplaySource> {
+        let key = crate::paths::normalize_replay_stem_key(stem_key);
+        self.index
+            .replays
+            .iter()
+            .find(|r| r.stem_key == key)
+            .map(|r| r.source)
+    }
+
+    /// Compute in-memory native storage usage stats from the latest indexed scan (zero UI-thread I/O).
+    pub(crate) fn compute_native_storage_stats(
+        &self,
+        cap_bytes: u64,
+        extra_pinned_stems: &BTreeSet<String>,
+    ) -> RecordingStorageStats {
+        let mut total_bytes = 0u64;
+        let mut pinned_bytes = 0u64;
+        let mut unpinned_bytes = 0u64;
+        let mut native_count = 0usize;
+        let mut pinned_count = 0usize;
+        for r in &self.index.replays {
+            if r.source != ReplaySource::NemPvPCoach {
+                continue;
+            }
+            native_count += 1;
+            total_bytes = total_bytes.saturating_add(r.file_size_bytes);
+            if r.pinned || extra_pinned_stems.contains(&r.stem_key) {
+                pinned_count += 1;
+                pinned_bytes = pinned_bytes.saturating_add(r.file_size_bytes);
+            } else {
+                unpinned_bytes = unpinned_bytes.saturating_add(r.file_size_bytes);
+            }
+        }
+        RecordingStorageStats {
+            total_bytes,
+            pinned_bytes,
+            unpinned_bytes,
+            cap_bytes,
+            native_count,
+            pinned_count,
+            cap_exceeded_by_pinned: pinned_bytes > cap_bytes,
+        }
+    }
+
+    /// Path of the video currently open in a live `mpv` IPC session (protects it during FIFO pruning).
+    pub(crate) fn active_video_path(&self) -> Option<&Path> {
+        self.live_video_state
+            .as_ref()
+            .filter(|s| s.connected)
+            .map(|s| s.video_path.as_path())
     }
 
     pub(crate) fn is_mpv_connected(&self) -> bool {
@@ -1024,6 +1280,11 @@ impl ReplayCoordinator {
         self.player_resolve_threads.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn prune_threads_for_test(&self) -> Vec<std::thread::ThreadId> {
+        self.prune_threads.lock().unwrap().clone()
+    }
+
     /// Non-blocking poll draining background replay scans, rebuilding match links when either
     /// the replay index or `report_gen` changes, dispatching any queued launch once player
     /// resolution settles (`B2`), and draining `"mpv-ipc"` live playback status.
@@ -1042,18 +1303,10 @@ impl ReplayCoordinator {
                     if gen_id > 0 {
                         self.completed_scan_gen = self.completed_scan_gen.max(gen_id);
                     }
-                    match result {
-                        Ok(idx) => {
-                            self.diagnostics = idx.diagnostics.clone();
-                            self.index = Arc::new(idx);
-                            self.last_error = None;
-                        }
-                        Err(e) => {
-                            self.index = Arc::new(ReplayIndex::default());
-                            self.diagnostics = ReplayScanDiagnostics::default();
-                            self.last_error = Some(e);
-                        }
-                    }
+                    self.diagnostics = result.index.diagnostics.clone();
+                    self.index = Arc::new(result.index);
+                    self.native_error = result.native_error;
+                    self.wr_error = result.wr_error;
                     self.index_gen = self.index_gen.wrapping_add(1);
                     index_changed = true;
                 }
@@ -1063,7 +1316,8 @@ impl ReplayCoordinator {
                     }
                     self.index = Arc::new(ReplayIndex::default());
                     self.diagnostics = ReplayScanDiagnostics::default();
-                    self.last_error = None;
+                    self.native_error = None;
+                    self.wr_error = None;
                     self.index_gen = self.index_gen.wrapping_add(1);
                     index_changed = true;
                 }
@@ -1073,6 +1327,10 @@ impl ReplayCoordinator {
                         self.cached_backend = Some(result);
                         player_updated = true;
                     }
+                }
+                ReplayWorkerRes::PrunedNative { gen_id, completion } => {
+                    self.completed_prune_gen = self.completed_prune_gen.max(gen_id);
+                    self.pending_prune_completions.push(completion);
                 }
             }
         }
@@ -1343,6 +1601,300 @@ impl Drop for ReplayCoordinator {
     }
 }
 
+/// Summary of events drained from `RecorderCoordinator::poll`.
+#[derive(Default)]
+pub(crate) struct RecorderPollOutcome {
+    pub(crate) finished_recordings: Vec<(PathBuf, PathBuf, bool, f64)>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) mpv_just_installed: Option<InstalledMpvInfo>,
+}
+
+/// Off-UI-thread coordinator owning the `"rec-trigger"` recording worker and managed `mpv v0.42.0`
+/// sidecar installer (`ADR-0007`, `ADR-0008`).
+pub(crate) struct RecorderCoordinator {
+    ctx: egui::Context,
+    data_dir: PathBuf,
+    worker: Option<RecorderWorker>,
+    status: RecorderStatus,
+    capability: Option<CaptureCapability>,
+    mpv_worker: Option<MpvInstallerWorker>,
+    mpv_status: MpvInstallStatus,
+    storage_stats: RecordingStorageStats,
+    #[cfg(test)]
+    test_status_override: Option<RecorderStatus>,
+    #[cfg(test)]
+    test_storage_override: Option<RecordingStorageStats>,
+    #[cfg(test)]
+    test_mpv_override: Option<MpvInstallStatus>,
+    #[cfg(test)]
+    test_finished_recordings: Vec<(PathBuf, PathBuf, bool, f64)>,
+}
+
+impl RecorderCoordinator {
+    pub(crate) fn spawn(
+        ctx: egui::Context,
+        data_dir: PathBuf,
+        initial_config: RecorderConfig,
+        initial_logs_dir: Option<PathBuf>,
+        cap_bytes: u64,
+        spawn_live_worker: bool,
+    ) -> Self {
+        let initial_mpv = match mpv_installer::detect_installed_mpv(&data_dir) {
+            Some(info) => MpvInstallStatus::Installed(info),
+            None => MpvInstallStatus::Idle,
+        };
+        let initial_status = if initial_config.enabled {
+            RecorderStatus::Idle {
+                capability: CaptureCapability::Hardware {
+                    adapter: "Detecting…".to_string(),
+                },
+            }
+        } else {
+            RecorderStatus::Disabled
+        };
+
+        let worker = if spawn_live_worker {
+            let wake_ctx = ctx.clone();
+            RecorderWorker::spawn(
+                recorder::platform_capture_backend(),
+                recorder::platform_window_finder(),
+                recorder::platform_disk_space_probe(),
+                RecorderTiming::default(),
+                initial_config,
+                initial_logs_dir,
+                move || wake_ctx.request_repaint(),
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        Self {
+            ctx,
+            data_dir,
+            worker,
+            status: initial_status,
+            capability: None,
+            mpv_worker: None,
+            mpv_status: initial_mpv,
+            storage_stats: RecordingStorageStats {
+                cap_bytes,
+                ..RecordingStorageStats::default()
+            },
+            #[cfg(test)]
+            test_status_override: None,
+            #[cfg(test)]
+            test_storage_override: None,
+            #[cfg(test)]
+            test_mpv_override: None,
+            #[cfg(test)]
+            test_finished_recordings: Vec::new(),
+        }
+    }
+
+    pub(crate) fn update_config(&mut self, cfg: RecorderConfig) {
+        if !cfg.enabled {
+            self.status = RecorderStatus::Disabled;
+        }
+        if let Some(w) = &self.worker {
+            w.send(RecorderCmd::UpdateConfig(cfg));
+        }
+    }
+
+    pub(crate) fn set_logs_dir(&mut self, logs: Option<PathBuf>) {
+        if let Some(w) = &self.worker {
+            w.send(RecorderCmd::SetLogsDir(logs));
+        }
+    }
+
+    pub(crate) fn status(&self) -> &RecorderStatus {
+        #[cfg(test)]
+        if let Some(s) = &self.test_status_override {
+            return s;
+        }
+        &self.status
+    }
+
+    pub(crate) fn capability(&self) -> Option<&CaptureCapability> {
+        self.capability.as_ref()
+    }
+
+    pub(crate) fn storage_stats(&self) -> &RecordingStorageStats {
+        #[cfg(test)]
+        if let Some(s) = &self.test_storage_override {
+            return s;
+        }
+        &self.storage_stats
+    }
+
+    pub(crate) fn set_storage_stats(&mut self, stats: RecordingStorageStats) {
+        self.storage_stats = stats;
+    }
+
+    pub(crate) fn mpv_status(&self) -> &MpvInstallStatus {
+        #[cfg(test)]
+        if let Some(s) = &self.test_mpv_override {
+            return s;
+        }
+        &self.mpv_status
+    }
+
+    pub(crate) fn start_mpv_install(&mut self) {
+        if matches!(
+            self.mpv_status,
+            MpvInstallStatus::Downloading { .. } | MpvInstallStatus::Verifying
+        ) {
+            return;
+        }
+        if let Some(mut prev) = self.mpv_worker.take() {
+            prev.cancel_and_join();
+        }
+        let wake_ctx = self.ctx.clone();
+        match MpvInstallerWorker::spawn(self.data_dir.clone(), move || wake_ctx.request_repaint()) {
+            Ok(w) => {
+                self.mpv_worker = Some(w);
+                self.mpv_status = MpvInstallStatus::Downloading {
+                    downloaded_bytes: 0,
+                    total_bytes: Some(mpv_installer::PINNED_MPV_SIZE_BYTES),
+                };
+            }
+            Err(e) => {
+                self.mpv_status = MpvInstallStatus::Error(e.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn cancel_mpv_install(&mut self) {
+        if let Some(w) = &self.mpv_worker {
+            w.cancel();
+        }
+        self.mpv_status = MpvInstallStatus::Idle;
+    }
+
+    pub(crate) fn retry_mpv_install(&mut self) {
+        self.mpv_status = MpvInstallStatus::Idle;
+        self.start_mpv_install();
+    }
+
+    pub(crate) fn mark_mpv_uninstalled(&mut self) {
+        if let Some(mut w) = self.mpv_worker.take() {
+            w.cancel_and_join();
+        }
+        self.mpv_status = MpvInstallStatus::Idle;
+    }
+
+    pub(crate) fn poll(&mut self) -> RecorderPollOutcome {
+        let mut out = RecorderPollOutcome::default();
+
+        if let Some(w) = &self.worker {
+            while let Some(ev) = w.try_recv_event() {
+                match ev {
+                    RecorderEvent::StatusChanged(status) => {
+                        if let RecorderStatus::Idle { ref capability } = status {
+                            self.capability = Some(capability.clone());
+                        }
+                        self.status = status;
+                    }
+                    RecorderEvent::RecordingFinished {
+                        video_path,
+                        sidecar_path,
+                        truncated_by_safety_cap,
+                        duration_s,
+                    } => {
+                        out.finished_recordings.push((
+                            video_path,
+                            sidecar_path,
+                            truncated_by_safety_cap,
+                            duration_s,
+                        ));
+                    }
+                    RecorderEvent::Warning(msg) => out.warnings.push(msg),
+                    RecorderEvent::Error(msg) => out.errors.push(msg),
+                }
+            }
+        }
+
+        if let Some(w) = &self.mpv_worker {
+            while let Some(st) = w.try_recv_status() {
+                if let MpvInstallStatus::Installed(ref info) = st {
+                    out.mpv_just_installed = Some(info.clone());
+                }
+                self.mpv_status = st;
+            }
+            if w.is_finished() {
+                self.mpv_worker = None;
+            }
+        }
+
+        #[cfg(test)]
+        if !self.test_finished_recordings.is_empty() {
+            out.finished_recordings
+                .append(&mut self.test_finished_recordings);
+        }
+
+        out
+    }
+
+    pub(crate) fn set_shot_rec_preview(&mut self) {
+        self.status = RecorderStatus::Recording {
+            started_at: Instant::now()
+                .checked_sub(Duration::from_secs(84))
+                .unwrap_or_else(Instant::now),
+            bracket: engine::Bracket::Shuffle,
+            map_id: 1911,
+            round_count: 2,
+            encoder: "NVENC H.264".to_string(),
+        };
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(mut w) = self.worker.take() {
+            w.shutdown_and_join();
+        }
+        if let Some(mut m) = self.mpv_worker.take() {
+            m.cancel_and_join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&mut self, status: RecorderStatus) {
+        self.test_status_override = Some(status);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_storage_stats_for_test(&mut self, stats: RecordingStorageStats) {
+        self.test_storage_override = Some(stats);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mpv_status_for_test(&mut self, status: MpvInstallStatus) {
+        self.test_mpv_override = Some(status);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_finished_recording_for_test(
+        &mut self,
+        video_path: PathBuf,
+        sidecar_path: PathBuf,
+        truncated_by_safety_cap: bool,
+        duration_s: f64,
+    ) {
+        self.test_finished_recordings.push((
+            video_path,
+            sidecar_path,
+            truncated_by_safety_cap,
+            duration_s,
+        ));
+    }
+}
+
+impl Drop for RecorderCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,8 +2038,15 @@ mod tests {
         let matches = vec![Arc::clone(&m)];
 
         let ctx = egui::Context::default();
-        let mut coord =
-            ReplayCoordinator::spawn(ctx, Some(dir.clone()), false, ReplayPlayerKind::Auto, None);
+        let mut coord = ReplayCoordinator::spawn(
+            ctx,
+            None,
+            Some(dir.clone()),
+            dir.clone(),
+            false,
+            ReplayPlayerKind::Auto,
+            None,
+        );
         let launcher = Arc::new(MockProcessLauncher::new());
         coord.set_launcher_for_test(launcher.clone());
         coord.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
@@ -1570,8 +2129,15 @@ mod tests {
         std::fs::write(&mp4, b"fake-mp4").unwrap();
 
         let ctx = egui::Context::default();
-        let mut coord =
-            ReplayCoordinator::spawn(ctx, None, false, ReplayPlayerKind::OsDefault, None);
+        let mut coord = ReplayCoordinator::spawn(
+            ctx,
+            None,
+            None,
+            dir.clone(),
+            false,
+            ReplayPlayerKind::OsDefault,
+            None,
+        );
         let launcher = Arc::new(MockProcessLauncher::new());
         coord.set_launcher_for_test(launcher.clone());
 
@@ -1663,8 +2229,15 @@ mod tests {
         std::fs::write(&mp4, b"fake-mp4").unwrap();
 
         let ctx = egui::Context::default();
-        let mut coord =
-            ReplayCoordinator::spawn(ctx, None, false, ReplayPlayerKind::OsDefault, None);
+        let mut coord = ReplayCoordinator::spawn(
+            ctx,
+            None,
+            None,
+            dir.clone(),
+            false,
+            ReplayPlayerKind::OsDefault,
+            None,
+        );
         let launcher = Arc::new(MockProcessLauncher::new());
         coord.set_launcher_for_test(launcher.clone());
 

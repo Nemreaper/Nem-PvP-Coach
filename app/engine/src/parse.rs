@@ -455,7 +455,7 @@ fn parse_fixed_digits(b: &[u8], i: &mut usize, n: usize) -> Option<u32> {
     Some(val)
 }
 
-pub(crate) fn stamp(date: &str) -> Option<i64> {
+pub fn stamp(date: &str) -> Option<i64> {
     let b = date.as_bytes();
     let mut i = 0;
     let month = parse_1_or_2_digits(b, &mut i)?;
@@ -550,7 +550,7 @@ pub(crate) fn owned(flags: &str) -> bool {
     u32::from_str_radix(flags.trim_start_matches("0x"), 16).is_ok_and(|v| v & 0x401 == 0x401)
 }
 
-pub(crate) fn parse_start_fields(body: &str) -> Option<(u32, Bracket)> {
+pub fn parse_start_fields(body: &str) -> Option<(u32, Bracket)> {
     let mut f = body.split(',');
     if f.next()? != "ARENA_MATCH_START" {
         return None;

@@ -1,10 +1,11 @@
 //! The window chrome: top bar and tabs, update drawer, toasts, keyboard, banners, and eframe host.
 use crate::{
     APP_NAME,
-    app::{App, Folder, Page, ToastKind},
+    app::{App, Folder, Page, SettingsTab, ToastKind},
     draw::*,
     export,
     logger_addon::{self, AddonStatus},
+    recorder::RecorderStatus,
     self_update::InstallCapability,
     theme::*,
     updater::{self, UpdateStatus},
@@ -180,6 +181,77 @@ impl App {
         // Four tabs, centred.
         let w = 97.0;
         let left = bar.center().x - w * 2.0;
+
+        // Quiet built-in recording pill (`ARMED` or `REC MM:SS`) strictly when actively armed or
+        // recording, placed in the open left lane between brand (`x`) and centered tabs (`left`)
+        // so it has zero horizontal overlap against tab pills or Update pill at 1180x720 (G8).
+        let rec_status = self.recorder_status();
+        let rec_label = if !rec_status.is_active() {
+            None
+        } else {
+            match rec_status {
+                RecorderStatus::ArmedPrep { .. } => {
+                    Some(("ARMED".to_string(), GOLD, NEUTRAL_BG, GOLD))
+                }
+                RecorderStatus::Recording { .. } | RecorderStatus::Overrun { .. } => {
+                    let secs = rec_status
+                        .elapsed(std::time::Instant::now())
+                        .unwrap_or_default()
+                        .as_secs();
+                    let mins = secs / 60;
+                    let rem = secs % 60;
+                    Some((
+                        format!("REC {mins:02}:{rem:02}"),
+                        LOSS,
+                        egui::Color32::from_rgb(0x2A, 0x18, 0x1D),
+                        LOSS,
+                    ))
+                }
+                _ => None,
+            }
+        };
+        if let Some((text, dot_col, bg_col, bd_col)) = rec_label {
+            // N1: Keep the live `REC MM:SS` timer ticking cleanly every second even while idle.
+            if matches!(
+                rec_status,
+                RecorderStatus::Recording { .. } | RecorderStatus::Overrun { .. }
+            ) {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            let rg = p.layout_no_wrap(text, monob(11.5), dot_col);
+            let pill_w = rg.size().x + 28.0;
+            let pill_left = x + 14.0;
+            if pill_left + pill_w <= left - 8.0 {
+                let rec_rect = Rect::from_min_max(
+                    pos2(pill_left, y - 12.0),
+                    pos2(pill_left + pill_w, y + 12.0),
+                );
+                let rresp = ui
+                    .interact(rec_rect, ui.scope_id().with("rec_pill"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Built-in local recording active — click to open Recording settings",
+                    );
+                p.rect_filled(rec_rect, 11.0, bg_col);
+                p.rect_stroke(
+                    rec_rect,
+                    11.0,
+                    Stroke::new(1.0, if rresp.hovered() { INK } else { bd_col }),
+                    egui::StrokeKind::Inside,
+                );
+                p.circle_filled(pos2(rec_rect.left() + 11.0, y), 3.5, dot_col);
+                p.galley(
+                    pos2(rec_rect.left() + 20.0, y - rg.size().y / 2.0),
+                    rg,
+                    dot_col,
+                );
+                if rresp.clicked() {
+                    self.page = Page::Settings;
+                    self.settings_tab = SettingsTab::Replays;
+                }
+            }
+        }
         for (i, (page, name)) in TABS.into_iter().enumerate() {
             let r =
                 Rect::from_min_size(pos2(left + w * i as f32, bar.top()), vec2(w, bar.height()));

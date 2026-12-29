@@ -5,13 +5,22 @@
 //! directories, and never reads or persists any cloud credentials or settings.
 
 use crate::{Bracket, Match, Round};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     fs,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Provenance value stored in `"source"` for native `Nem-PvP-Coach` sidecars (`ADR-0007`).
+pub const NATIVE_SIDECAR_SOURCE: &str = "nem-pvp-coach";
+/// Current schema version for native `Nem-PvP-Coach` sidecars.
+pub const NATIVE_SIDECAR_SCHEMA_VERSION: u32 = 1;
+/// Anchor method value identifying exact frame-0 wall-clock + monotonic QPC timestamps (`ADR-0007`).
+pub const NATIVE_ANCHOR_FRAME0_QPC: &str = "frame0_qpc";
 
 /// Maximum number of directory entries inspected in a flat Replay Folder scan.
 pub const MAX_SCAN_ENTRIES: usize = 5_000;
@@ -34,7 +43,16 @@ pub const DEFAULT_OVERRUN_SECS: f64 = 3.0;
 /// Default post-roll seconds after the exact mistake moment for a Mistake Loop Window (`G10`).
 pub const MISTAKE_LOOP_POST_ROLL_SECS: u8 = 4;
 
-/// Supported Retail PvP recording categories parsed from WarcraftRecorder Replay Sidecars.
+/// Origin provenance of an indexed local replay (`ADR-0004`, `ADR-0007`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplaySource {
+    /// Strictly read-only WarcraftRecorder (or unknown-source) `.mp4` + `.json` pair.
+    WarcraftRecorder,
+    /// Native `.mp4` + `.json` recording created by `Nem-PvP-Coach`.
+    NemPvPCoach,
+}
+
+/// Supported Retail PvP recording categories parsed from Replay Sidecars.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplayCategory {
     Arena2v2,
@@ -45,6 +63,29 @@ pub enum ReplayCategory {
 }
 
 impl ReplayCategory {
+    /// Canonical wire string written into Replay Sidecars.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Arena2v2 => "2v2",
+            Self::Arena3v3 => "3v3",
+            Self::Skirmish => "Skirmish",
+            Self::SoloShuffle => "Solo Shuffle",
+            Self::Battlegrounds => "Battlegrounds",
+        }
+    }
+
+    /// Map an arena/BG combat-log `Bracket` to its replay category.
+    pub const fn from_bracket(bracket: &Bracket) -> Option<Self> {
+        match bracket {
+            Bracket::Arena2v2 => Some(Self::Arena2v2),
+            Bracket::Arena3v3 => Some(Self::Arena3v3),
+            Bracket::Skirmish => Some(Self::Skirmish),
+            Bracket::Shuffle => Some(Self::SoloShuffle),
+            Bracket::Rbg | Bracket::Blitz | Bracket::UnratedBg => Some(Self::Battlegrounds),
+            Bracket::Other(_) => None,
+        }
+    }
+
     /// Normalize legacy Korean category labels before parsing into a supported PvP category.
     pub fn parse(raw: &str) -> Option<Self> {
         let normalized = match raw {
@@ -103,9 +144,14 @@ pub struct LocalReplay {
     pub sidecar_path: PathBuf,
     /// ASCII-lowercased `.mp4` filename stem without extension (matches `Settings.replay_offsets`).
     pub stem_key: String,
+    pub source: ReplaySource,
     pub category: ReplayCategory,
-    /// UTC epoch milliseconds from sidecar `start`.
+    /// UTC epoch milliseconds from sidecar `start` (`frame0UtcMs` for native recordings).
     pub start_ms: i64,
+    /// Optional `ARENA_MATCH_START` UTC epoch milliseconds from native sidecars (`matchStartUtcMs`).
+    pub match_start_ms: Option<i64>,
+    /// Optional anchor method identifier (e.g. `"frame0_qpc"` on native recordings).
+    pub anchor_method: Option<String>,
     /// Recorded video duration in seconds from sidecar `duration`.
     pub duration_s: f64,
     /// True playable length probed from the local `.mp4` container `moov/mvhd` header (`ADR-0006`).
@@ -117,6 +163,109 @@ pub struct LocalReplay {
     pub player_spec_id: Option<u32>,
     pub solo_shuffle_timeline: Vec<ReplayTimelineSegment>,
     pub deaths: Vec<ReplayDeathMarker>,
+    /// Whether this native recording is pinned against FIFO auto-pruning (always `false` for WR).
+    pub pinned: bool,
+    /// Combined `.mp4` + `.json` file sizes on disk in bytes.
+    pub file_size_bytes: u64,
+}
+
+/// Player spec block written into Native Replay Sidecar JSON v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSidecarPlayer {
+    #[serde(rename = "_specID")]
+    pub spec_id: u32,
+}
+
+/// Solo Shuffle round marker written into Native Replay Sidecar JSON v1 (`soloShuffleTimeline`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeSidecarShuffleSegment {
+    pub round: u32,
+    pub timestamp: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+}
+
+/// Player death marker written into Native Replay Sidecar JSON v1 (`deaths`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeSidecarDeath {
+    pub timestamp: f64,
+    #[serde(rename = "specId", default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friendly: Option<bool>,
+}
+
+/// Capture encoder & stream metadata block written into Native Replay Sidecar JSON v1 (`video`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSidecarVideo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: String,
+    pub encoder: String,
+    pub audio: String,
+}
+
+/// Exact Native Replay Sidecar JSON v1 schema (`ADR-0007`), backward-compatible with WarcraftRecorder sidecars.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeSidecar {
+    pub category: String,
+    pub flavour: String,
+    #[serde(rename = "zoneID", default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<u32>,
+    #[serde(rename = "zoneName", default, skip_serializing_if = "Option::is_none")]
+    pub zone_name: Option<String>,
+    pub start: i64,
+    pub duration: f64,
+    pub overrun: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<NativeSidecarPlayer>,
+    #[serde(rename = "soloShuffleTimeline", default)]
+    pub solo_shuffle_timeline: Vec<NativeSidecarShuffleSegment>,
+    #[serde(default)]
+    pub deaths: Vec<NativeSidecarDeath>,
+    pub source: String,
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(rename = "frame0UtcMs")]
+    pub frame0_utc_ms: i64,
+    #[serde(rename = "matchStartUtcMs", default)]
+    pub match_start_utc_ms: Option<i64>,
+    #[serde(rename = "firstRoundOffsetS", default)]
+    pub first_round_offset_s: Option<f64>,
+    #[serde(rename = "anchorMethod")]
+    pub anchor_method: String,
+    pub video: NativeSidecarVideo,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(rename = "truncatedBySafetyCap", default)]
+    pub truncated_by_safety_cap: bool,
+}
+
+/// Outcome of scanning both the native recordings directory and WarcraftRecorder directory with
+/// per-root error isolation (`F3`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DualScanResult {
+    pub index: ReplayIndex,
+    pub native_error: Option<String>,
+    pub wr_error: Option<String>,
+}
+
+/// Summary returned by `prune_native_recordings` (`ADR-0007`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub pinned_bytes: u64,
+    pub unpinned_bytes: u64,
+    pub deleted_count: usize,
+    pub deleted_bytes: u64,
+    pub skipped_active: bool,
+    pub delete_errors: usize,
+    pub cap_exceeded_by_pinned: bool,
+    pub entry_cap_reached: bool,
 }
 
 impl LocalReplay {
@@ -492,7 +641,10 @@ pub fn scan_dir(dir: &Path) -> io::Result<ReplayIndex> {
             continue;
         };
 
-        match classify_sidecar_value(&value, video_path, json_path) {
+        let video_len = fs::metadata(&video_path).map(|m| m.len()).unwrap_or(0);
+        let file_size_bytes = video_len.saturating_add(meta.len());
+
+        match classify_sidecar_value(&value, video_path, json_path, file_size_bytes) {
             SidecarOutcome::Indexed(mut replay) => {
                 replay.container_duration_ms = probe_mp4_duration_ms(&replay.video_path);
                 diagnostics.indexed += 1;
@@ -509,6 +661,285 @@ pub fn scan_dir(dir: &Path) -> io::Result<ReplayIndex> {
     Ok(ReplayIndex {
         replays,
         diagnostics,
+    })
+}
+
+fn canonical_dedup_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Scan both the optional native recordings folder and optional WarcraftRecorder folder with
+/// per-root error isolation (`F3`).
+///
+/// - `io::ErrorKind::NotFound` on either root yields an empty list with `None` error.
+/// - Any other I/O error records only that root's error without erasing the other root's library.
+/// - Overlapping paths are deduplicated by canonical `.mp4` path while preserving true file-level
+///   `ReplaySource` parsed from each sidecar JSON.
+pub fn scan_dirs(native_dir: Option<&Path>, wr_dir: Option<&Path>) -> DualScanResult {
+    // Check whether both configured paths point to the exact same existing directory so
+    // diagnostics are not double-counted.
+    let same_dir = match (native_dir, wr_dir) {
+        (Some(a), Some(b)) => match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => canonical_dedup_key(&ca) == canonical_dedup_key(&cb),
+            _ => a == b,
+        },
+        _ => false,
+    };
+
+    let scan_one = |dir: Option<&Path>| -> (Option<ReplayIndex>, Option<String>) {
+        let Some(d) = dir else {
+            return (None, None);
+        };
+        match scan_dir(d) {
+            Ok(idx) => (Some(idx), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    };
+
+    if same_dir {
+        let (idx, err) = scan_one(native_dir);
+        return DualScanResult {
+            index: idx.unwrap_or_default(),
+            native_error: err.clone(),
+            wr_error: err,
+        };
+    }
+
+    let (native_idx, native_error) = scan_one(native_dir);
+    let (wr_idx, wr_error) = scan_one(wr_dir);
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut replays: Vec<LocalReplay> = Vec::new();
+    let mut diagnostics = ReplayScanDiagnostics::default();
+
+    for idx in [native_idx, wr_idx].into_iter().flatten() {
+        diagnostics.skipped_missing_mp4 += idx.diagnostics.skipped_missing_mp4;
+        diagnostics.skipped_non_pvp_or_clip += idx.diagnostics.skipped_non_pvp_or_clip;
+        diagnostics.skipped_deleted += idx.diagnostics.skipped_deleted;
+        diagnostics.skipped_missing_start += idx.diagnostics.skipped_missing_start;
+        diagnostics.skipped_invalid += idx.diagnostics.skipped_invalid;
+        diagnostics.entry_cap_reached |= idx.diagnostics.entry_cap_reached;
+
+        for replay in idx.replays {
+            let key = canonical_dedup_key(&replay.video_path);
+            if seen.insert(key) {
+                replays.push(replay);
+            }
+        }
+    }
+
+    replays.sort_by(|a, b| a.video_path.cmp(&b.video_path));
+    diagnostics.indexed = replays.len();
+
+    DualScanResult {
+        index: ReplayIndex {
+            replays,
+            diagnostics,
+        },
+        native_error,
+        wr_error,
+    }
+}
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sidecar.json".to_string());
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Atomically serialize and write a Native Replay Sidecar JSON v1 file (temp + `sync_all` + rename).
+pub fn write_native_sidecar(sidecar_path: &Path, sidecar: &NativeSidecar) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(sidecar)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    atomic_write_bytes(sidecar_path, &bytes)
+}
+
+/// Atomically update `"pinned"` on a native `Nem-PvP-Coach` sidecar file.
+///
+/// Strictly refuses non-native sidecars (`source != "nem-pvp-coach"`) with
+/// `io::ErrorKind::PermissionDenied` without writing to disk (`ADR-0004`).
+pub fn set_native_sidecar_pinned(sidecar_path: &Path, pinned: bool) -> io::Result<bool> {
+    let meta = fs::metadata(sidecar_path)?;
+    if meta.len() > MAX_SIDECAR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sidecar exceeds maximum allowed size",
+        ));
+    }
+    let raw = fs::read_to_string(sidecar_path)?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sidecar is not a native Nem-PvP-Coach recording",
+        ));
+    };
+    if obj.get("source").and_then(serde_json::Value::as_str) != Some(NATIVE_SIDECAR_SOURCE) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot modify non-native WarcraftRecorder sidecar",
+        ));
+    }
+    obj.insert("pinned".to_string(), serde_json::Value::Bool(pinned));
+    let bytes = serde_json::to_vec_pretty(&value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    atomic_write_bytes(sidecar_path, &bytes)?;
+    Ok(pinned)
+}
+
+/// Enforce `cap_bytes` strictly on native `Nem-PvP-Coach` recordings inside `dir`, deleting the
+/// oldest unpinned, non-active native pairs first (`.mp4` deleted before `.json` so partial
+/// failures never leave unindexed orphan `.mp4` files).
+///
+/// - Treats `io::ErrorKind::NotFound` on `dir` as zero usage (`Ok(PruneOutcome::default())`).
+/// - Never deletes WarcraftRecorder pairs, pinned native pairs, or orphan `.mp4` files lacking
+///   verified native sidecars, and respects `MAX_SCAN_ENTRIES`.
+/// - `active_video_path` explicitly protects live `mpv` IPC playback sessions; non-IPC players
+///   (`ffplay`, `VLC`, `OS Default`) do not expose their active file path and rely on OS file
+///   locks plus per-file error continuation (`delete_errors`).
+pub fn prune_native_recordings(
+    dir: &Path,
+    cap_bytes: u64,
+    extra_pinned_stems: &BTreeSet<String>,
+    active_video_path: Option<&Path>,
+) -> io::Result<PruneOutcome> {
+    let index = match scan_dir(dir) {
+        Ok(idx) => idx,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PruneOutcome::default()),
+        Err(e) => return Err(e),
+    };
+
+    let active_key = active_video_path.map(canonical_dedup_key);
+
+    let mut native_replays: Vec<LocalReplay> = index
+        .replays
+        .into_iter()
+        .filter(|r| r.source == ReplaySource::NemPvPCoach)
+        .collect();
+
+    let mut bytes_before = 0u64;
+    let mut pinned_bytes = 0u64;
+    let mut unpinned_bytes = 0u64;
+    let mut protected_bytes = 0u64;
+
+    let mut candidates: Vec<(LocalReplay, bool)> = Vec::new();
+    for replay in native_replays.drain(..) {
+        let size = replay.file_size_bytes;
+        bytes_before = bytes_before.saturating_add(size);
+        let is_pinned = replay.pinned || extra_pinned_stems.contains(&replay.stem_key);
+        let is_active = active_key
+            .as_deref()
+            .is_some_and(|ak| canonical_dedup_key(&replay.video_path) == ak);
+        if is_pinned {
+            pinned_bytes = pinned_bytes.saturating_add(size);
+            protected_bytes = protected_bytes.saturating_add(size);
+        } else {
+            unpinned_bytes = unpinned_bytes.saturating_add(size);
+            if is_active {
+                protected_bytes = protected_bytes.saturating_add(size);
+            }
+            candidates.push((replay, is_active));
+        }
+    }
+
+    // Oldest first by (start_ms, stem_key).
+    candidates.sort_by(|(a, _), (b, _)| {
+        a.start_ms
+            .cmp(&b.start_ms)
+            .then_with(|| a.stem_key.cmp(&b.stem_key))
+    });
+
+    let mut current_bytes = bytes_before;
+    let mut deleted_count = 0usize;
+    let mut deleted_bytes = 0u64;
+    let mut skipped_active = false;
+    let mut delete_errors = 0usize;
+
+    for (replay, is_active) in candidates {
+        if current_bytes <= cap_bytes {
+            break;
+        }
+        if is_active {
+            skipped_active = true;
+            continue;
+        }
+
+        let mp4_len = fs::metadata(&replay.video_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let json_len = fs::metadata(&replay.sidecar_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Delete .mp4 strictly BEFORE .json so partial failures never orphan unindexed videos.
+        if fs::remove_file(&replay.video_path).is_err() {
+            delete_errors += 1;
+            continue;
+        }
+
+        let mut removed_for_pair = mp4_len;
+        if fs::remove_file(&replay.sidecar_path).is_err() {
+            delete_errors += 1;
+        } else {
+            removed_for_pair = removed_for_pair.saturating_add(json_len);
+        }
+
+        // Fall back to scanned file_size_bytes if metadata was unavailable.
+        let effective_removed = if removed_for_pair > 0 {
+            removed_for_pair
+        } else {
+            replay.file_size_bytes
+        };
+        deleted_count += 1;
+        deleted_bytes = deleted_bytes.saturating_add(effective_removed);
+        current_bytes = current_bytes.saturating_sub(effective_removed);
+        unpinned_bytes = unpinned_bytes.saturating_sub(effective_removed);
+    }
+
+    let cap_exceeded_by_pinned = protected_bytes > cap_bytes;
+
+    Ok(PruneOutcome {
+        bytes_before,
+        bytes_after: current_bytes,
+        pinned_bytes,
+        unpinned_bytes,
+        deleted_count,
+        deleted_bytes,
+        skipped_active,
+        delete_errors,
+        cap_exceeded_by_pinned,
+        entry_cap_reached: index.diagnostics.entry_cap_reached,
     })
 }
 
@@ -541,10 +972,19 @@ fn classify_sidecar_value(
     value: &serde_json::Value,
     video_path: PathBuf,
     sidecar_path: PathBuf,
+    file_size_bytes: u64,
 ) -> SidecarOutcome {
     let Some(obj) = value.as_object() else {
         return SidecarOutcome::SkippedInvalid;
     };
+
+    // Only exact "source": "nem-pvp-coach" classifies as native; everything else is read-only WR.
+    let source =
+        if obj.get("source").and_then(serde_json::Value::as_str) == Some(NATIVE_SIDECAR_SOURCE) {
+            ReplaySource::NemPvPCoach
+        } else {
+            ReplaySource::WarcraftRecorder
+        };
 
     // Step 3: delete == Some(true) -> skipped_deleted.
     if obj.get("delete").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -681,13 +1121,32 @@ fn classify_sidecar_value(
         }
     }
 
+    let (match_start_ms, anchor_method, pinned) = if source == ReplaySource::NemPvPCoach {
+        let m_start = obj.get("matchStartUtcMs").and_then(parse_positive_i64);
+        let a_method = obj
+            .get("anchorMethod")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let is_pinned = obj
+            .get("pinned")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        (m_start, a_method, is_pinned)
+    } else {
+        (None, None, false)
+    };
+
     let stem_key = stem_key_from_path(&video_path);
     SidecarOutcome::Indexed(Box::new(LocalReplay {
         video_path,
         sidecar_path,
         stem_key,
+        source,
         category,
         start_ms,
+        match_start_ms,
+        anchor_method,
         duration_s,
         container_duration_ms: None,
         overrun_s,
@@ -696,6 +1155,8 @@ fn classify_sidecar_value(
         player_spec_id,
         solo_shuffle_timeline,
         deaths,
+        pinned,
+        file_size_bytes,
     }))
 }
 
@@ -776,6 +1237,7 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
         replay: &'a LocalReplay,
         anchor_delta_ms: i64,
         round_coverage: Vec<RoundReplayCoverage>,
+        covered_rounds: usize,
         spec_match: bool,
         duration_diff_s: f64,
         path_key: String,
@@ -809,15 +1271,21 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
                 let Some(match_start_ms) = round_starts[0] else {
                     continue;
                 };
-                let delta = match_start_ms.saturating_sub(replay.start_ms);
+                // Native prep-room recordings anchor linking to matchStartUtcMs while seek math
+                // stays anchored to frame0UtcMs (`replay.start_ms`).
+                let anchor_ms = replay.match_start_ms.unwrap_or(replay.start_ms);
+                let delta = match_start_ms.saturating_sub(anchor_ms);
                 if delta.saturating_abs() > MATCH_WINDOW_MS {
                     continue;
                 }
                 delta
             }
             ReplayCategory::SoloShuffle => {
-                let mut anchors = Vec::with_capacity(1 + replay.solo_shuffle_timeline.len());
+                let mut anchors = Vec::with_capacity(2 + replay.solo_shuffle_timeline.len());
                 anchors.push(replay.start_ms);
+                if let Some(m_start) = replay.match_start_ms {
+                    anchors.push(m_start);
+                }
                 for seg in &replay.solo_shuffle_timeline {
                     let seg_ms = secs_to_ms_clamped(seg.timestamp_s);
                     anchors.push(replay.start_ms.saturating_add(seg_ms));
@@ -861,6 +1329,10 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
                 None => RoundReplayCoverage::OutsideRecording(OutsideReason::BeforeRecording),
             })
             .collect();
+        let covered_rounds = coverage
+            .iter()
+            .filter(|c| matches!(c, RoundReplayCoverage::Covered { .. }))
+            .count();
 
         let spec_match = replay
             .player_spec_id
@@ -874,6 +1346,7 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
             replay,
             anchor_delta_ms,
             round_coverage: coverage,
+            covered_rounds,
             spec_match,
             duration_diff_s,
             path_key,
@@ -882,19 +1355,25 @@ pub fn match_replay_for_match(index: &ReplayIndex, m: &Match) -> Option<MatchedR
         let is_better = match &best {
             None => true,
             Some(cur) => {
-                // 1. Spec match (true beats false)
-                (!candidate.spec_match,)
-                    .cmp(&(!cur.spec_match,))
-                    // 2. Smallest |sidecar.duration - expected_duration_s|
+                let cand_is_native = candidate.replay.source == ReplaySource::NemPvPCoach;
+                let cur_is_native = cur.replay.source == ReplaySource::NemPvPCoach;
+                // 1. Highest covered-round count (complete captures beat partial Shuffle captures)
+                cur.covered_rounds
+                    .cmp(&candidate.covered_rounds)
+                    // 2. Native Nem-PvP-Coach beats read-only WarcraftRecorder
+                    .then_with(|| (!cand_is_native).cmp(&(!cur_is_native)))
+                    // 3. Spec match (true beats false)
+                    .then_with(|| (!candidate.spec_match).cmp(&(!cur.spec_match)))
+                    // 4. Smallest |sidecar.duration - expected_duration_s|
                     .then_with(|| candidate.duration_diff_s.total_cmp(&cur.duration_diff_s))
-                    // 3. Smallest |anchor_delta_ms|
+                    // 5. Smallest |anchor_delta_ms|
                     .then_with(|| {
                         candidate
                             .anchor_delta_ms
                             .abs()
                             .cmp(&cur.anchor_delta_ms.abs())
                     })
-                    // 4. Lexicographically smallest .mp4 path
+                    // 6. Lexicographically smallest .mp4 path
                     .then_with(|| candidate.path_key.cmp(&cur.path_key))
                     .is_lt()
             }
@@ -1004,6 +1483,8 @@ fn compute_sync_alignment(
         Some(median)
     };
 
+    let is_native_frame0_qpc = replay.source == ReplaySource::NemPvPCoach
+        && replay.anchor_method.as_deref() == Some(NATIVE_ANCHOR_FRAME0_QPC);
     let warning =
         if container_duration_ms.is_some_and(|c| c.saturating_add(3_000) < sidecar_duration_ms) {
             Some(SyncWarning::RecordingTruncated)
@@ -1011,7 +1492,7 @@ fn compute_sync_alignment(
             || death_anchor_delta_ms.is_some_and(|d| d.unsigned_abs() > 5_000)
         {
             Some(SyncWarning::TimelineSkewDetected)
-        } else if duration_delta_ms.is_some_and(|d| d > 1_000) {
+        } else if !is_native_frame0_qpc && duration_delta_ms.is_some_and(|d| d > 1_000) {
             Some(SyncWarning::KeyframePreRollLikely)
         } else {
             None

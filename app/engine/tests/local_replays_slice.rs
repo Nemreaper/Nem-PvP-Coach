@@ -2,14 +2,18 @@ use engine::{
     Bracket, Death, Match, Round, Spec,
     local_replays::{
         LocalReplay, MAX_SIDECAR_BYTES, MISTAKE_LOOP_POST_ROLL_SECS, MistakeTimeKind,
-        MomentVideoStatus, OutsideReason, ReplayCategory, ReplayDeathMarker, ReplayIndex,
-        ReplayTimelineSegment, RoundReplayCoverage, SyncWarning, forward_seek_ms,
-        inverse_map_video_ms, match_replay_for_match, probe_mp4_duration_ms, resolve_moment_video,
-        round_coverage, scan_dir,
+        MomentVideoStatus, NATIVE_ANCHOR_FRAME0_QPC, NATIVE_SIDECAR_SCHEMA_VERSION,
+        NATIVE_SIDECAR_SOURCE, NativeSidecar, NativeSidecarDeath, NativeSidecarPlayer,
+        NativeSidecarShuffleSegment, NativeSidecarVideo, OutsideReason, ReplayCategory,
+        ReplayDeathMarker, ReplayIndex, ReplaySource, ReplayTimelineSegment, RoundReplayCoverage,
+        SyncWarning, forward_seek_ms, inverse_map_video_ms, match_replay_for_match,
+        probe_mp4_duration_ms, prune_native_recordings, resolve_moment_video, round_coverage,
+        scan_dir, scan_dirs, set_native_sidecar_pinned, write_native_sidecar,
     },
 };
 use std::{
-    fs,
+    collections::BTreeSet,
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -230,8 +234,11 @@ fn gv2_single_round_3v3_and_signed_negative_round_base() {
         video_path: PathBuf::from("late.mp4"),
         sidecar_path: PathBuf::from("late.json"),
         stem_key: "late".into(),
+        source: ReplaySource::WarcraftRecorder,
         category: ReplayCategory::Arena3v3,
         start_ms: 1_797_290_002_000,
+        match_start_ms: None,
+        anchor_method: None,
         duration_s: 123.0,
         container_duration_ms: None,
         overrun_s: Some(3.0),
@@ -240,6 +247,8 @@ fn gv2_single_round_3v3_and_signed_negative_round_base() {
         player_spec_id: None,
         solo_shuffle_timeline: Vec::new(),
         deaths: Vec::new(),
+        pinned: false,
+        file_size_bytes: 0,
     };
     let early_round = make_round(
         "12/14/2026 15:13:20.000-8",
@@ -594,8 +603,11 @@ fn korean_categories_and_deterministic_tie_breaks() {
         video_path: PathBuf::from("b.mp4"),
         sidecar_path: PathBuf::from("b.json"),
         stem_key: "b".into(),
+        source: ReplaySource::WarcraftRecorder,
         category: ReplayCategory::Arena3v3,
         start_ms: 1_797_290_000_000,
+        match_start_ms: None,
+        anchor_method: None,
         duration_s: 120.0,
         container_duration_ms: None,
         overrun_s: Some(3.0),
@@ -604,6 +616,8 @@ fn korean_categories_and_deterministic_tie_breaks() {
         player_spec_id: Some(999),
         solo_shuffle_timeline: Vec::<ReplayTimelineSegment>::new(),
         deaths: Vec::new(),
+        pinned: false,
+        file_size_bytes: 0,
     };
     let r = make_round(
         "12/14/2026 15:13:20.000-8",
@@ -965,8 +979,11 @@ fn gv8_directional_round_coverage_removes_tail_slack_and_preserves_head_overlap(
         video_path: PathBuf::from("shuffle.mp4"),
         sidecar_path: PathBuf::from("shuffle.json"),
         stem_key: "shuffle".into(),
+        source: ReplaySource::WarcraftRecorder,
         category: ReplayCategory::SoloShuffle,
         start_ms: 1_797_293_985_000, // 12/14/2026 16:19:45.000-8
+        match_start_ms: None,
+        anchor_method: None,
         duration_s: 100.0,
         container_duration_ms: None,
         overrun_s: Some(3.0),
@@ -975,6 +992,8 @@ fn gv8_directional_round_coverage_removes_tail_slack_and_preserves_head_overlap(
         player_spec_id: Some(256),
         solo_shuffle_timeline: Vec::new(),
         deaths: Vec::<ReplayDeathMarker>::new(),
+        pinned: false,
+        file_size_bytes: 0,
     };
 
     // Round starting 10_000 ms AFTER effective_duration_ms (100_000 ms) -> AfterRecording
@@ -1055,8 +1074,11 @@ fn gv9_moment_video_ref_exact_time_actual_lead_in_death_window_and_span_anchors(
         video_path: PathBuf::from("mugambala.mp4"),
         sidecar_path: PathBuf::from("mugambala.json"),
         stem_key: "mugambala".into(),
+        source: ReplaySource::WarcraftRecorder,
         category: ReplayCategory::SoloShuffle,
         start_ms: 1_797_293_985_000,
+        match_start_ms: None,
+        anchor_method: None,
         duration_s: 830.0,
         container_duration_ms: None,
         overrun_s: Some(3.0),
@@ -1065,6 +1087,8 @@ fn gv9_moment_video_ref_exact_time_actual_lead_in_death_window_and_span_anchors(
         player_spec_id: Some(256),
         solo_shuffle_timeline: Vec::new(),
         deaths: Vec::new(),
+        pinned: false,
+        file_size_bytes: 0,
     };
 
     assert_eq!(MISTAKE_LOOP_POST_ROLL_SECS, 4);
@@ -1465,4 +1489,503 @@ fn gv10_fractional_utc_offset_round_links_to_sidecar() {
         matched.round_coverage[0],
         RoundReplayCoverage::Covered { round_base_ms: 450 }
     );
+}
+
+#[test]
+fn gv13_native_sidecar_v1_round_trip_prep_link_and_preroll_suppression() {
+    let dir = TempDirGuard(temp_dir("gv13_native_sidecar"));
+    // 1_798_000_000_000 ms UTC = 2026-12-23 04:26:40.000 UTC = 12/22/2026 20:26:40.000-8
+    // +65_000 ms = 1_798_000_065_000 ms UTC = 12/22/2026 20:27:45.000-8
+    // +65_100 ms = 1_798_000_065_100 ms UTC = 12/22/2026 20:27:45.100-8
+    let sidecar = NativeSidecar {
+        category: ReplayCategory::Arena3v3.as_wire_str().to_string(),
+        flavour: "Retail".to_string(),
+        zone_id: Some(1505),
+        zone_name: Some("Nagrand Arena".to_string()),
+        start: 1_798_000_000_000,
+        duration: 185.0,
+        overrun: 3.0,
+        player: Some(NativeSidecarPlayer { spec_id: 256 }),
+        solo_shuffle_timeline: vec![NativeSidecarShuffleSegment {
+            round: 1,
+            timestamp: 65.0,
+            result: Some(true),
+            duration: Some(117.0),
+        }],
+        deaths: vec![NativeSidecarDeath {
+            timestamp: 120.5,
+            spec_id: Some(256),
+            friendly: Some(true),
+        }],
+        source: NATIVE_SIDECAR_SOURCE.to_string(),
+        schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+        frame0_utc_ms: 1_798_000_000_000,
+        match_start_utc_ms: Some(1_798_000_065_000),
+        first_round_offset_s: Some(65.0),
+        anchor_method: NATIVE_ANCHOR_FRAME0_QPC.to_string(),
+        video: NativeSidecarVideo {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "h264".to_string(),
+            encoder: "hardware".to_string(),
+            audio: "game".to_string(),
+        },
+        pinned: false,
+        truncated_by_safety_cap: false,
+    };
+
+    // Container duration is +2_500 ms longer than sidecar duration (187_500 ms vs 185_000 ms).
+    let mut mp4_bytes = minimal_ftyp();
+    mp4_bytes.extend_from_slice(&mp4_box(
+        b"moov",
+        &mp4_box(b"mvhd", &mvhd_v0_payload(1_000, 187_500)),
+    ));
+    let mp4_path = dir.0.join("2026-12-22_20-26-40_3v3.mp4");
+    let json_path = dir.0.join("2026-12-22_20-26-40_3v3.json");
+    fs::write(&mp4_path, &mp4_bytes).unwrap();
+    write_native_sidecar(&json_path, &sidecar).expect("write_native_sidecar must succeed");
+
+    // Also add a sidecar without "source" and one with unknown "source" -> both must be WarcraftRecorder.
+    write_pair(
+        &dir.0,
+        "wr_no_source",
+        r#"{"category":"3v3","zoneID":1505,"start":1798000500000,"duration":120.0,"pinned":true}"#,
+    );
+    write_pair(
+        &dir.0,
+        "wr_unknown_source",
+        r#"{"source":"other-recorder","category":"3v3","zoneID":1505,"start":1798000900000,"duration":120.0,"pinned":true}"#,
+    );
+
+    let index = scan_dir(&dir.0).expect("scan gv13");
+    assert_eq!(index.diagnostics.indexed, 3);
+
+    let native = index
+        .replays
+        .iter()
+        .find(|r| r.stem_key == "2026-12-22_20-26-40_3v3")
+        .expect("native replay indexed");
+    assert_eq!(native.source, ReplaySource::NemPvPCoach);
+    assert_eq!(native.start_ms, 1_798_000_000_000);
+    assert_eq!(native.match_start_ms, Some(1_798_000_065_000));
+    assert_eq!(
+        native.anchor_method.as_deref(),
+        Some(NATIVE_ANCHOR_FRAME0_QPC)
+    );
+    assert!(!native.pinned);
+    assert_eq!(native.solo_shuffle_timeline.len(), 1);
+    assert_eq!(native.solo_shuffle_timeline[0].round, 1);
+    assert_eq!(native.solo_shuffle_timeline[0].timestamp_s, 65.0);
+    assert_eq!(native.deaths.len(), 1);
+    assert_eq!(native.deaths[0].timestamp_s, 120.5);
+    assert_eq!(native.deaths[0].spec_id, Some(256));
+    assert_eq!(native.deaths[0].friendly, Some(true));
+    assert_eq!(native.container_duration_ms, Some(187_500));
+    let expected_size =
+        fs::metadata(&mp4_path).unwrap().len() + fs::metadata(&json_path).unwrap().len();
+    assert_eq!(native.file_size_bytes, expected_size);
+
+    for wr_stem in ["wr_no_source", "wr_unknown_source"] {
+        let wr = index
+            .replays
+            .iter()
+            .find(|r| r.stem_key == wr_stem)
+            .expect("wr replay indexed");
+        assert_eq!(wr.source, ReplaySource::WarcraftRecorder);
+        assert!(
+            !wr.pinned,
+            "non-native sidecars must never be treated as pinned"
+        );
+    }
+
+    // Match round starts at 1_798_000_065_100 (+100 ms from matchStartUtcMs, +65_100 ms from frame0).
+    let r = make_round(
+        "12/22/2026 20:27:45.100-8",
+        Bracket::Arena3v3,
+        1505,
+        117_000,
+        256,
+    );
+    let m = make_match(Bracket::Arena3v3, vec![r], 117_000, 256);
+    let matched = match_replay_for_match(&index, &m).expect("native prep-room recording links");
+    assert_eq!(matched.replay.source, ReplaySource::NemPvPCoach);
+    assert_eq!(matched.anchor_delta_ms, 100);
+    assert_eq!(
+        matched.round_coverage[0],
+        RoundReplayCoverage::Covered {
+            round_base_ms: 65_100
+        }
+    );
+    // Pre-roll warning is suppressed for frame0_qpc native recordings even with +2_500 ms container delta.
+    assert_eq!(matched.alignment.duration_delta_ms, Some(2_500));
+    assert_eq!(matched.alignment.warning, None);
+
+    // Truncated native container still raises RecordingTruncated!
+    let mut trunc_mp4 = minimal_ftyp();
+    trunc_mp4.extend_from_slice(&mp4_box(
+        b"moov",
+        &mp4_box(b"mvhd", &mvhd_v0_payload(1_000, 100_000)),
+    ));
+    fs::write(&mp4_path, &trunc_mp4).unwrap();
+    let idx_trunc = scan_dir(&dir.0).expect("scan trunc native");
+    let matched_trunc = match_replay_for_match(&idx_trunc, &m).expect("links trunc native");
+    assert_eq!(
+        matched_trunc.alignment.warning,
+        Some(SyncWarning::RecordingTruncated)
+    );
+}
+
+#[test]
+fn gv14_dual_root_error_isolation_dedup_and_candidate_ranking() {
+    let wr_dir = TempDirGuard(temp_dir("gv14_wr"));
+    let native_dir = TempDirGuard(temp_dir("gv14_native"));
+    let missing_dir =
+        std::env::temp_dir().join(format!("nem_pvp_coach_missing_dir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&missing_dir);
+
+    // Populate WR dir with a 3v3 replay.
+    write_pair(
+        &wr_dir.0,
+        "2026-12-14_15-13-20_-_3v3",
+        r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":120.0,"player":{"_specID":256}}"#,
+    );
+
+    // 1. Missing native_dir (NotFound) -> native_error == None, WR replays intact.
+    let res_missing = scan_dirs(Some(&missing_dir), Some(&wr_dir.0));
+    assert_eq!(res_missing.native_error, None);
+    assert_eq!(res_missing.wr_error, None);
+    assert_eq!(res_missing.index.replays.len(), 1);
+    assert_eq!(
+        res_missing.index.replays[0].source,
+        ReplaySource::WarcraftRecorder
+    );
+
+    // 2. Non-NotFound error on native_dir (path points to a regular file, not a directory)
+    //    -> native_error == Some(...), wr_error == None, WR replays STILL intact.
+    let not_a_dir = native_dir.0.join("not_a_dir.txt");
+    fs::write(&not_a_dir, b"file").unwrap();
+    let res_err = scan_dirs(Some(&not_a_dir), Some(&wr_dir.0));
+    assert!(res_err.native_error.is_some());
+    assert_eq!(res_err.wr_error, None);
+    assert_eq!(res_err.index.replays.len(), 1);
+    assert_eq!(
+        res_err.index.replays[0].source,
+        ReplaySource::WarcraftRecorder
+    );
+
+    // 3. Overlapping native_dir == wr_dir returns each file ONCE preserving true file-level provenance.
+    let native_sidecar = NativeSidecar {
+        category: "3v3".into(),
+        flavour: "Retail".into(),
+        zone_id: Some(1505),
+        zone_name: Some("Nagrand Arena".into()),
+        start: 1_797_290_000_000,
+        duration: 135.0, // worse duration diff than WR's 120.0
+        overrun: 3.0,
+        player: Some(NativeSidecarPlayer { spec_id: 999 }), // mismatched spec vs WR's 256
+        solo_shuffle_timeline: Vec::new(),
+        deaths: Vec::new(),
+        source: NATIVE_SIDECAR_SOURCE.into(),
+        schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+        frame0_utc_ms: 1_797_290_000_000,
+        match_start_utc_ms: Some(1_797_290_000_000),
+        first_round_offset_s: Some(0.0),
+        anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+        video: NativeSidecarVideo {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "h264".into(),
+            encoder: "hardware".into(),
+            audio: "game".into(),
+        },
+        pinned: false,
+        truncated_by_safety_cap: false,
+    };
+    fs::write(wr_dir.0.join("z_native_3v3.mp4"), b"native-mp4").unwrap();
+    write_native_sidecar(&wr_dir.0.join("z_native_3v3.json"), &native_sidecar).unwrap();
+
+    let res_overlap = scan_dirs(Some(&wr_dir.0), Some(&wr_dir.0));
+    assert_eq!(res_overlap.native_error, None);
+    assert_eq!(res_overlap.wr_error, None);
+    assert_eq!(res_overlap.index.replays.len(), 2);
+    assert_eq!(res_overlap.index.diagnostics.indexed, 2);
+    let wr_entry = res_overlap
+        .index
+        .replays
+        .iter()
+        .find(|r| r.stem_key == "2026-12-14_15-13-20_-_3v3")
+        .unwrap();
+    assert_eq!(wr_entry.source, ReplaySource::WarcraftRecorder);
+    let nat_entry = res_overlap
+        .index
+        .replays
+        .iter()
+        .find(|r| r.stem_key == "z_native_3v3")
+        .unwrap();
+    assert_eq!(nat_entry.source, ReplaySource::NemPvPCoach);
+
+    // 4. Ranking: equal covered rounds -> NemPvPCoach beats WarcraftRecorder even ahead of spec_match & duration_diff_s.
+    let r = make_round(
+        "12/14/2026 15:13:20.000-8",
+        Bracket::Arena3v3,
+        1505,
+        120_000,
+        256,
+    );
+    let m = make_match(Bracket::Arena3v3, vec![r], 120_000, 256);
+    let matched = match_replay_for_match(&res_overlap.index, &m).expect("match overlapping");
+    assert_eq!(matched.replay.source, ReplaySource::NemPvPCoach);
+    assert_eq!(matched.replay.stem_key, "z_native_3v3");
+
+    // 5. Ranking #1: Higher covered-round count beats partial Solo Shuffle capture even if partial is NemPvPCoach!
+    let full_wr = LocalReplay {
+        video_path: PathBuf::from("full_wr.mp4"),
+        sidecar_path: PathBuf::from("full_wr.json"),
+        stem_key: "full_wr".into(),
+        source: ReplaySource::WarcraftRecorder,
+        category: ReplayCategory::SoloShuffle,
+        start_ms: 1_797_293_985_000,
+        match_start_ms: None,
+        anchor_method: None,
+        duration_s: 830.0,
+        container_duration_ms: None,
+        overrun_s: Some(3.0),
+        zone_id: Some(1911),
+        zone_name: Some("Mugambala".into()),
+        player_spec_id: Some(256),
+        solo_shuffle_timeline: Vec::new(),
+        deaths: Vec::new(),
+        pinned: false,
+        file_size_bytes: 100,
+    };
+    let partial_native = LocalReplay {
+        video_path: PathBuf::from("partial_native.mp4"),
+        sidecar_path: PathBuf::from("partial_native.json"),
+        stem_key: "partial_native".into(),
+        source: ReplaySource::NemPvPCoach,
+        category: ReplayCategory::SoloShuffle,
+        start_ms: 1_797_293_985_000,
+        match_start_ms: Some(1_797_293_985_676),
+        anchor_method: Some(NATIVE_ANCHOR_FRAME0_QPC.into()),
+        duration_s: 200.0, // only covers R1-R2 out of 6 rounds
+        container_duration_ms: Some(200_000),
+        overrun_s: Some(3.0),
+        zone_id: Some(1911),
+        zone_name: Some("Mugambala".into()),
+        player_spec_id: Some(256),
+        solo_shuffle_timeline: Vec::new(),
+        deaths: Vec::new(),
+        pinned: false,
+        file_size_bytes: 100,
+    };
+    let shuffle_m = make_match(Bracket::Shuffle, mugambala_6_rounds(), 593_000, 256);
+    let shuffle_idx = ReplayIndex {
+        replays: vec![partial_native, full_wr],
+        ..Default::default()
+    };
+    let matched_sh = match_replay_for_match(&shuffle_idx, &shuffle_m).expect("match shuffle");
+    assert_eq!(matched_sh.replay.stem_key, "full_wr");
+}
+
+#[test]
+fn gv15_source_scoped_fifo_pruner_pin_protection_and_error_continuation() {
+    let dir = TempDirGuard(temp_dir("gv15_pruner"));
+
+    // Helper that creates a native pair whose total byte size (mp4 + json) equals `total_bytes`.
+    let make_native = |stem: &str, start_ms: i64, total_bytes: usize, pinned: bool| -> PathBuf {
+        let sidecar = NativeSidecar {
+            category: "3v3".into(),
+            flavour: "Retail".into(),
+            zone_id: Some(1505),
+            zone_name: Some("Nagrand Arena".into()),
+            start: start_ms,
+            duration: 120.0,
+            overrun: 3.0,
+            player: Some(NativeSidecarPlayer { spec_id: 256 }),
+            solo_shuffle_timeline: Vec::new(),
+            deaths: Vec::new(),
+            source: NATIVE_SIDECAR_SOURCE.into(),
+            schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+            frame0_utc_ms: start_ms,
+            match_start_utc_ms: Some(start_ms),
+            first_round_offset_s: Some(0.0),
+            anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+            video: NativeSidecarVideo {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: "h264".into(),
+                encoder: "hardware".into(),
+                audio: "game".into(),
+            },
+            pinned,
+            truncated_by_safety_cap: false,
+        };
+        let json_path = dir.0.join(format!("{stem}.json"));
+        let mp4_path = dir.0.join(format!("{stem}.mp4"));
+        write_native_sidecar(&json_path, &sidecar).unwrap();
+        let json_len = fs::metadata(&json_path).unwrap().len() as usize;
+        assert!(
+            total_bytes > json_len,
+            "total_bytes {total_bytes} must exceed json_len {json_len}"
+        );
+        fs::write(&mp4_path, vec![0xAA; total_bytes - json_len]).unwrap();
+        mp4_path
+    };
+
+    // 3 native unpinned (1_000 B, 2_000 B, 3_000 B oldest first)
+    let u1 = make_native("01_oldest_unpinned", 1_798_000_001_000, 1_000, false);
+    let u2 = make_native("02_mid_unpinned", 1_798_000_002_000, 2_000, false);
+    let u3 = make_native("03_new_unpinned", 1_798_000_003_000, 3_000, false);
+    // 1 native sidecar-pinned (4_000 B)
+    let p_sidecar = make_native("04_sidecar_pinned", 1_798_000_000_100, 4_000, true);
+    // 1 native extra_pinned_stems-pinned (5_000 B)
+    let p_extra = make_native("05_extra_pinned", 1_798_000_000_200, 5_000, false);
+    // 1 native active-playback mpv (6_000 B, oldest timestamp to verify skip)
+    let active_mp4 = make_native("06_active_mpv", 1_798_000_000_050, 6_000, false);
+    // 1 orphan .mp4 lacking native sidecar (2_500 B)
+    let orphan_mp4 = dir.0.join("07_orphan_video.mp4");
+    fs::write(&orphan_mp4, vec![0xBB; 2_500]).unwrap();
+    // 1 WarcraftRecorder pair (7_000 B)
+    let wr_mp4 = dir.0.join("08_warcraft_recorder.mp4");
+    let wr_json = dir.0.join("08_warcraft_recorder.json");
+    fs::write(&wr_mp4, vec![0xCC; 6_800]).unwrap();
+    fs::write(
+        &wr_json,
+        r#"{"category":"3v3","zoneID":1505,"start":1798000000001,"duration":120.0}"#,
+    )
+    .unwrap();
+
+    // Verify set_native_sidecar_pinned rejects WR sidecar with PermissionDenied without modifying disk.
+    let wr_before = fs::read_to_string(&wr_json).unwrap();
+    let err = set_native_sidecar_pinned(&wr_json, true).expect_err("WR sidecar must reject pin");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(fs::read_to_string(&wr_json).unwrap(), wr_before);
+
+    // Verify set_native_sidecar_pinned works atomically on a native sidecar (toggle true then back to false).
+    let u3_json = dir.0.join("03_new_unpinned.json");
+    assert!(set_native_sidecar_pinned(&u3_json, true).unwrap());
+    let idx_pinned = scan_dir(&dir.0).unwrap();
+    assert!(
+        idx_pinned
+            .replays
+            .iter()
+            .find(|r| r.stem_key == "03_new_unpinned")
+            .unwrap()
+            .pinned
+    );
+    assert!(!set_native_sidecar_pinned(&u3_json, false).unwrap());
+
+    // Total native bytes = 1_000 + 2_000 + 3_000 + 4_000 + 5_000 + 6_000 = 21_000 B.
+    // Pinned = 9_000 B; active = 6_000 B; protected = 15_000 B.
+    // Cap = 18_500 B -> must skip 06_active_mpv (oldest unpinned but active!), delete 01_oldest_unpinned (1_000) and 02_mid_unpinned (2_000) -> remaining = 18_000 <= 18_500!
+    let mut extra_pins = BTreeSet::new();
+    extra_pins.insert("05_extra_pinned".to_string());
+
+    let out = prune_native_recordings(&dir.0, 18_500, &extra_pins, Some(&active_mp4))
+        .expect("prune succeeds");
+    assert_eq!(out.bytes_before, 21_000);
+    assert_eq!(out.bytes_after, 18_000);
+    assert_eq!(out.pinned_bytes, 9_000);
+    assert_eq!(out.unpinned_bytes, 9_000); // u3 (3_000) + active (6_000)
+    assert_eq!(out.deleted_count, 2);
+    assert_eq!(out.deleted_bytes, 3_000);
+    assert!(out.skipped_active);
+    assert_eq!(out.delete_errors, 0);
+    assert!(!out.cap_exceeded_by_pinned);
+
+    assert!(!u1.exists() && !dir.0.join("01_oldest_unpinned.json").exists());
+    assert!(!u2.exists() && !dir.0.join("02_mid_unpinned.json").exists());
+    assert!(u3.exists());
+    assert!(p_sidecar.exists());
+    assert!(p_extra.exists());
+    assert!(active_mp4.exists());
+    assert!(orphan_mp4.exists());
+    assert!(wr_mp4.exists() && wr_json.exists());
+
+    // When protected (pinned + active = 15_000) exceeds cap (10_000): deletes u3 (3_000),
+    // leaves all protected files intact, and reports cap_exceeded_by_pinned = true.
+    let out2 = prune_native_recordings(&dir.0, 10_000, &extra_pins, Some(&active_mp4))
+        .expect("prune under protected cap");
+    assert_eq!(out2.deleted_count, 1);
+    assert_eq!(out2.bytes_after, 15_000);
+    assert!(out2.cap_exceeded_by_pinned);
+    assert!(p_sidecar.exists() && p_extra.exists() && active_mp4.exists());
+    assert!(orphan_mp4.exists() && wr_mp4.exists());
+
+    // Error continuation test (on Windows: lock oldest unpinned mp4 with share_mode(0);
+    // verify pruner records delete_errors >= 1, leaves locked sidecar intact, and continues to delete next unpinned pair).
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock_dir = TempDirGuard(temp_dir("gv15_lock"));
+        let mk = |stem: &str, start_ms: i64| -> PathBuf {
+            let sidecar = NativeSidecar {
+                category: "3v3".into(),
+                flavour: "Retail".into(),
+                zone_id: Some(1505),
+                zone_name: None,
+                start: start_ms,
+                duration: 60.0,
+                overrun: 3.0,
+                player: None,
+                solo_shuffle_timeline: Vec::new(),
+                deaths: Vec::new(),
+                source: NATIVE_SIDECAR_SOURCE.into(),
+                schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+                frame0_utc_ms: start_ms,
+                match_start_utc_ms: Some(start_ms),
+                first_round_offset_s: Some(0.0),
+                anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+                video: NativeSidecarVideo {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    codec: "h264".into(),
+                    encoder: "hardware".into(),
+                    audio: "game".into(),
+                },
+                pinned: false,
+                truncated_by_safety_cap: false,
+            };
+            let json_path = lock_dir.0.join(format!("{stem}.json"));
+            let mp4_path = lock_dir.0.join(format!("{stem}.mp4"));
+            write_native_sidecar(&json_path, &sidecar).unwrap();
+            fs::write(&mp4_path, vec![0xDD; 2_000]).unwrap();
+            mp4_path
+        };
+        let locked_mp4 = mk("01_locked", 1_798_000_001_000);
+        let next_mp4 = mk("02_deletable", 1_798_000_002_000);
+        let _guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_mp4)
+            .expect("lock mp4 with share_mode(0)");
+
+        let res = prune_native_recordings(&lock_dir.0, 2_500, &BTreeSet::new(), None)
+            .expect("pruner continues past per-file error");
+        assert_eq!(res.delete_errors, 1);
+        assert_eq!(res.deleted_count, 1);
+        assert!(locked_mp4.exists());
+        assert!(
+            lock_dir.0.join("01_locked.json").exists(),
+            "sidecar must NOT be deleted when .mp4 delete failed"
+        );
+        assert!(!next_mp4.exists());
+        assert!(!lock_dir.0.join("02_deletable.json").exists());
+    }
+
+    // C2: Non-existent directory returns Ok(zero usage) cleanly.
+    let missing = std::env::temp_dir().join(format!(
+        "nem_pvp_coach_prune_missing_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&missing);
+    let empty = prune_native_recordings(&missing, 50_000, &BTreeSet::new(), None)
+        .expect("NotFound treated as zero usage");
+    assert_eq!(empty.bytes_before, 0);
+    assert_eq!(empty.bytes_after, 0);
+    assert_eq!(empty.deleted_count, 0);
 }

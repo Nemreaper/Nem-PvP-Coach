@@ -3,7 +3,9 @@ use crate::{
     app::{App, Folder, SettingsTab},
     draw::*,
     logger_addon::AddonStatus,
-    paths::{self, ReplayPlayerKind, ReplaySpeed},
+    mpv_installer::{self, MpvInstallCapability, MpvInstallStatus},
+    paths::{self, RecordingAudioMode, RecordingPreset, ReplayPlayerKind, ReplaySpeed},
+    recorder::{CaptureCapability, RecorderStatus},
     replay_bridge,
     theme::*,
     updater::{self, UpdateStatus},
@@ -668,10 +670,162 @@ fn format_offset_secs(ms: i32) -> String {
     }
 }
 
+fn format_gb(bytes: u64) -> String {
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if bytes > 0 && gb < 0.1 {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.1} MB")
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+fn encoder_badge_pill(ui: &mut Ui, status: &RecorderStatus, cap: Option<&CaptureCapability>) {
+    let cap_style = |c: &CaptureCapability| match c {
+        CaptureCapability::Hardware { .. } => (c.badge_label(), WIN, WIN, WIN_BG, WIN_BORDER),
+        CaptureCapability::SoftwareFallback { .. } => {
+            (c.badge_label(), GOLD, GOLD, NEUTRAL_BG, BORDER_HI)
+        }
+        CaptureCapability::UnsupportedPlatform(_) => {
+            (c.badge_label(), MUTED, INK2, NEUTRAL_BG, BORDER)
+        }
+    };
+    let (label, dot, fg, bg, border) = match status {
+        RecorderStatus::Recording { encoder, .. } => {
+            if encoder == "software" {
+                ("Software fallback", GOLD, GOLD, NEUTRAL_BG, BORDER_HI)
+            } else {
+                ("Hardware H.264", WIN, WIN, WIN_BG, WIN_BORDER)
+            }
+        }
+        RecorderStatus::Idle { capability } => cap_style(capability),
+        _ => match cap {
+            Some(c) => cap_style(c),
+            None => {
+                if cfg!(windows) {
+                    ("Hardware H.264", WIN, WIN, WIN_BG, WIN_BORDER)
+                } else {
+                    ("Windows only on macOS", MUTED, INK2, NEUTRAL_BG, BORDER)
+                }
+            }
+        },
+    };
+    let g = ui.painter().layout_no_wrap(label.into(), semi(11.5), fg);
+    let pill_w = 10.0 + 7.0 + 6.0 + g.size().x + 10.0;
+    let pill_h = (g.size().y + 6.0).max(20.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, bg);
+    p.rect_stroke(rect, 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    p.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.2, dot);
+    p.galley(
+        pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+}
+
+fn compact_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui);
+        });
+}
+
+fn compact_mode_tile(ui: &mut Ui, label: &str, on: &mut bool, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let (fill, border, fg) = if *on {
+        (
+            SURFACE2,
+            if resp.hovered() { ORANGE } else { BORDER_HI },
+            INK,
+        )
+    } else {
+        (WELL, if resp.hovered() { BORDER_HI } else { BORDER }, MUTED)
+    };
+    p.rect_filled(rect, 5.0, fill);
+    p.rect_stroke(rect, 5.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    let box_rect =
+        egui::Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(13.0, 13.0));
+    if *on {
+        p.rect_filled(box_rect, 3.0, ORANGE);
+        p.line_segment(
+            [
+                pos2(box_rect.left() + 2.5, box_rect.center().y),
+                pos2(box_rect.center().x - 1.0, box_rect.bottom() - 3.0),
+            ],
+            Stroke::new(1.8, BG),
+        );
+        p.line_segment(
+            [
+                pos2(box_rect.center().x - 1.0, box_rect.bottom() - 3.0),
+                pos2(box_rect.right() - 2.0, box_rect.top() + 3.0),
+            ],
+            Stroke::new(1.8, BG),
+        );
+    } else {
+        p.rect_filled(box_rect, 3.0, BG);
+        p.rect_stroke(
+            box_rect,
+            3.0,
+            Stroke::new(1.0, BORDER_HI),
+            StrokeKind::Inside,
+        );
+    }
+    text_fit(
+        p,
+        pos2(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        semi(12.5),
+        fg,
+        (rect.width() - 34.0).max(20.0),
+    );
+    if resp.clicked() {
+        *on = !*on;
+        true
+    } else {
+        false
+    }
+}
+
 fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
     let resolved = app.replays.cached_backend().cloned();
     let diag = app.replays.diagnostics().clone();
-    let scan_err = app.replays.last_error().map(ToOwned::to_owned);
+    let wr_err = app.replays.wr_error().map(ToOwned::to_owned);
+    let native_err = app.replays.native_error().map(ToOwned::to_owned);
+    let rec_status = app.recorder_status().clone();
+    let rec_cap = app.recorder.capability().cloned();
+    let storage = app.recording_storage_stats().clone();
+    let mpv_status = app.mpv_installer_status().clone();
+    let mpv_cap = mpv_installer::mpv_install_capability();
+
+    // Pending actions collected during card layout and dispatched cleanly below.
+    let mut next_rec_enabled = app.recording_enabled;
+    let mut toggle_card1_expand = false;
+    let mut choose_rec_dir = false;
+    let mut open_rec_dir = false;
+    let mut next_preset = app.recording_preset;
+    let mut next_audio = app.recording_audio_mode;
+    let mut next_max_dur = app.recording_max_duration_mins;
+    let mut next_cap_gb = app.recording_storage_cap_gb;
+    let mut next_rec_modes = app.recording_modes;
+    let mut prune_now_clicked = false;
+    let mut cap_draft = app.recording_cap_custom_draft.clone();
+    let mut cap_draft_committed = false;
+
+    let mut start_mpv_install = false;
+    let mut cancel_mpv_install = false;
+    let mut retry_mpv_install = false;
+    let mut uninstall_mpv = false;
 
     let mut browse_clicked = false;
     let mut autodetect_clicked = false;
@@ -689,25 +843,453 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
     let mut custom_exe_lost_focus = false;
     let mut custom_args_changed = false;
 
-    card(ui, |ui| {
+    // ---------------------------------------------------------------- Card 1: Built-In Recording
+    // Compact single-band summary when recording_enabled == false && !expanded so Card 3's
+    // WarcraftRecorder assertions all paint inside 900 px height on frame 1 (G7, C5).
+    let card1_expanded = app.recording_enabled || app.recording_card_expanded;
+    compact_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Local Replays (WarcraftRecorder)")
-                    .font(display(16.0))
+                RichText::new("Built-In Recording")
+                    .font(display(15.5))
+                    .color(INK),
+            );
+            ui.add_space(6.0);
+            encoder_badge_pill(ui, &rec_status, rec_cap.as_ref());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let toggle_label = if next_rec_enabled {
+                    "Recording: On"
+                } else {
+                    "Enable recording"
+                };
+                if primary_button(ui, toggle_label, !next_rec_enabled && cfg!(windows)) {
+                    next_rec_enabled = !next_rec_enabled;
+                }
+                if !app.recording_enabled {
+                    let exp_label = if card1_expanded {
+                        "Hide ▴"
+                    } else {
+                        "Configure ▾"
+                    };
+                    if chip(ui, exp_label, card1_expanded) {
+                        toggle_card1_expand = true;
+                    }
+                }
+            });
+        });
+
+        if !card1_expanded {
+            let summary = if cfg!(windows) {
+                format!(
+                    "Off · Auto-record Arena & Solo Shuffle locally ({} · {} GB cap · {} · 0 ms sync).",
+                    app.recording_preset.label(),
+                    app.recording_storage_cap_gb,
+                    app.recording_audio_mode.label()
+                )
+            } else {
+                "Windows only on macOS · macOS ScreenCaptureKit support is planned; WarcraftRecorder import works below."
+                    .to_string()
+            };
+            wrapped(ui, &summary, body(12.0), INK2);
+        } else {
+            if let CaptureCapability::UnsupportedPlatform(msg) = rec_cap
+                .as_ref()
+                .or(match &rec_status {
+                    RecorderStatus::Idle { capability } => Some(capability),
+                    _ => None,
+                })
+                .unwrap_or(&CaptureCapability::Hardware {
+                    adapter: String::new(),
+                })
+            {
+                wrapped(ui, msg, body(12.0), GOLD);
+            }
+
+            let rec_dir_display = match &app.recording_dir {
+                Some(p) if app.recording_dir_cli_override => {
+                    format!("{} (CLI --recording-dir override)", p.display())
+                }
+                Some(p) => p.display().to_string(),
+                None => "Default (<OS Videos>\\Nem PvP Coach on first recording)".into(),
+            };
+            path_box(ui, &rec_dir_display);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if chip(ui, "Choose folder…", false) {
+                    choose_rec_dir = true;
+                }
+                if app.recording_dir.is_some() && chip(ui, "Open folder", false) {
+                    open_rec_dir = true;
+                }
+                if let Some(err) = &native_err {
+                    ui.label(
+                        RichText::new(format!("Folder error: {err}"))
+                            .font(body(11.5))
+                            .color(LOSS_TXT),
+                    );
+                }
+            });
+
+            // Presets + Audio mode row.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Quality").font(semi(12.5)).color(INK2));
+                for p in RecordingPreset::ALL {
+                    if chip(ui, p.label(), next_preset == p) {
+                        next_preset = p;
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("Audio").font(semi(12.5)).color(INK2));
+                for m in RecordingAudioMode::ALL {
+                    if chip(ui, m.label(), next_audio == m) {
+                        next_audio = m;
+                    }
+                }
+            });
+
+            // Safety max duration + Arena modes (Battlegrounds excluded per ADR-0002).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Safety max").font(semi(12.5)).color(INK2));
+                for mins in paths::RECORDING_DURATION_CHIPS {
+                    if chip(ui, &format!("{mins} min"), next_max_dur == mins) {
+                        next_max_dur = mins;
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("Brackets").font(semi(12.5)).color(INK2));
+                if chip(ui, "2v2", next_rec_modes.arena_2v2) {
+                    next_rec_modes.arena_2v2 = !next_rec_modes.arena_2v2;
+                }
+                if chip(ui, "3v3", next_rec_modes.arena_3v3) {
+                    next_rec_modes.arena_3v3 = !next_rec_modes.arena_3v3;
+                }
+                if chip(ui, "Solo Shuffle", next_rec_modes.solo_shuffle) {
+                    next_rec_modes.solo_shuffle = !next_rec_modes.solo_shuffle;
+                }
+                if chip(ui, "Skirmish", next_rec_modes.skirmish) {
+                    next_rec_modes.skirmish = !next_rec_modes.skirmish;
+                }
+            });
+
+            // Storage cap usage bar + presets + custom GB input + Prune now.
+            let cap_bytes = storage.cap_bytes.max(1);
+            let total_frac = (storage.total_bytes as f32 / cap_bytes as f32).clamp(0.0, 1.0);
+            let pinned_frac = (storage.pinned_bytes as f32 / cap_bytes as f32).clamp(0.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Storage: {} / {} GB ({} pinned · {} unpinned)",
+                        format_gb(storage.total_bytes),
+                        app.recording_storage_cap_gb,
+                        format_gb(storage.pinned_bytes),
+                        format_gb(storage.unpinned_bytes),
+                    ))
+                    .font(mono(11.5))
+                    .color(if storage.cap_exceeded_by_pinned {
+                        GOLD
+                    } else {
+                        INK2
+                    }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if chip(ui, "Prune now", false) {
+                        prune_now_clicked = true;
+                    }
+                });
+            });
+            let (bar_r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(bar_r, 4.0, WELL);
+            p.rect_stroke(bar_r, 4.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            if total_frac > 0.0 {
+                let used_r = egui::Rect::from_min_size(
+                    bar_r.min,
+                    vec2((bar_r.width() * total_frac).max(4.0), bar_r.height()),
+                );
+                p.rect_filled(used_r, 4.0, INFO.gamma_multiply(0.75));
+            }
+            if pinned_frac > 0.0 {
+                let pin_r = egui::Rect::from_min_size(
+                    bar_r.min,
+                    vec2((bar_r.width() * pinned_frac).max(4.0), bar_r.height()),
+                );
+                p.rect_filled(pin_r, 4.0, GOLD);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Storage cap").font(semi(12.5)).color(INK2));
+                for gb in paths::RECORDING_CAP_GB_CHIPS {
+                    if chip(ui, &format!("{gb} GB"), next_cap_gb == gb) {
+                        next_cap_gb = gb;
+                    }
+                }
+                ui.label(RichText::new("Custom GB").font(body(11.5)).color(MUTED));
+                let cap_edit = ui.add(
+                    egui::TextEdit::singleline(&mut cap_draft)
+                        .id_salt("recording_cap_custom_gb")
+                        .desired_width(54.0)
+                        .font(mono(12.0)),
+                );
+                if cap_edit.lost_focus()
+                    || (cap_edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    cap_draft_committed = true;
+                }
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // ---------------------------------------------------------------- Card 2: Playback Player (mpv Live Sync)
+    compact_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Playback Player (mpv Live Sync)")
+                    .font(display(15.5))
                     .color(INK),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 replay_backend_pill(ui, resolved.as_ref());
             });
         });
-        ui.add_space(2.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for kind in ReplayPlayerKind::ALL {
+                if chip(ui, kind.label(), next_player == kind) {
+                    next_player = kind;
+                }
+            }
+        });
+        match resolved.as_ref() {
+            Some(Ok(backend)) => {
+                let detail = match backend {
+                    replay_bridge::ResolvedBackend::Mpv(p)
+                    | replay_bridge::ResolvedBackend::Ffplay(p)
+                    | replay_bridge::ResolvedBackend::Vlc(p)
+                    | replay_bridge::ResolvedBackend::Custom(p) => {
+                        format!("{} — {}", backend.status_label(), p.display())
+                    }
+                    replay_bridge::ResolvedBackend::OsDefault => {
+                        "Active: OS Default (opens video and copies target timestamp)".into()
+                    }
+                };
+                wrapped(ui, &detail, mono(11.0), MUTED);
+            }
+            Some(Err(err)) => {
+                wrapped(ui, &err.to_string(), body(12.0), LOSS_TXT);
+            }
+            None => {
+                wrapped(ui, "Checking installed video players…", body(11.5), MUTED);
+            }
+        }
+
+        // Managed official mpv v0.42.0 1-click installer row (Windows) / Homebrew guidance (macOS).
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            match mpv_cap {
+                MpvInstallCapability::Supported => match &mpv_status {
+                    MpvInstallStatus::Idle => {
+                        if primary_button(ui, "Install mpv for Live Sync", true) {
+                            start_mpv_install = true;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "Official mpv {} (~28.7 MB, SHA-256 verified)",
+                                mpv_installer::PINNED_MPV_TAG
+                            ))
+                            .font(body(11.5))
+                            .color(MUTED),
+                        );
+                    }
+                    MpvInstallStatus::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let lbl = match total_bytes.filter(|&t| t > 0) {
+                            Some(tot) => {
+                                let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                                format!(
+                                    "Downloading mpv {} ({dl_mb:.1} / {tot_mb:.1} MB)…",
+                                    mpv_installer::PINNED_MPV_TAG
+                                )
+                            }
+                            None => format!(
+                                "Downloading mpv {} ({dl_mb:.1} MB)…",
+                                mpv_installer::PINNED_MPV_TAG
+                            ),
+                        };
+                        ui.label(RichText::new(lbl).font(semi(12.0)).color(INFO));
+                        if chip(ui, "Cancel", false) {
+                            cancel_mpv_install = true;
+                        }
+                    }
+                    MpvInstallStatus::Verifying => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Verifying mpv {} checksum & startup…",
+                                mpv_installer::PINNED_MPV_TAG
+                            ))
+                            .font(semi(12.0))
+                            .color(INFO),
+                        );
+                    }
+                    MpvInstallStatus::Installed(info) => {
+                        ui.label(
+                            RichText::new(format!("Installed ({})", info.tag))
+                                .font(semi(12.0))
+                                .color(WIN),
+                        );
+                        if ghost_button(ui, "Uninstall", MUTED) {
+                            uninstall_mpv = true;
+                        }
+                    }
+                    MpvInstallStatus::Error(err) => {
+                        ui.label(RichText::new(err).font(body(11.5)).color(LOSS_TXT));
+                        if primary_button(ui, "Retry", true) {
+                            retry_mpv_install = true;
+                        }
+                    }
+                },
+                MpvInstallCapability::ExternalGuidance { command, url } => {
+                    ui.label(
+                        RichText::new(format!("macOS mpv setup: `{command}` or {url}"))
+                            .font(body(12.0))
+                            .color(INK2),
+                    );
+                }
+            }
+        });
+
+        if next_player == ReplayPlayerKind::Custom {
+            ui.label(
+                RichText::new("Custom player executable (.exe)")
+                    .font(semi(11.5))
+                    .color(INK2),
+            );
+            let exe_resp = ui.add(
+                egui::TextEdit::singleline(&mut custom_exe_buf)
+                    .id_salt("custom_replay_exe")
+                    .desired_width(ui.available_width())
+                    .hint_text(r"C:\Program Files\mpv\mpv.exe")
+                    .font(mono(12.0)),
+            );
+            if exe_resp.changed() {
+                custom_exe_changed = true;
+            }
+            if exe_resp.lost_focus() {
+                custom_exe_lost_focus = true;
+            }
+            ui.label(
+                RichText::new("Custom player arguments")
+                    .font(semi(11.5))
+                    .color(INK2),
+            );
+            let args_resp = ui.add(
+                egui::TextEdit::singleline(&mut custom_args_buf)
+                    .desired_width(ui.available_width())
+                    .hint_text(paths::DEFAULT_REPLAY_CUSTOM_ARGS)
+                    .font(mono(12.0)),
+            );
+            if args_resp.changed() {
+                custom_args_changed = true;
+            }
+            wrapped(
+                ui,
+                "Placeholders: {file}, {seconds}, {seconds_int}, {ms}, {hms} — executed directly as argv with zero shell expansion.",
+                body(11.5),
+                MUTED,
+            );
+            if let Err(err) = replay_bridge::tokenize_custom_args(&custom_args_buf) {
+                wrapped(ui, &err.to_string(), body(11.5), LOSS_TXT);
+            }
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Mistake lead-in").font(semi(12.5)).color(INK));
+            if chip(ui, "−1 s", false) {
+                next_lead_in = next_lead_in.saturating_sub(1);
+            }
+            ui.label(
+                RichText::new(format!("{next_lead_in} s"))
+                    .font(monob(12.5))
+                    .color(INK),
+            );
+            if chip(ui, "+1 s", false) {
+                next_lead_in = paths::clamp_replay_lead_in(next_lead_in.saturating_add(1));
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Default sync offset")
+                    .font(semi(12.5))
+                    .color(INK),
+            );
+            if chip(ui, "−0.5 s", false) {
+                next_default_offset =
+                    paths::clamp_replay_offset_ms(next_default_offset.saturating_sub(500));
+            }
+            ui.label(
+                RichText::new(format_offset_secs(next_default_offset))
+                    .font(monob(12.5))
+                    .color(INK),
+            );
+            if chip(ui, "+0.5 s", false) {
+                next_default_offset =
+                    paths::clamp_replay_offset_ms(next_default_offset.saturating_add(500));
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Default playback speed (mpv)")
+                    .font(semi(12.5))
+                    .color(INK),
+            );
+            for sp in ReplaySpeed::ALL {
+                if chip(ui, sp.label(), next_speed == sp) {
+                    next_speed = sp;
+                }
+            }
+        });
+
+        let half_w = ((ui.available_width() - 8.0) / 2.0).max(160.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            compact_mode_tile(
+                ui,
+                "Loop mistake window by default (mpv)",
+                &mut next_loop,
+                half_w,
+            );
+            compact_mode_tile(
+                ui,
+                "Follow video playhead on timeline",
+                &mut next_follow,
+                half_w,
+            );
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // ---------------------------------------------------------------- Card 3: Local Replays (WarcraftRecorder)
+    compact_card(ui, |ui| {
+        ui.label(
+            RichText::new("Local Replays (WarcraftRecorder)")
+                .font(display(15.5))
+                .color(INK),
+        );
         wrapped(
             ui,
             "100% local. Reads WarcraftRecorder .mp4 + .json files read-only. Never uploads, edits, or deletes recordings.",
-            body(12.5),
+            body(12.0),
             INK2,
         );
-        ui.add_space(4.0);
 
         let path_display = match &app.replays_dir {
             Some(p) if app.replays_dir_cli_override => {
@@ -717,7 +1299,6 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
             None => "Not configured".into(),
         };
         path_box(ui, &path_display);
-        ui.add_space(4.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -735,7 +1316,7 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
             }
         });
 
-        if let Some(err) = &scan_err {
+        if let Some(err) = &wr_err {
             state(ui, Some(false), &format!("Replay scan error: {err}"));
         } else if app.replays_dir.is_some() || diag.indexed > 0 {
             let diag_line = format!(
@@ -759,7 +1340,7 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
                     4.0,
                     if diag.indexed > 0 { WIN } else { GOLD },
                 );
-                ui.label(RichText::new(diag_line).font(body(13.5)).color(INK))
+                ui.label(RichText::new(diag_line).font(body(13.0)).color(INK))
                     .on_hover_text(tip);
             });
         } else {
@@ -769,170 +1350,59 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
                 "No replay folder configured. Click Auto-detect or Browse… to link local recordings.",
             );
         }
-
-        divider(ui);
-
-        ui.label(
-            RichText::new("External video player")
-                .font(semi(12.5))
-                .color(INK2),
-        );
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for kind in ReplayPlayerKind::ALL {
-                if chip(ui, kind.label(), next_player == kind) {
-                    next_player = kind;
-                }
-            }
-        });
-        match resolved.as_ref() {
-            Some(Ok(backend)) => {
-                let detail = match backend {
-                    replay_bridge::ResolvedBackend::Mpv(p)
-                    | replay_bridge::ResolvedBackend::Ffplay(p)
-                    | replay_bridge::ResolvedBackend::Vlc(p)
-                    | replay_bridge::ResolvedBackend::Custom(p) => {
-                        format!("{} — {}", backend.status_label(), p.display())
-                    }
-                    replay_bridge::ResolvedBackend::OsDefault => {
-                        "Active: OS Default (opens video and copies target timestamp)".into()
-                    }
-                };
-                wrapped(ui, &detail, mono(11.5), MUTED);
-            }
-            Some(Err(err)) => {
-                wrapped(ui, &err.to_string(), body(12.5), LOSS_TXT);
-            }
-            None => {
-                wrapped(ui, "Checking installed video players…", body(12.0), MUTED);
-            }
-        }
-
-        if next_player == ReplayPlayerKind::Custom {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Custom player executable (.exe)")
-                    .font(semi(12.0))
-                    .color(INK2),
-            );
-            let exe_resp = ui.add(
-                egui::TextEdit::singleline(&mut custom_exe_buf)
-                    .id_salt("custom_replay_exe")
-                    .desired_width(ui.available_width())
-                    .hint_text(r"C:\Program Files\mpv\mpv.exe")
-                    .font(mono(12.5)),
-            );
-            if exe_resp.changed() {
-                custom_exe_changed = true;
-            }
-            if exe_resp.lost_focus() {
-                custom_exe_lost_focus = true;
-            }
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Custom player arguments")
-                    .font(semi(12.0))
-                    .color(INK2),
-            );
-            let args_resp = ui.add(
-                egui::TextEdit::singleline(&mut custom_args_buf)
-                    .desired_width(ui.available_width())
-                    .hint_text(paths::DEFAULT_REPLAY_CUSTOM_ARGS)
-                    .font(mono(12.5)),
-            );
-            if args_resp.changed() {
-                custom_args_changed = true;
-            }
-            wrapped(
-                ui,
-                "Placeholders: {file}, {seconds}, {seconds_int}, {ms}, {hms} — executed directly as argv with zero shell expansion.",
-                body(11.5),
-                MUTED,
-            );
-            if let Err(err) = replay_bridge::tokenize_custom_args(&custom_args_buf) {
-                wrapped(ui, &err.to_string(), body(12.0), LOSS_TXT);
-            }
-        }
-
-        divider(ui);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new("Mistake lead-in").font(semi(13.0)).color(INK));
-            if chip(ui, "−1 s", false) {
-                next_lead_in = next_lead_in.saturating_sub(1);
-            }
-            ui.label(
-                RichText::new(format!("{next_lead_in} s"))
-                    .font(monob(13.0))
-                    .color(INK),
-            );
-            if chip(ui, "+1 s", false) {
-                next_lead_in = paths::clamp_replay_lead_in(next_lead_in.saturating_add(1));
-            }
-            ui.label(
-                RichText::new("(Deaths always use ≥ 5 s)")
-                    .font(body(11.5))
-                    .color(MUTED),
-            );
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Default sync offset")
-                    .font(semi(13.0))
-                    .color(INK),
-            );
-            if chip(ui, "−0.5 s", false) {
-                next_default_offset =
-                    paths::clamp_replay_offset_ms(next_default_offset.saturating_sub(500));
-            }
-            ui.label(
-                RichText::new(format_offset_secs(next_default_offset))
-                    .font(monob(13.0))
-                    .color(INK),
-            );
-            if chip(ui, "+0.5 s", false) {
-                next_default_offset =
-                    paths::clamp_replay_offset_ms(next_default_offset.saturating_add(500));
-            }
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(
-                RichText::new("Default playback speed (mpv)")
-                    .font(semi(13.0))
-                    .color(INK),
-            );
-            for sp in ReplaySpeed::ALL {
-                if chip(ui, sp.label(), next_speed == sp) {
-                    next_speed = sp;
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-        let tile_w = ui.available_width().min(520.0);
-        mode_tile(
-            ui,
-            "Loop mistake window by default (mpv)",
-            Some(
-                "Automatically loop the mistake window when launching Watch Mistake (toggle anytime with L)",
-            ),
-            &mut next_loop,
-            tile_w,
-        );
-        ui.add_space(4.0);
-        mode_tile(
-            ui,
-            "Follow video playhead on timeline",
-            Some("When mpv live sync is connected, switch rounds as playback progresses"),
-            &mut next_follow,
-            tile_w,
-        );
     });
 
+    // Apply Card 1 actions.
+    app.recording_cap_custom_draft = cap_draft.clone();
+    if toggle_card1_expand {
+        app.recording_card_expanded = !app.recording_card_expanded;
+    }
+    if next_rec_enabled != app.recording_enabled {
+        app.set_recording_enabled(next_rec_enabled);
+    }
+    if choose_rec_dir {
+        app.choose_recording_dir();
+    } else if open_rec_dir && let Some(dir) = app.recording_dir.as_deref() {
+        let _ = std::fs::create_dir_all(dir);
+        paths::open_folder(dir);
+    }
+    if next_preset != app.recording_preset {
+        app.set_recording_preset(next_preset);
+    }
+    if next_audio != app.recording_audio_mode {
+        app.set_recording_audio_mode(next_audio);
+    }
+    if next_max_dur != app.recording_max_duration_mins {
+        app.set_recording_max_duration_mins(next_max_dur);
+    }
+    if next_rec_modes != app.recording_modes {
+        app.set_recording_modes(next_rec_modes);
+    }
+    if next_cap_gb != app.recording_storage_cap_gb {
+        app.set_recording_storage_cap_gb(next_cap_gb);
+    } else if cap_draft_committed {
+        if let Ok(parsed) = cap_draft.trim().parse::<u32>() {
+            app.set_recording_storage_cap_gb(parsed);
+        } else {
+            app.recording_cap_custom_draft = app.recording_storage_cap_gb.to_string();
+        }
+    }
+    if prune_now_clicked {
+        app.prune_recordings_now(now);
+    }
+
+    // Apply Card 2 managed mpv actions.
+    if start_mpv_install {
+        app.start_mpv_install();
+    } else if cancel_mpv_install {
+        app.cancel_mpv_install();
+    } else if retry_mpv_install {
+        app.retry_mpv_install();
+    } else if uninstall_mpv {
+        app.uninstall_managed_mpv(now);
+    }
+
+    // Apply Card 2/3 player & WR actions.
     if browse_clicked {
         app.choose_replays_folder();
     } else if autodetect_clicked {

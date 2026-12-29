@@ -2,7 +2,7 @@
 use crate::storage::JsonFile;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -297,6 +297,200 @@ pub const MIN_REPLAY_OFFSET_MS: i32 = -30_000;
 pub const MAX_REPLAY_OFFSET_MS: i32 = 30_000;
 pub const MAX_REPLAY_OFFSETS: usize = 256;
 
+/// Built-in recording video quality preset (`ADR-0007`).
+/// Uses a lenient deserializer so unknown strings fall back to `P1080Fps60` without `.bad` quarantine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingPreset {
+    P720Fps60,
+    P1080Fps30,
+    #[default]
+    P1080Fps60,
+}
+
+impl RecordingPreset {
+    pub const ALL: [Self; 3] = [Self::P720Fps60, Self::P1080Fps30, Self::P1080Fps60];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::P720Fps60 => "720p60",
+            Self::P1080Fps30 => "1080p30",
+            Self::P1080Fps60 => "1080p60",
+        }
+    }
+
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::P720Fps60 => (1280, 720),
+            Self::P1080Fps30 | Self::P1080Fps60 => (1920, 1080),
+        }
+    }
+
+    pub const fn fps(self) -> u32 {
+        match self {
+            Self::P720Fps60 | Self::P1080Fps60 => 60,
+            Self::P1080Fps30 => 30,
+        }
+    }
+
+    pub const fn bitrate_bps(self) -> u32 {
+        match self {
+            Self::P720Fps60 => 6_000_000,
+            Self::P1080Fps30 => 8_000_000,
+            Self::P1080Fps60 => 12_000_000,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordingPreset {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            Some("p720_fps60") | Some("720p60") => Self::P720Fps60,
+            Some("p1080_fps30") | Some("1080p30") => Self::P1080Fps30,
+            _ => Self::P1080Fps60,
+        })
+    }
+}
+
+/// Built-in recording audio capture mode (`ADR-0007`).
+/// Uses a lenient deserializer so unknown strings fall back to `GameOnly` without `.bad` quarantine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingAudioMode {
+    #[default]
+    GameOnly,
+    System,
+    Off,
+}
+
+impl RecordingAudioMode {
+    pub const ALL: [Self; 3] = [Self::GameOnly, Self::System, Self::Off];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GameOnly => "WoW Game Audio",
+            Self::System => "System Audio",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn wire_str(self) -> &'static str {
+        match self {
+            Self::GameOnly => "game",
+            Self::System => "system",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordingAudioMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            Some("system") => Self::System,
+            Some("off") => Self::Off,
+            _ => Self::GameOnly,
+        })
+    }
+}
+
+/// Arena brackets eligible for built-in recording (`ADR-0002`: Battlegrounds excluded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingModeFilter {
+    pub arena_2v2: bool,
+    pub arena_3v3: bool,
+    pub solo_shuffle: bool,
+    pub skirmish: bool,
+}
+
+impl Default for RecordingModeFilter {
+    fn default() -> Self {
+        Self {
+            arena_2v2: true,
+            arena_3v3: true,
+            solo_shuffle: true,
+            skirmish: true,
+        }
+    }
+}
+
+impl RecordingModeFilter {
+    /// True when built-in recording is enabled for `bracket` (Battlegrounds always `false`).
+    pub const fn allows_bracket(&self, bracket: &engine::Bracket) -> bool {
+        match bracket {
+            engine::Bracket::Arena2v2 => self.arena_2v2,
+            engine::Bracket::Arena3v3 => self.arena_3v3,
+            engine::Bracket::Shuffle => self.solo_shuffle,
+            engine::Bracket::Skirmish => self.skirmish,
+            engine::Bracket::Blitz
+            | engine::Bracket::Rbg
+            | engine::Bracket::UnratedBg
+            | engine::Bracket::Other(_) => false,
+        }
+    }
+}
+
+pub const MIN_RECORDING_MAX_DURATION_MINS: u16 = 5;
+pub const MAX_RECORDING_MAX_DURATION_MINS: u16 = 120;
+pub const DEFAULT_RECORDING_MAX_DURATION_MINS: u16 = 30;
+pub const RECORDING_DURATION_CHIPS: [u16; 4] = [15, 30, 45, 60];
+
+pub const MIN_RECORDING_STORAGE_CAP_GB: u32 = 5;
+pub const MAX_RECORDING_STORAGE_CAP_GB: u32 = 2000;
+pub const DEFAULT_RECORDING_STORAGE_CAP_GB: u32 = 50;
+pub const RECORDING_CAP_GB_CHIPS: [u32; 4] = [25, 50, 100, 200];
+
+pub fn clamp_recording_max_duration_mins(mins: u16) -> u16 {
+    mins.clamp(
+        MIN_RECORDING_MAX_DURATION_MINS,
+        MAX_RECORDING_MAX_DURATION_MINS,
+    )
+}
+
+pub fn clamp_recording_storage_cap_gb(gb: u32) -> u32 {
+    gb.clamp(MIN_RECORDING_STORAGE_CAP_GB, MAX_RECORDING_STORAGE_CAP_GB)
+}
+
+fn default_recording_max_duration_mins() -> u16 {
+    DEFAULT_RECORDING_MAX_DURATION_MINS
+}
+
+fn default_recording_storage_cap_gb() -> u32 {
+    DEFAULT_RECORDING_STORAGE_CAP_GB
+}
+
+fn deserialize_recording_max_duration_mins<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let parsed = raw
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(DEFAULT_RECORDING_MAX_DURATION_MINS);
+    Ok(clamp_recording_max_duration_mins(parsed))
+}
+
+fn deserialize_recording_storage_cap_gb<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let parsed = raw
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(DEFAULT_RECORDING_STORAGE_CAP_GB);
+    Ok(clamp_recording_storage_cap_gb(parsed))
+}
+
 fn default_replay_custom_args() -> String {
     DEFAULT_REPLAY_CUSTOM_ARGS.to_string()
 }
@@ -369,6 +563,31 @@ pub struct Settings {
     /// Per-replay sync offsets (ms), keyed strictly by ASCII-lowercased `.mp4` stem.
     #[serde(default)]
     pub replay_offsets: BTreeMap<String, i32>,
+    /// Built-in local recording opt-in toggle (`false` on first launch, `D3`).
+    #[serde(default)]
+    pub recording_enabled: bool,
+    /// Optional explicit folder for native recordings (`None` = `<OS Videos>\Nem PvP Coach` when not under `--no-detect`).
+    #[serde(default)]
+    pub recording_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub recording_preset: RecordingPreset,
+    #[serde(default)]
+    pub recording_audio_mode: RecordingAudioMode,
+    #[serde(
+        default = "default_recording_max_duration_mins",
+        deserialize_with = "deserialize_recording_max_duration_mins"
+    )]
+    pub recording_max_duration_mins: u16,
+    #[serde(
+        default = "default_recording_storage_cap_gb",
+        deserialize_with = "deserialize_recording_storage_cap_gb"
+    )]
+    pub recording_storage_cap_gb: u32,
+    #[serde(default)]
+    pub recording_modes: RecordingModeFilter,
+    /// ASCII-lowercased `.mp4` stem keys of native recordings pinned against FIFO auto-pruning (separate from `starred`).
+    #[serde(default)]
+    pub pinned_replays: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -392,23 +611,68 @@ impl Default for Settings {
             replay_loop_mistake: false,
             replay_speed: ReplaySpeed::Normal,
             replay_offsets: BTreeMap::new(),
+            recording_enabled: false,
+            recording_dir: None,
+            recording_preset: RecordingPreset::P1080Fps60,
+            recording_audio_mode: RecordingAudioMode::GameOnly,
+            recording_max_duration_mins: DEFAULT_RECORDING_MAX_DURATION_MINS,
+            recording_storage_cap_gb: DEFAULT_RECORDING_STORAGE_CAP_GB,
+            recording_modes: RecordingModeFilter::default(),
+            pinned_replays: BTreeSet::new(),
         }
     }
 }
 
 impl Settings {
-    /// Update a per-replay sync offset keyed strictly by the ASCII-lowercased `.mp4` stem.
-    /// Clamps values to `-30_000..=30_000`, removes the key when the value matches the global
-    /// `replay_default_offset_ms` (so explicit `0` overrides stay reachable when default != `0`),
-    /// and evicts the lexicographically earliest key via `pop_first()` before inserting once `len >= 256`.
-    pub fn set_replay_offset(&mut self, stem_or_path: &str, offset_ms: i32) {
+    /// Resolve the effective sync offset (ms) for a replay given its provenance (`F2`).
+    ///
+    /// Explicit per-stem overrides in `replay_offsets` always win. When no per-stem override
+    /// exists, native `NemPvPCoach` recordings strictly default to `0 ms` (never inheriting
+    /// WarcraftRecorder's `replay_default_offset_ms`), while WarcraftRecorder recordings use
+    /// `clamp_replay_offset_ms(replay_default_offset_ms)`.
+    #[cfg(test)]
+    pub fn effective_replay_offset_ms(
+        &self,
+        stem_or_path: &str,
+        source: engine::local_replays::ReplaySource,
+    ) -> i32 {
+        let key = normalize_replay_stem_key(stem_or_path);
+        if !key.is_empty()
+            && let Some(&ms) = self.replay_offsets.get(&key)
+        {
+            return clamp_replay_offset_ms(ms);
+        }
+        match source {
+            engine::local_replays::ReplaySource::NemPvPCoach => 0,
+            engine::local_replays::ReplaySource::WarcraftRecorder => {
+                clamp_replay_offset_ms(self.replay_default_offset_ms)
+            }
+        }
+    }
+
+    /// Update a per-replay sync offset with provenance-aware default removal (`F2`).
+    ///
+    /// Clamps values to `-30_000..=30_000`, removes the key when the value matches that source's
+    /// default (`0` for `NemPvPCoach`, `replay_default_offset_ms` for `WarcraftRecorder`), and
+    /// evicts the lexicographically earliest key via `pop_first()` before inserting once `len >= 256`.
+    pub fn set_replay_offset_for_source(
+        &mut self,
+        stem_or_path: &str,
+        source: engine::local_replays::ReplaySource,
+        offset_ms: i32,
+    ) {
         let key = normalize_replay_stem_key(stem_or_path);
         if key.is_empty() {
             return;
         }
         let clamped = clamp_replay_offset_ms(offset_ms);
-        let default_clamped = clamp_replay_offset_ms(self.replay_default_offset_ms);
-        if clamped == default_clamped {
+        let source_default = match source {
+            engine::local_replays::ReplaySource::NemPvPCoach => 0,
+            engine::local_replays::ReplaySource::WarcraftRecorder => {
+                clamp_replay_offset_ms(self.replay_default_offset_ms)
+            }
+        };
+        if clamped == source_default {
             self.replay_offsets.remove(&key);
             return;
         }
@@ -418,6 +682,17 @@ impl Settings {
             }
         }
         self.replay_offsets.insert(key, clamped);
+    }
+
+    /// Update a per-replay sync offset keyed strictly by the ASCII-lowercased `.mp4` stem
+    /// (compatibility wrapper defaulting to `ReplaySource::WarcraftRecorder`).
+    #[cfg(test)]
+    pub fn set_replay_offset(&mut self, stem_or_path: &str, offset_ms: i32) {
+        self.set_replay_offset_for_source(
+            stem_or_path,
+            engine::local_replays::ReplaySource::WarcraftRecorder,
+            offset_ms,
+        );
     }
     /// Apply one-time parent->child mute inheritance for split rules without overwriting
     /// later manual child unmutes on subsequent launches.
@@ -2037,6 +2312,140 @@ mod tests {
         assert!(
             !s_nonzero.replay_offsets.contains_key("2026-12-14_match_b"),
             "N1: setting back to replay_default_offset_ms removes redundant override key"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gv18_lenient_recording_settings_and_source_aware_zero_ms_native_offsets() {
+        use engine::local_replays::ReplaySource;
+
+        let dir = std::env::temp_dir().join(format!("mc-gv18-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Existing v1.3.0 settings.json without any recording_* or pinned_replays fields loads cleanly.
+        fs::write(
+            dir.join("settings.json"),
+            r#"{
+                "logs_dir": "C:/WoW/_retail_/Logs",
+                "starred": ["m-star"],
+                "replay_default_offset_ms": -1500,
+                "rule_split_migration": 1
+            }"#,
+        )
+        .unwrap();
+        let (loaded, notice) = Settings::load_with_notice(&dir).unwrap();
+        assert!(notice.is_none());
+        assert!(!dir.join("settings.json.bad").exists());
+        assert!(!loaded.recording_enabled);
+        assert_eq!(loaded.recording_dir, None);
+        assert_eq!(loaded.recording_preset, RecordingPreset::P1080Fps60);
+        assert_eq!(loaded.recording_audio_mode, RecordingAudioMode::GameOnly);
+        assert_eq!(loaded.recording_max_duration_mins, 30);
+        assert_eq!(loaded.recording_storage_cap_gb, 50);
+        assert_eq!(loaded.recording_modes, RecordingModeFilter::default());
+        assert!(loaded.pinned_replays.is_empty());
+
+        // Battlegrounds are always rejected by RecordingModeFilter (ADR-0002).
+        assert!(
+            loaded
+                .recording_modes
+                .allows_bracket(&engine::Bracket::Arena2v2)
+        );
+        assert!(
+            loaded
+                .recording_modes
+                .allows_bracket(&engine::Bracket::Arena3v3)
+        );
+        assert!(
+            loaded
+                .recording_modes
+                .allows_bracket(&engine::Bracket::Shuffle)
+        );
+        assert!(
+            loaded
+                .recording_modes
+                .allows_bracket(&engine::Bracket::Skirmish)
+        );
+        assert!(
+            !loaded
+                .recording_modes
+                .allows_bracket(&engine::Bracket::Blitz)
+        );
+        assert!(!loaded.recording_modes.allows_bracket(&engine::Bracket::Rbg));
+        assert!(
+            !loaded
+                .recording_modes
+                .allows_bracket(&engine::Bracket::UnratedBg)
+        );
+
+        // 2. Unrecognized enum strings and out-of-range caps fall back / clamp leniently without .bad quarantine.
+        fs::write(
+            dir.join("settings.json"),
+            r#"{
+                "recording_preset": "8k_240fps",
+                "recording_audio_mode": "surround_atmos",
+                "recording_max_duration_mins": 9999,
+                "recording_storage_cap_gb": 1,
+                "rule_split_migration": 1
+            }"#,
+        )
+        .unwrap();
+        let (lenient, notice2) = Settings::load_with_notice(&dir).unwrap();
+        assert!(notice2.is_none());
+        assert!(!dir.join("settings.json.bad").exists());
+        assert_eq!(lenient.recording_preset, RecordingPreset::P1080Fps60);
+        assert_eq!(lenient.recording_audio_mode, RecordingAudioMode::GameOnly);
+        assert_eq!(
+            lenient.recording_max_duration_mins,
+            MAX_RECORDING_MAX_DURATION_MINS
+        );
+        assert_eq!(
+            lenient.recording_storage_cap_gb,
+            MIN_RECORDING_STORAGE_CAP_GB
+        );
+
+        // 3. F2: Source-aware offsets with non-zero global WR default (-1_500 ms).
+        let mut s = loaded;
+        assert_eq!(s.replay_default_offset_ms, -1_500);
+        assert_eq!(
+            s.effective_replay_offset_ms("native_match.mp4", ReplaySource::NemPvPCoach),
+            0,
+            "native recordings must strictly default to 0 ms independent of WR global default"
+        );
+        assert_eq!(
+            s.effective_replay_offset_ms("wr_match.mp4", ReplaySource::WarcraftRecorder),
+            -1_500
+        );
+
+        // Explicit per-stem override wins on native, and setting back to 0 clears the override key.
+        s.set_replay_offset_for_source("native_match.mp4", ReplaySource::NemPvPCoach, -500);
+        assert_eq!(s.replay_offsets.get("native_match"), Some(&-500));
+        assert_eq!(
+            s.effective_replay_offset_ms("native_match.mp4", ReplaySource::NemPvPCoach),
+            -500
+        );
+        s.set_replay_offset_for_source("native_match.mp4", ReplaySource::NemPvPCoach, 0);
+        assert!(!s.replay_offsets.contains_key("native_match"));
+        assert_eq!(
+            s.effective_replay_offset_ms("native_match.mp4", ReplaySource::NemPvPCoach),
+            0
+        );
+
+        // WR override to 0 stays stored while global default is -1_500; resetting to -1_500 removes it.
+        s.set_replay_offset_for_source("wr_match.mp4", ReplaySource::WarcraftRecorder, 0);
+        assert_eq!(s.replay_offsets.get("wr_match"), Some(&0));
+        assert_eq!(
+            s.effective_replay_offset_ms("wr_match.mp4", ReplaySource::WarcraftRecorder),
+            0
+        );
+        s.set_replay_offset_for_source("wr_match.mp4", ReplaySource::WarcraftRecorder, -1_500);
+        assert!(!s.replay_offsets.contains_key("wr_match"));
+        assert_eq!(
+            s.effective_replay_offset_ms("wr_match.mp4", ReplaySource::WarcraftRecorder),
+            -1_500
         );
 
         let _ = fs::remove_dir_all(&dir);

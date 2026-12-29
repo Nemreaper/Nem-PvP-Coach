@@ -20,6 +20,7 @@ mod slips;
 mod timeline_data;
 pub use history::*;
 pub use insights::*;
+pub use parse::{parse_start_fields, stamp};
 pub use slips::slip_title;
 pub use timeline_data::*;
 pub const VERIFIED_BUILDS: &[&str] = &["12.1.7"];

@@ -1464,3 +1464,751 @@ fn t07_sync_controls_live_watch_chips_popover_calibration_and_navigation() {
 
     app.release_background_workers();
 }
+
+fn right_click_clipped(
+    app: &mut App,
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    pos: egui::Pos2,
+) -> Vec<(Rect, egui::Shape)> {
+    let _ = render_clipped_shapes(app, ctx, size, vec![egui::Event::PointerMoved(pos)]);
+    let _ = render_clipped_shapes(
+        app,
+        ctx,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = render_clipped_shapes(
+        app,
+        ctx,
+        size,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    render_clipped_shapes(app, ctx, size, Vec::new())
+}
+
+fn write_native_recording_for_nagrand(recording_dir: &Path, pinned: bool) -> (PathBuf, PathBuf) {
+    let stem = "2026-12-14_15-13-20_-_3v3_nagrand_native";
+    let mp4 = recording_dir.join(format!("{stem}.mp4"));
+    let json = recording_dir.join(format!("{stem}.json"));
+    fs::write(&mp4, build_valid_mp4(123_000)).unwrap();
+    let sidecar = engine::local_replays::NativeSidecar {
+        schema_version: engine::local_replays::NATIVE_SIDECAR_SCHEMA_VERSION,
+        source: engine::local_replays::NATIVE_SIDECAR_SOURCE.to_string(),
+        category: "3v3".to_string(),
+        flavour: "Retail".to_string(),
+        zone_id: Some(1505),
+        zone_name: Some("Nagrand Arena".to_string()),
+        start: 1_797_290_000_450,
+        frame0_utc_ms: 1_797_290_000_450,
+        match_start_utc_ms: Some(1_797_290_000_450),
+        first_round_offset_s: Some(0.0),
+        duration: 123.0,
+        overrun: 3.0,
+        anchor_method: "frame0_qpc".to_string(),
+        video: engine::local_replays::NativeSidecarVideo {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "h264".to_string(),
+            encoder: "hw".to_string(),
+            audio: "game_only".to_string(),
+        },
+        solo_shuffle_timeline: Vec::new(),
+        deaths: Vec::new(),
+        pinned,
+        truncated_by_safety_cap: false,
+        player: Some(engine::local_replays::NativeSidecarPlayer { spec_id: 254 }),
+    };
+    engine::local_replays::write_native_sidecar(&json, &sidecar).unwrap();
+    (mp4, json)
+}
+
+#[test]
+fn t07_settings_3card_layout_frame1_900px_and_mpv_states() {
+    use crate::coordinators::RecordingStorageStats;
+    use crate::mpv_installer::{
+        InstalledMpvInfo, MpvInstallCapability, MpvInstallStatus, PINNED_MPV_ASSET, PINNED_MPV_TAG,
+        mpv_install_capability_for,
+    };
+
+    let root = DirGuard(temp_dir("t07-settings-3card"));
+    let data = root.0.join("data");
+    let logs = root.0.join("logs");
+    let replays = root.0.join("replays");
+    let recordings = root.0.join("recordings");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&replays).unwrap();
+    fs::create_dir_all(&recordings).unwrap();
+
+    write_synthetic_wow_log(&logs);
+    let _ = write_synthetic_replays(&replays);
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &cc,
+        Args {
+            data_dir: Some(data.clone()),
+            logs: Some(logs.clone()),
+            replays: Some(replays.clone()),
+            recording_dir: Some(recordings.clone()),
+            no_detect: true,
+            page: Some("settings".into()),
+            tab: Some("replays".into()),
+            ..Default::default()
+        },
+        data.clone(),
+        Instant::now(),
+    );
+    app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+        "mock-mpv.exe",
+    )))));
+    app.set_mpv_installer_status_for_test(MpvInstallStatus::Idle);
+    wait_ready(&mut app);
+
+    assert!(
+        !app.recording_enabled,
+        "built-in recording must default OFF"
+    );
+    assert_eq!(app.page, Page::Settings);
+    assert_eq!(app.settings_tab, SettingsTab::Replays);
+
+    // 1. Frame-1 visibility inside 900 px at BOTH 1180x900 and 1440x900 (C5 / G7),
+    //    plus clean render at 1180x720.
+    for size in [
+        vec2(1180.0, 900.0),
+        vec2(1440.0, 900.0),
+        vec2(1180.0, 720.0),
+    ] {
+        let _ = render_clipped_shapes(&mut app, &ctx, size, Vec::new());
+        let clipped = render_clipped_shapes(&mut app, &ctx, size, Vec::new());
+        let texts = clipped_texts(&clipped);
+        let full: String = texts
+            .iter()
+            .map(|(s, _, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full.contains("Built-In Recording"),
+            "Card 1 missing at {size:?}"
+        );
+        assert!(
+            full.contains("Playback Player (mpv Live Sync)"),
+            "Card 2 missing at {size:?}"
+        );
+        assert!(
+            full.contains("Local Replays (WarcraftRecorder)"),
+            "Card 3 missing at {size:?}"
+        );
+
+        if size.y >= 900.0 {
+            let required_in_900px = [
+                "Built-In Recording",
+                "Playback Player (mpv Live Sync)",
+                "Active: mpv (live sync)",
+                "Default playback speed (mpv)",
+                "Loop mistake window by default (mpv)",
+                "Local Replays (WarcraftRecorder)",
+                "100% local. Reads WarcraftRecorder .mp4 + .json files read-only. Never uploads, edits, or deletes recordings.",
+                "2 indexed · 2 matched · 1 skipped",
+            ];
+            for needle in required_in_900px {
+                let visible = texts.iter().any(|(s, r, clip)| {
+                    s.contains(needle)
+                        && r.top() >= clip.top() - 0.5
+                        && r.bottom() <= clip.bottom() + 0.5
+                        && r.bottom() <= 900.0
+                });
+                assert!(
+                    visible,
+                    "C5/G7 frame-1 text `{needle}` clipped or below 900 px at {size:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Expand Card 1 and assert storage cap bar (pinned + unpinned) and cap presets render.
+    app.recording_card_expanded = true;
+    app.set_recording_storage_stats_for_test(RecordingStorageStats {
+        total_bytes: 18 * 1024 * 1024 * 1024,
+        pinned_bytes: 6 * 1024 * 1024 * 1024,
+        unpinned_bytes: 12 * 1024 * 1024 * 1024,
+        cap_bytes: 50 * 1024 * 1024 * 1024,
+        native_count: 14,
+        pinned_count: 4,
+        cap_exceeded_by_pinned: false,
+    });
+    let exp_txt = frame(&mut app, &ctx, vec2(1440.0, 900.0));
+    assert!(exp_txt.contains("Storage:"));
+    assert!(exp_txt.contains("pinned") && exp_txt.contains("unpinned"));
+    for preset in ["25 GB", "50 GB", "100 GB", "200 GB", "1080p60", "30 min"] {
+        assert!(
+            exp_txt.contains(preset),
+            "expanded Card 1 missing `{preset}`"
+        );
+    }
+
+    // 3. Card 2 mpv installer states (`Idle`, `Downloading`, `Verifying`, `Installed`, `Error`)
+    //    plus macOS Homebrew guidance helper.
+    app.recording_card_expanded = false;
+    if cfg!(windows) {
+        app.set_mpv_installer_status_for_test(MpvInstallStatus::Idle);
+        let t_idle = frame(&mut app, &ctx, vec2(1440.0, 900.0));
+        assert!(t_idle.contains("Install mpv for Live Sync"));
+
+        app.set_mpv_installer_status_for_test(MpvInstallStatus::Downloading {
+            downloaded_bytes: 10 * 1024 * 1024,
+            total_bytes: Some(28_696_222),
+        });
+        let t_dl = frame(&mut app, &ctx, vec2(1440.0, 900.0));
+        assert!(t_dl.contains("Downloading mpv v0.42.0") && t_dl.contains("Cancel"));
+
+        app.set_mpv_installer_status_for_test(MpvInstallStatus::Verifying);
+        let t_ver = frame(&mut app, &ctx, vec2(1440.0, 900.0));
+        assert!(t_ver.contains("Verifying mpv v0.42.0"));
+
+        app.set_mpv_installer_status_for_test(MpvInstallStatus::Installed(InstalledMpvInfo {
+            exe_path: data.join("players").join("mpv").join("mpv.exe"),
+            tag: PINNED_MPV_TAG.to_string(),
+            asset: PINNED_MPV_ASSET.to_string(),
+            sha256: "8dd69cbab079086765fa5d873c09513b2834b85d146c1301718a757e8c0595ef".to_string(),
+            installed_at_utc_ms: 1_797_290_000_000,
+        }));
+        let t_inst = frame(&mut app, &ctx, vec2(1440.0, 900.0));
+        assert!(t_inst.contains("Installed (v0.42.0)") && t_inst.contains("Uninstall"));
+
+        app.set_mpv_installer_status_for_test(MpvInstallStatus::Error(
+            "mpv.exe could not verify on this PC. Install Microsoft Visual C++ 2015-2022 Redistributable (x64).".into(),
+        ));
+        let t_err = frame(&mut app, &ctx, vec2(1440.0, 900.0));
+        assert!(t_err.contains("could not verify") && t_err.contains("Retry"));
+    }
+
+    assert_eq!(
+        mpv_install_capability_for(true),
+        MpvInstallCapability::Supported
+    );
+    match mpv_install_capability_for(false) {
+        MpvInstallCapability::ExternalGuidance { command, url } => {
+            assert_eq!(command, "brew install mpv");
+            assert!(url.starts_with("https://"));
+        }
+        MpvInstallCapability::Supported => panic!("non-Windows must return ExternalGuidance"),
+    }
+
+    app.release_background_workers();
+}
+
+#[test]
+fn t07_top_bar_rec_pill_visibility_non_overlap_click_and_review_layout_floors() {
+    use crate::recorder::{CaptureCapability, RecorderStatus};
+    use crate::updater::{ReleaseInfo, UpdateStatus};
+
+    let root = DirGuard(temp_dir("t07-rec-pill-floors"));
+    let data = root.0.join("data");
+    let logs = root.0.join("logs");
+    let replays = root.0.join("replays");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&replays).unwrap();
+
+    write_rich_track_b_log(&logs);
+    fs::write(
+        replays.join("2026-12-14_16-22-35_-_Solo_Shuffle.mp4"),
+        build_valid_mp4(360_000),
+    )
+    .unwrap();
+    fs::write(
+        replays.join("2026-12-14_16-22-35_-_Solo_Shuffle.json"),
+        r#"{
+            "category": "Solo Shuffle",
+            "flavour": "Retail",
+            "zoneID": 1911,
+            "zoneName": "Mugambala",
+            "start": 1797294155000,
+            "duration": 360.0,
+            "overrun": 3,
+            "player": { "_specID": 254 }
+        }"#,
+    )
+    .unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &cc,
+        Args {
+            data_dir: Some(data.clone()),
+            logs: Some(logs.clone()),
+            replays: Some(replays.clone()),
+            no_detect: true,
+            ..Default::default()
+        },
+        data.clone(),
+        Instant::now(),
+    );
+    app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+        "mock-mpv.exe",
+    )))));
+    // Worst-case top-bar Update pill + logger banner + partial_strip simultaneously!
+    app.updater.status = UpdateStatus::Available(ReleaseInfo {
+        version: "1.4.0".into(),
+        tag: "v1.4.0".into(),
+        release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v1.4.0".into(),
+        summary: "Test release".into(),
+        assets: Vec::new(),
+    });
+    app.logger.addons_dir = Some(root.0.join("AddOns"));
+    app.logger.status = AddonStatus::NotInstalled;
+    wait_ready(&mut app);
+
+    let shuffle_idx = app
+        .report
+        .matches
+        .iter()
+        .position(|m| m.bracket == engine::Bracket::Shuffle)
+        .expect("partial shuffle match");
+    app.open_round(shuffle_idx, 1);
+    let _ = wait_frame_ready(&mut app, &ctx, vec2(1180.0, 720.0));
+
+    // 1. Pill MUST stay hidden when Disabled or Idle.
+    for inactive in [
+        RecorderStatus::Disabled,
+        RecorderStatus::Idle {
+            capability: CaptureCapability::Hardware {
+                adapter: "Test GPU".into(),
+            },
+        },
+    ] {
+        app.set_recorder_status_for_test(inactive);
+        let txt = frame(&mut app, &ctx, vec2(1180.0, 720.0));
+        assert!(
+            !txt.contains("ARMED") && !txt.contains("REC 0"),
+            "REC/ARMED pill must remain hidden while inactive"
+        );
+    }
+
+    // 2. ArmedPrep shows ARMED pill in top bar.
+    app.set_recorder_status_for_test(RecorderStatus::ArmedPrep {
+        started_at: Instant::now(),
+        map_id: Some(1911),
+    });
+    let armed_txt = frame(&mut app, &ctx, vec2(1180.0, 720.0));
+    assert!(
+        armed_txt.contains("ARMED"),
+        "ArmedPrep must render ARMED pill"
+    );
+
+    // 3. Recording shows `REC MM:SS` pill with ZERO horizontal overlap at 1180x720 AND preserves
+    //    every v1.3.0 clip-aware Review layout floor at 1180x720 & 1440x900 (G8).
+    app.set_recorder_status_for_test(RecorderStatus::Recording {
+        started_at: Instant::now()
+            .checked_sub(Duration::from_secs(84))
+            .unwrap_or_else(Instant::now),
+        bracket: engine::Bracket::Shuffle,
+        map_id: 1911,
+        round_count: 2,
+        encoder: "NVENC H.264".into(),
+    });
+
+    let _ = render_clipped_shapes(&mut app, &ctx, vec2(1180.0, 720.0), Vec::new());
+    let clipped_1180 = render_clipped_shapes(&mut app, &ctx, vec2(1180.0, 720.0), Vec::new());
+    let texts_1180 = clipped_texts(&clipped_1180);
+
+    let (_, rec_rect, _) = texts_1180
+        .iter()
+        .find(|(s, r, _)| s.starts_with("REC ") && r.bottom() <= crate::shell::TOP_H)
+        .expect("REC MM:SS pill in top bar at 1180x720");
+    // Check zero horizontal overlap between the REC pill (including padding) and EVERY other
+    // top-bar text item (brand, Matches/Review/Trends/Settings tabs, Update pill, Status, Refresh).
+    let rec_pill_bounds = Rect::from_min_max(
+        pos2(rec_rect.left() - 20.0, rec_rect.top() - 4.0),
+        pos2(rec_rect.right() + 8.0, rec_rect.bottom() + 4.0),
+    );
+    for (label, r, _) in &texts_1180 {
+        if r.bottom() <= crate::shell::TOP_H && !label.starts_with("REC ") {
+            assert!(
+                !rec_pill_bounds.intersects(*r),
+                "G8: top-bar REC pill {rec_pill_bounds:?} overlaps `{label}` ({r:?}) at 1180x720"
+            );
+        }
+    }
+    assert!(
+        texts_1180
+            .iter()
+            .any(|(s, r, _)| s.contains("Update") && r.bottom() <= crate::shell::TOP_H),
+        "Update pill must be simultaneously active during G8 1180x720 check"
+    );
+
+    // Verify v1.3.0 Review floors WITH REC pill active at 1180x720:
+    // (a) verdict_strip <= 100 px
+    let watch_rect = texts_1180
+        .iter()
+        .find(|(s, _, _)| s.contains("▶ Watch mistake"))
+        .map(|(_, r, _)| *r)
+        .expect("▶ Watch mistake rect at 1180x720");
+    let verdict_card = clipped_1180
+        .iter()
+        .filter_map(|(_, s)| match s {
+            egui::Shape::Rect(rs)
+                if rs.fill == theme::SURFACE
+                    && rs.rect.contains(watch_rect.center())
+                    && rs.rect.width() > 400.0 =>
+            {
+                Some(rs.rect)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.height().total_cmp(&b.height()))
+        .expect("verdict_strip card at 1180x720");
+    assert!(
+        verdict_card.height() <= 100.5,
+        "verdict_strip height must stay <= 100 px with REC pill active, got {:.1}",
+        verdict_card.height()
+    );
+
+    // (b) All 6 Arena State units unclipped
+    let arena_heading = texts_1180
+        .iter()
+        .find(|(s, _, _)| s.starts_with("ARENA STATE"))
+        .map(|(_, r, _)| *r)
+        .expect("ARENA STATE heading");
+    let arena_card = clipped_1180
+        .iter()
+        .filter_map(|(_, s)| match s {
+            egui::Shape::Rect(rs)
+                if rs.fill == theme::SURFACE
+                    && rs.rect.contains(arena_heading.center())
+                    && rs.rect.height() > 120.0 =>
+            {
+                Some(rs.rect)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("arena_card rect");
+    for unit in ["MM Hunter", "Disc", "Arms", "Fire", "Sub", "Holy"] {
+        assert!(
+            texts_1180.iter().any(|(s, r, clip)| {
+                s.contains(unit)
+                    && arena_card.contains(r.center())
+                    && r.top() >= clip.top() - 0.5
+                    && r.bottom() <= clip.bottom() + 0.5
+            }),
+            "Arena State unit `{unit}` clipped with REC pill active at 1180x720"
+        );
+    }
+
+    // (c) >= 3 full Casts Around rows inside clip_rect
+    let casts_heading = texts_1180
+        .iter()
+        .find(|(s, _, _)| s.starts_with("CASTS AROUND"))
+        .map(|(_, r, _)| *r)
+        .expect("CASTS AROUND heading");
+    let casts_card = clipped_1180
+        .iter()
+        .filter_map(|(_, s)| match s {
+            egui::Shape::Rect(rs)
+                if rs.fill == theme::SURFACE
+                    && rs.rect.contains(casts_heading.center())
+                    && rs.rect.height() > 120.0 =>
+            {
+                Some(rs.rect)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("casts_card rect");
+    let visible_cast_rows = texts_1180
+        .iter()
+        .filter(|(s, r, clip)| {
+            (s.starts_with('−') || s.starts_with('-') || s.starts_with('+') || s == "0.00s")
+                && s.ends_with('s')
+                && casts_card.contains(r.center())
+                && r.top() >= clip.top() - 0.5
+                && r.bottom() <= clip.bottom() + 0.5
+        })
+        .count();
+    assert!(
+        visible_cast_rows >= 3,
+        "Casts Around must keep >= 3 visible rows with REC pill active at 1180x720, got {visible_cast_rows}"
+    );
+
+    // (d) At 1440x900, Review sync dock gap <= 240 px with REC pill active.
+    let _ = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let clipped_1440 = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let texts_1440 = clipped_texts(&clipped_1440);
+    let dock_y = texts_1440
+        .iter()
+        .find(|(s, _, _)| s.contains("▶ Watch mistake"))
+        .map(|(_, r, _)| r.center().y)
+        .expect("dock_y at 1440x900");
+    let mut dock_xs: Vec<(f32, f32)> = texts_1440
+        .iter()
+        .filter(|(_, r, _)| (r.center().y - dock_y).abs() < 14.0 && r.left() > 340.0)
+        .map(|(_, r, _)| (r.left(), r.right()))
+        .collect();
+    dock_xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let max_gap = dock_xs
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].1).max(0.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_gap <= 240.0,
+        "Review sync dock gap must stay <= 240 px at 1440x900 with REC pill active, got {max_gap:.1} px"
+    );
+
+    // 4. Clicking the top-bar `REC MM:SS` pill navigates directly to Settings -> Local Replays.
+    let rec_click_pos = texts_1180
+        .iter()
+        .find(|(s, r, _)| s.starts_with("REC ") && r.bottom() <= crate::shell::TOP_H)
+        .map(|(_, r, _)| r.center())
+        .expect("REC pill click target");
+    let _ = click_clipped(&mut app, &ctx, vec2(1180.0, 720.0), rec_click_pos);
+    assert_eq!(app.page, Page::Settings);
+    assert_eq!(app.settings_tab, SettingsTab::Replays);
+
+    app.release_background_workers();
+}
+
+#[test]
+fn t07_review_sync_popover_provenance_keep_pin_and_matches_context_menu() {
+    let root = DirGuard(temp_dir("t07-pin-context"));
+    let data = root.0.join("data");
+    let logs = root.0.join("logs");
+    let replays = root.0.join("replays");
+    let recordings = root.0.join("recordings");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&replays).unwrap();
+    fs::create_dir_all(&recordings).unwrap();
+
+    write_synthetic_wow_log(&logs);
+    // Native recording for Match 1 (3v3 Nagrand), WarcraftRecorder for Match 2 (Solo Shuffle Mugambala).
+    let (_native_mp4, native_json) = write_native_recording_for_nagrand(&recordings, false);
+    let wr_mp4 = replays.join("2026-12-14_16-22-35_-_Solo_Shuffle.mp4");
+    let wr_json = replays.join("2026-12-14_16-22-35_-_Solo_Shuffle.json");
+    fs::write(&wr_mp4, build_valid_mp4(360_000)).unwrap();
+    let wr_json_bytes = r#"{
+        "category": "Solo Shuffle",
+        "flavour": "Retail",
+        "zoneID": 1911,
+        "zoneName": "Mugambala",
+        "start": 1797294155000,
+        "duration": 360.0,
+        "overrun": 3,
+        "player": { "_specID": 254 }
+    }"#;
+    fs::write(&wr_json, wr_json_bytes).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &cc,
+        Args {
+            data_dir: Some(data.clone()),
+            logs: Some(logs.clone()),
+            replays: Some(replays.clone()),
+            recording_dir: Some(recordings.clone()),
+            no_detect: true,
+            ..Default::default()
+        },
+        data.clone(),
+        Instant::now(),
+    );
+    app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+        "mock-mpv.exe",
+    )))));
+    wait_ready(&mut app);
+
+    let nagrand_idx = app
+        .report
+        .matches
+        .iter()
+        .position(|m| m.bracket == engine::Bracket::Arena3v3)
+        .expect("3v3 Nagrand match");
+    let shuffle_idx = app
+        .report
+        .matches
+        .iter()
+        .position(|m| m.bracket == engine::Bracket::Shuffle)
+        .expect("Solo Shuffle match");
+    let nagrand_id = app.report.matches[nagrand_idx].id.clone();
+    let shuffle_id = app.report.matches[shuffle_idx].id.clone();
+
+    // 1. Review Sync popover on Native recording shows `Built-in` + `Pin to keep`.
+    app.open_round(nagrand_idx, 0);
+    let _ = wait_frame_ready(&mut app, &ctx, vec2(1440.0, 900.0));
+    app.open_sync_popover = true;
+    let _ = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let pop_native = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let pop_native_texts = clipped_texts(&pop_native);
+    assert!(
+        pop_native_texts.iter().any(|(s, _, _)| s == "Built-in"),
+        "native Sync popover must show Built-in provenance"
+    );
+    assert!(
+        !pop_native_texts
+            .iter()
+            .any(|(s, _, _)| s == "WarcraftRecorder"),
+        "native Sync popover must not show WarcraftRecorder provenance"
+    );
+    let pin_btn_pos = pop_native_texts
+        .iter()
+        .find(|(s, _, _)| s == "Pin to keep")
+        .map(|(_, r, _)| r.center())
+        .expect("Pin to keep button in native Sync popover");
+    let _ = click_clipped(&mut app, &ctx, vec2(1440.0, 900.0), pin_btn_pos);
+    wait_ready(&mut app);
+
+    let stem = "2026-12-14_15-13-20_-_3v3_nagrand_native";
+    assert!(app.is_replay_pinned(&nagrand_id));
+    assert!(app.pinned_replays.contains(stem));
+    assert!(
+        Settings::load(&data).unwrap().pinned_replays.contains(stem),
+        "Pin to keep must persist in settings.pinned_replays"
+    );
+    assert!(
+        fs::read_to_string(&native_json)
+            .unwrap()
+            .contains("\"pinned\": true"),
+        "Pin to keep must update native sidecar JSON pinned=true"
+    );
+    assert!(
+        app.starred.is_empty(),
+        "Keep/Pin must remain completely independent of Match Star"
+    );
+
+    // Re-open Sync popover on Native recording -> shows `Pinned — protected from cleanup`.
+    app.open_sync_popover = true;
+    let _ = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let pop_pinned = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    assert!(
+        clipped_texts(&pop_pinned)
+            .iter()
+            .any(|(s, _, _)| s.contains("Pinned — protected from cleanup")),
+        "pinned native recording must show Pinned — protected from cleanup"
+    );
+
+    // 2. Review Sync popover on WarcraftRecorder recording shows `WarcraftRecorder` and omits Pin.
+    egui::Popup::close_all(&ctx);
+    app.open_round(shuffle_idx, 1);
+    let _ = wait_frame_ready(&mut app, &ctx, vec2(1440.0, 900.0));
+    app.open_sync_popover = true;
+    let _ = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let pop_wr = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let pop_wr_texts = clipped_texts(&pop_wr);
+    assert!(
+        pop_wr_texts.iter().any(|(s, _, _)| s == "WarcraftRecorder"),
+        "WR Sync popover must show WarcraftRecorder provenance"
+    );
+    assert!(
+        !pop_wr_texts
+            .iter()
+            .any(|(s, _, _)| s.contains("Pin to keep") || s.contains("Pinned —")),
+        "WR Sync popover must NOT render Keep/Pin toggle"
+    );
+    app.toggle_pin_replay(&shuffle_id, 5.0);
+    assert!(!app.is_replay_pinned(&shuffle_id));
+    assert_eq!(
+        fs::read_to_string(&wr_json).unwrap(),
+        wr_json_bytes,
+        "WarcraftRecorder sidecar must remain byte-identical"
+    );
+
+    // 3. Matches view: PIN badge renders with zero overlap + right-click context menu shows
+    //    `Unpin recording` / `Pin recording` strictly for native recordings and omits for WR.
+    egui::Popup::close_all(&ctx);
+    app.page = Page::Matches;
+    for size in [vec2(1180.0, 720.0), vec2(1440.0, 900.0)] {
+        let _ = render_clipped_shapes(&mut app, &ctx, size, Vec::new());
+        let m_clipped = render_clipped_shapes(&mut app, &ctx, size, Vec::new());
+        let m_texts = clipped_texts(&m_clipped);
+        let (_, pin_rect, _) = m_texts
+            .iter()
+            .find(|(s, _, _)| s == "PIN")
+            .expect("pinned native match must display PIN badge in Matches view");
+        for (label, r, _) in &m_texts {
+            if label != "PIN" && (r.center().y - pin_rect.center().y).abs() < 16.0 {
+                assert!(
+                    !pin_rect.intersects(*r),
+                    "PIN badge {pin_rect:?} overlaps `{label}` ({r:?}) at {size:?}"
+                );
+            }
+        }
+    }
+
+    // Right-click Native match row (Nagrand Arena) -> `Unpin recording` appears; clicking unpins it.
+    let m_clipped = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let m_texts = clipped_texts(&m_clipped);
+    let nagrand_row_pos = m_texts
+        .iter()
+        .find(|(s, r, _)| s.contains("Nagrand Arena") && r.left() > 260.0)
+        .map(|(_, r, _)| r.center())
+        .expect("Nagrand Arena match row");
+    let ctx_native = right_click_clipped(&mut app, &ctx, vec2(1440.0, 900.0), nagrand_row_pos);
+    let ctx_native_texts = clipped_texts(&ctx_native);
+    let unpin_pos = ctx_native_texts
+        .iter()
+        .find(|(s, _, _)| s == "Unpin recording")
+        .map(|(_, r, _)| r.center())
+        .expect("native match context menu must show Unpin recording");
+    let _ = click_clipped(&mut app, &ctx, vec2(1440.0, 900.0), unpin_pos);
+    wait_ready(&mut app);
+    assert!(
+        !app.is_replay_pinned(&nagrand_id),
+        "clicking Unpin recording in Matches context menu must unpin native recording"
+    );
+
+    // Right-click Native row again -> now shows `Pin recording`.
+    let ctx_native2 = right_click_clipped(&mut app, &ctx, vec2(1440.0, 900.0), nagrand_row_pos);
+    assert!(
+        clipped_texts(&ctx_native2)
+            .iter()
+            .any(|(s, _, _)| s == "Pin recording"),
+        "unpinned native match context menu must show Pin recording"
+    );
+
+    // Right-click WarcraftRecorder match row (Mugambala) -> omits Pin/Unpin recording completely.
+    egui::Popup::close_all(&ctx);
+    let _ = render_clipped_shapes(&mut app, &ctx, vec2(1440.0, 900.0), Vec::new());
+    let wr_row_pos = m_texts
+        .iter()
+        .find(|(s, r, _)| s.contains("Mugambala") && r.left() > 260.0)
+        .map(|(_, r, _)| r.center())
+        .expect("Mugambala WR match row");
+    let ctx_wr = right_click_clipped(&mut app, &ctx, vec2(1440.0, 900.0), wr_row_pos);
+    let ctx_wr_texts = clipped_texts(&ctx_wr);
+    assert!(
+        ctx_wr_texts
+            .iter()
+            .any(|(s, _, _)| s == "Export match (.zip)"),
+        "WR match context menu must still open with Export match (.zip)"
+    );
+    assert!(
+        !ctx_wr_texts
+            .iter()
+            .any(|(s, _, _)| s == "Pin recording" || s == "Unpin recording"),
+        "WR match context menu must NOT offer Pin/Unpin recording"
+    );
+
+    app.release_background_workers();
+}

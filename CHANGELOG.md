@@ -2,6 +2,20 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.4.0] - 2026-12-29
+
+### Built-In Local Gameplay Recording (Windows)
+- Added native Windows local arena recording built on Windows Graphics Capture (`WGC`), D3D11 NV12 color conversion, Media Foundation hardware H.264 encoding, and WASAPI process loopback (`WoW Game Audio` with System Audio fallback).
+- Anchored video timestamps with `frame0_qpc` zero-drift sync (`0 ms` default offset) so recorded clips align accurately with combat-log moments and mistakes.
+- Added a configurable recording storage cap (`50 GB` default; `25/50/100/200 GB` presets or custom) with off-UI-thread FIFO auto-pruning and per-match `Keep / Pin` protection.
+- Kept automatic recording strictly opt-in (`OFF` on first launch) and added a live top-bar `REC MM:SS` status pill while recording.
+
+### Out-of-the-Box Playback
+- Added a 1-click SHA-256-verified official `mpv-player/mpv v0.42.0` sidecar installer on Windows with a strict GitHub release host allowlist, zip-slip archive protection, and priority `mpv` discovery (with Homebrew guidance on macOS).
+
+### Preserved Read-Only WarcraftRecorder Import
+- Added a dual-root replay index that preserves existing WarcraftRecorder `.mp4` / `.json` recordings and global or per-replay sync offsets read-only alongside native recordings.
+
 ## [1.3.0] - 2026-12-29
 
 ### Exact Mistake-to-Video Sync

@@ -10,7 +10,11 @@ mod export;
 mod logger_addon;
 mod matches_view;
 mod model;
+mod mpv_installer;
 mod paths;
+mod recorder;
+#[cfg(windows)]
+mod recorder_win;
 mod replay_bridge;
 mod review_view;
 mod self_update;
@@ -47,6 +51,7 @@ pub struct Args {
     pub data_dir: Option<std::path::PathBuf>,
     pub logs: Option<std::path::PathBuf>,
     pub replays: Option<std::path::PathBuf>,
+    pub recording_dir: Option<std::path::PathBuf>,
     pub no_detect: bool,
     pub shot: Option<std::path::PathBuf>,
     pub select: Option<String>,
@@ -63,6 +68,7 @@ pub struct Args {
     pub window: Option<String>,
     pub lobby: bool,
     pub open_sync: bool,
+    pub shot_rec: bool,
 }
 
 fn parse_args() -> Args {
@@ -82,6 +88,7 @@ where
             "--data-dir" => a.data_dir = Some(v().into()),
             "--logs" => a.logs = Some(v().into()),
             "--replays" => a.replays = Some(v().into()),
+            "--recording-dir" => a.recording_dir = Some(v().into()),
             "--no-detect" => a.no_detect = true,
             "--shot" => a.shot = Some(v().into()),
             "--select" => a.select = Some(v()),
@@ -97,6 +104,7 @@ where
             "--window" => a.window = Some(v()),
             "--lobby" => a.lobby = true,
             "--open-sync" => a.open_sync = true,
+            "--shot-rec" => a.shot_rec = true,
             "--size" => {
                 let s = v();
                 if let Some((w, h)) = s.split_once('x') {
@@ -176,6 +184,7 @@ mod tests {
         assert!(a.data_dir.is_none());
         assert!(a.logs.is_none());
         assert!(a.replays.is_none());
+        assert!(a.recording_dir.is_none());
         assert!(!a.no_detect);
         assert!(a.shot.is_none());
         assert!(a.select.is_none());
@@ -202,6 +211,8 @@ mod tests {
             "wow/Logs",
             "--replays",
             "wr/Videos",
+            "--recording-dir",
+            "native/Recordings",
             "--no-detect",
             "--shot",
             "out/shot.png",
@@ -233,6 +244,10 @@ mod tests {
         assert_eq!(a.data_dir, Some(std::path::PathBuf::from("data/dir")));
         assert_eq!(a.logs, Some(std::path::PathBuf::from("wow/Logs")));
         assert_eq!(a.replays, Some(std::path::PathBuf::from("wr/Videos")));
+        assert_eq!(
+            a.recording_dir,
+            Some(std::path::PathBuf::from("native/Recordings"))
+        );
         assert!(a.no_detect);
         assert_eq!(a.shot, Some(std::path::PathBuf::from("out/shot.png")));
         assert_eq!(a.select.as_deref(), Some("match-42"));

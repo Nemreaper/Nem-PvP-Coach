@@ -158,6 +158,8 @@ pub struct LiveVideoState {
 /// Extra standard install locations searched in addition to `PATH`.
 #[derive(Clone, Debug, Default)]
 pub struct PlayerSearchPaths {
+    /// Highest-priority managed `mpv` candidates checked BEFORE `PATH` (`ADR-0008`).
+    pub mpv_preferred: Vec<PathBuf>,
     pub mpv: Vec<PathBuf>,
     pub ffplay: Vec<PathBuf>,
     pub vlc: Vec<PathBuf>,
@@ -182,11 +184,17 @@ impl PlayerSearchPaths {
                 ffplay.push(winget.join("ffplay.exe"));
                 vlc.push(winget.join("vlc.exe"));
             }
-            Self { mpv, ffplay, vlc }
+            Self {
+                mpv_preferred: Vec::new(),
+                mpv,
+                ffplay,
+                vlc,
+            }
         }
         #[cfg(target_os = "macos")]
         {
             Self {
+                mpv_preferred: Vec::new(),
                 mpv: vec![
                     PathBuf::from("/Applications/mpv.app/Contents/MacOS/mpv"),
                     PathBuf::from("/opt/homebrew/bin/mpv"),
@@ -204,12 +212,36 @@ impl PlayerSearchPaths {
             Self::default()
         }
     }
+
+    /// Platform search paths placing the managed `<data_dir>\players\mpv\mpv.exe` sidecar first
+    /// ahead of `PATH`, `C:\Program Files\mpv\mpv.exe`, and WinGet links (`ADR-0008`).
+    pub fn platform_defaults_with_data_dir(data_dir: &Path) -> Self {
+        let mut paths = Self::platform_defaults();
+        let managed = crate::mpv_installer::managed_mpv_exe_path(data_dir);
+        paths.mpv_preferred.insert(0, managed.clone());
+        paths.mpv.insert(0, managed);
+        paths
+    }
 }
 
 fn env_path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
         .map(|v| std::env::split_paths(&v).collect())
         .unwrap_or_default()
+}
+
+fn find_executable_with_preferred(
+    preferred: &[PathBuf],
+    names: &[&str],
+    path_dirs: &[PathBuf],
+    extra: &[PathBuf],
+) -> Option<PathBuf> {
+    for candidate in preferred {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+    find_executable(names, path_dirs, extra)
 }
 
 fn find_executable(names: &[&str], path_dirs: &[PathBuf], extra: &[PathBuf]) -> Option<PathBuf> {
@@ -297,7 +329,12 @@ pub fn resolve_player_backend_with(
 
     match kind {
         ReplayPlayerKind::Auto => {
-            if let Some(p) = find_executable(mpv_names, path_dirs, &extra.mpv) {
+            if let Some(p) = find_executable_with_preferred(
+                &extra.mpv_preferred,
+                mpv_names,
+                path_dirs,
+                &extra.mpv,
+            ) {
                 Ok(ResolvedBackend::Mpv(p))
             } else if let Some(p) = find_executable(ffplay_names, path_dirs, &extra.ffplay) {
                 Ok(ResolvedBackend::Ffplay(p))
@@ -307,9 +344,11 @@ pub fn resolve_player_backend_with(
                 Ok(ResolvedBackend::OsDefault)
             }
         }
-        ReplayPlayerKind::Mpv => find_executable(mpv_names, path_dirs, &extra.mpv)
-            .map(ResolvedBackend::Mpv)
-            .ok_or(ReplayLaunchError::PlayerNotFound("mpv")),
+        ReplayPlayerKind::Mpv => {
+            find_executable_with_preferred(&extra.mpv_preferred, mpv_names, path_dirs, &extra.mpv)
+                .map(ResolvedBackend::Mpv)
+                .ok_or(ReplayLaunchError::PlayerNotFound("mpv"))
+        }
         ReplayPlayerKind::Ffplay => find_executable(ffplay_names, path_dirs, &extra.ffplay)
             .map(ResolvedBackend::Ffplay)
             .ok_or(ReplayLaunchError::PlayerNotFound("ffplay")),
@@ -323,16 +362,18 @@ pub fn resolve_player_backend_with(
     }
 }
 
-/// Resolve the active video player backend on the host OS.
-pub fn resolve_player_backend(
+/// Resolve the active video player backend on the host OS, prioritizing the managed
+/// `<data_dir>\players\mpv\mpv.exe` sidecar first ahead of `PATH` and system install paths (`ADR-0008`).
+pub fn resolve_player_backend_with_data_dir(
     kind: ReplayPlayerKind,
     custom_exe: Option<&str>,
+    data_dir: &Path,
 ) -> Result<ResolvedBackend, ReplayLaunchError> {
     resolve_player_backend_with(
         kind,
         custom_exe,
         &env_path_dirs(),
-        &PlayerSearchPaths::platform_defaults(),
+        &PlayerSearchPaths::platform_defaults_with_data_dir(data_dir),
     )
 }
 

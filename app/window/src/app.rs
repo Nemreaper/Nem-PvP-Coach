@@ -4,15 +4,18 @@ use crate::replay_bridge::{LiveVideoState, ProcessLauncher, ResolvedBackend};
 use crate::{
     Args,
     coordinators::{
-        ExportCoordinator, LoggerState, ReplayCoordinator, ReplayPlayerConfig, RoundSliceKey,
+        ExportCoordinator, LoggerState, NativePruneCompletion, RecorderCoordinator,
+        RecordingStorageStats, ReplayCoordinator, ReplayPlayerConfig, RoundSliceKey,
         SourceAvailability, TimelineLoader, TimelineState, ViewCaches,
     },
     matches_view::{ROW_H, SHUFFLE_ROW_H},
     model,
+    mpv_installer::{self, MpvInstallStatus},
     paths::{
-        self, CalibrationStore, CalibrationVerdict, ImpactFilter, LogModes, ReplayPlayerKind,
-        Settings,
+        self, CalibrationStore, CalibrationVerdict, ImpactFilter, LogModes, RecordingAudioMode,
+        RecordingModeFilter, RecordingPreset, ReplayPlayerKind, Settings,
     },
+    recorder::{RecorderConfig, RecorderStatus},
     replay_bridge::{
         self, LaunchOutcome, LoopAction, LoopWindow, PlayMode, ReplayLaunchError, ReplaySpeed,
     },
@@ -29,7 +32,7 @@ use engine::{
     Match, Outcome, Report, Round,
     local_replays::{
         MISTAKE_LOOP_POST_ROLL_SECS, MatchedReplay, MistakeTimeKind, MomentVideoRef,
-        MomentVideoStatus, OutsideReason, RoundReplayCoverage,
+        MomentVideoStatus, OutsideReason, ReplaySource, RoundReplayCoverage,
     },
 };
 use std::{
@@ -345,6 +348,19 @@ pub struct App {
     pub logs: Option<PathBuf>,
     pub replays_dir: Option<PathBuf>,
     pub(crate) replays_dir_cli_override: bool,
+    pub recording_enabled: bool,
+    pub recording_dir: Option<PathBuf>,
+    pub(crate) recording_dir_cli_override: bool,
+    pub recording_preset: RecordingPreset,
+    pub recording_audio_mode: RecordingAudioMode,
+    pub recording_max_duration_mins: u16,
+    pub recording_storage_cap_gb: u32,
+    pub recording_modes: RecordingModeFilter,
+    pub pinned_replays: BTreeSet<String>,
+    /// UI toggle for expanding Card 1 ("Built-In Recording") in Settings -> Local Replays while OFF.
+    pub recording_card_expanded: bool,
+    /// Draft text buffer for custom storage cap GB input in Settings -> Local Replays.
+    pub recording_cap_custom_draft: String,
     pub replay_player: ReplayPlayerKind,
     pub replay_custom_exe: Option<String>,
     /// Raw un-trimmed text-edit buffer for Custom player executable path while editing (`F4`).
@@ -373,6 +389,10 @@ pub struct App {
     pub(crate) strip_closed: Option<String>,
     pub(crate) timelines: TimelineLoader,
     pub(crate) replays: ReplayCoordinator,
+    pub(crate) recorder: RecorderCoordinator,
+    pub(crate) last_storage_replay_gen: u64,
+    #[cfg(test)]
+    pub(crate) recording_cap_bytes_override_for_test: Option<u64>,
     pub(crate) exports: ExportCoordinator,
     pub(crate) caches: ViewCaches,
     pub(crate) zoom: Option<f32>,
@@ -489,6 +509,21 @@ impl App {
                     paths::detect_warcraft_recorder_replays_dir()
                 }
             });
+        let recording_enabled = settings.recording_enabled;
+        let recording_dir_cli_override = args.recording_dir.is_some();
+        let recording_dir = resolve_native_recording_dir(
+            args.recording_dir.clone(),
+            settings.recording_dir.clone(),
+            args.no_detect,
+        );
+        let recording_preset = settings.recording_preset;
+        let recording_audio_mode = settings.recording_audio_mode;
+        let recording_max_duration_mins =
+            paths::clamp_recording_max_duration_mins(settings.recording_max_duration_mins);
+        let recording_storage_cap_gb =
+            paths::clamp_recording_storage_cap_gb(settings.recording_storage_cap_gb);
+        let recording_modes = settings.recording_modes;
+        let pinned_replays = settings.pinned_replays.clone();
         let replay_player = settings.replay_player;
         let replay_custom_exe = settings.replay_custom_exe.clone();
         let replay_custom_exe_draft = replay_custom_exe.clone().unwrap_or_default();
@@ -510,11 +545,32 @@ impl App {
         let timelines = TimelineLoader::spawn(cc.egui_ctx.clone());
         let replays = ReplayCoordinator::spawn(
             cc.egui_ctx.clone(),
+            recording_dir.clone(),
             replays_dir.clone(),
+            data.clone(),
             args.shot.is_none(),
             replay_player,
             replay_custom_exe.clone(),
         );
+        let initial_rec_cfg = RecorderConfig {
+            enabled: recording_enabled,
+            recording_dir: recording_dir.clone(),
+            preset: recording_preset,
+            audio_mode: recording_audio_mode,
+            max_duration_mins: recording_max_duration_mins,
+            modes: recording_modes,
+        };
+        let mut recorder = RecorderCoordinator::spawn(
+            cc.egui_ctx.clone(),
+            data.clone(),
+            initial_rec_cfg,
+            logs.clone(),
+            u64::from(recording_storage_cap_gb) * 1024 * 1024 * 1024,
+            !cfg!(test) && args.shot.is_none(),
+        );
+        if args.shot.is_some() && args.shot_rec {
+            recorder.set_shot_rec_preview();
+        }
         let exports = ExportCoordinator::new();
         let updater = Updater::spawn(cc.egui_ctx.clone(), !cfg!(test) && args.shot.is_none());
         let (calibration, calibration_notice) = match CalibrationStore::load_with_notice(&data) {
@@ -578,6 +634,17 @@ impl App {
             logs,
             replays_dir,
             replays_dir_cli_override,
+            recording_enabled,
+            recording_dir,
+            recording_dir_cli_override,
+            recording_preset,
+            recording_audio_mode,
+            recording_max_duration_mins,
+            recording_storage_cap_gb,
+            recording_modes,
+            pinned_replays,
+            recording_card_expanded: recording_enabled,
+            recording_cap_custom_draft: recording_storage_cap_gb.to_string(),
             replay_player,
             replay_custom_exe,
             replay_custom_exe_draft,
@@ -603,6 +670,10 @@ impl App {
             strip_closed: None,
             timelines,
             replays,
+            recorder,
+            last_storage_replay_gen: u64::MAX,
+            #[cfg(test)]
+            recording_cap_bytes_override_for_test: None,
             exports,
             caches: ViewCaches::default(),
             zoom: args.zoom,
@@ -1367,6 +1438,7 @@ impl App {
             self.worker_seen = false;
             self.exports.invalidate_source_cache();
             self.timelines.clear_failed();
+            self.recorder.set_logs_dir(Some(logs.clone()));
             let _ = self.worker.send(Cmd::SetLogs(logs));
         }
     }
@@ -1420,6 +1492,7 @@ impl App {
     }
 
     pub(crate) fn release_background_workers(&mut self) {
+        self.recorder.shutdown();
         self.worker.shutdown();
         self.timelines.shutdown();
         self.replays.shutdown();
@@ -1438,10 +1511,20 @@ impl App {
         self.timelines = TimelineLoader::spawn(ctx.clone());
         self.replays = ReplayCoordinator::spawn(
             ctx.clone(),
+            self.recording_dir.clone(),
             self.replays_dir.clone(),
+            self.data.clone(),
             self.shot.is_none(),
             self.replay_player,
             self.replay_custom_exe.clone(),
+        );
+        self.recorder = RecorderCoordinator::spawn(
+            ctx.clone(),
+            self.data.clone(),
+            self.current_recorder_config(),
+            self.logs.clone(),
+            self.recording_storage_cap_bytes(),
+            !cfg!(test) && self.shot.is_none(),
         );
         self.updater.restart_check_worker();
     }
@@ -1552,20 +1635,54 @@ impl App {
         let current_match = self.current().cloned();
         let offsets = &self.replay_offsets;
         let default_offset = self.replay_default_offset_ms;
+        let matched_source_is_native = current_match
+            .as_ref()
+            .and_then(|m| self.replays.matched_for(&m.id))
+            .is_some_and(|mr| mr.replay.source == ReplaySource::NemPvPCoach);
         let queued_launch = self.replays.poll(
             &self.report.matches,
             self.caches.report_gen(),
             current_match.as_ref(),
             |stem| {
-                offsets
-                    .get(stem)
-                    .copied()
-                    .map(paths::clamp_replay_offset_ms)
-                    .unwrap_or_else(|| paths::clamp_replay_offset_ms(default_offset))
+                let key = paths::normalize_replay_stem_key(stem);
+                if let Some(&ms) = offsets.get(&key) {
+                    return paths::clamp_replay_offset_ms(ms);
+                }
+                if matched_source_is_native {
+                    0
+                } else {
+                    paths::clamp_replay_offset_ms(default_offset)
+                }
             },
         );
         if let Some(res) = queued_launch {
             self.handle_replay_launch_result(res.map(Some), now);
+        }
+        if self.replays.replay_gen() != self.last_storage_replay_gen {
+            self.refresh_cached_storage_stats();
+        }
+        for completion in self.replays.drain_prune_completions() {
+            self.apply_prune_completion(completion, now);
+        }
+        let rec_out = self.recorder.poll();
+        if let Some(info) = rec_out.mpv_just_installed {
+            self.replays.refresh_player_after_install();
+            self.toast = Some(Toast::info(
+                format!("Installed mpv {} for live sync.", info.tag),
+                now,
+            ));
+        }
+        for warn in rec_out.warnings {
+            self.toast = Some(Toast::export_warning(warn, now));
+        }
+        for err in rec_out.errors {
+            self.toast = Some(Toast::export_warning(err, now));
+        }
+        for (_video_path, _sidecar_path, truncated_by_safety_cap, _duration_s) in
+            rec_out.finished_recordings
+        {
+            self.replays.request_rescan();
+            self.run_native_prune(now, truncated_by_safety_cap, false);
         }
         if self.replays.live_video_state().is_none_or(|s| !s.connected) {
             self.last_observed_video_round = None;
@@ -1980,13 +2097,385 @@ impl App {
         });
     }
 
+    /// Resolve the effective sync offset (ms) for a replay stem (`C4`: preserves signature and
+    /// resolves `ReplaySource` internally so native recordings default strictly to `0 ms`).
     pub fn replay_offset_for_stem(&self, stem_key: &str) -> i32 {
         let key = paths::normalize_replay_stem_key(stem_key);
-        self.replay_offsets
-            .get(&key)
-            .copied()
-            .map(paths::clamp_replay_offset_ms)
-            .unwrap_or_else(|| paths::clamp_replay_offset_ms(self.replay_default_offset_ms))
+        if let Some(&ms) = self.replay_offsets.get(&key) {
+            return paths::clamp_replay_offset_ms(ms);
+        }
+        match self.replays.source_for_stem(&key) {
+            Some(ReplaySource::NemPvPCoach) => 0,
+            _ => paths::clamp_replay_offset_ms(self.replay_default_offset_ms),
+        }
+    }
+
+    /// Persist a per-replay sync offset with provenance-aware default removal (`F2`).
+    pub fn set_replay_offset_for_source(
+        &mut self,
+        stem: &str,
+        source: ReplaySource,
+        offset_ms: i32,
+    ) {
+        let clamped = paths::clamp_replay_offset_ms(offset_ms);
+        if let Ok(updated) = self.update_settings(|s| {
+            s.set_replay_offset_for_source(stem, source, clamped);
+        }) {
+            self.replay_offsets = updated.replay_offsets;
+        } else {
+            let mut tmp = Settings {
+                replay_default_offset_ms: self.replay_default_offset_ms,
+                replay_offsets: self.replay_offsets.clone(),
+                ..Settings::default()
+            };
+            tmp.set_replay_offset_for_source(stem, source, clamped);
+            self.replay_offsets = tmp.replay_offsets;
+        }
+    }
+
+    // ---------------------------------------------------------------- built-in recording & mpv
+
+    fn current_recorder_config(&self) -> RecorderConfig {
+        RecorderConfig {
+            enabled: self.recording_enabled,
+            recording_dir: self.recording_dir.clone(),
+            preset: self.recording_preset,
+            audio_mode: self.recording_audio_mode,
+            max_duration_mins: self.recording_max_duration_mins,
+            modes: self.recording_modes,
+        }
+    }
+
+    fn recording_storage_cap_bytes(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(bytes) = self.recording_cap_bytes_override_for_test {
+            return bytes;
+        }
+        u64::from(self.recording_storage_cap_gb) * 1024 * 1024 * 1024
+    }
+
+    fn refresh_cached_storage_stats(&mut self) {
+        let stats = self
+            .replays
+            .compute_native_storage_stats(self.recording_storage_cap_bytes(), &self.pinned_replays);
+        self.recorder.set_storage_stats(stats);
+        self.last_storage_replay_gen = self.replays.replay_gen();
+    }
+
+    /// Enqueue native FIFO storage-cap pruning on the background `"replays"` worker (`F4`).
+    /// Never performs synchronous filesystem pruning on the UI thread.
+    fn run_native_prune(
+        &mut self,
+        now: f64,
+        truncated_by_safety_cap: bool,
+        announce_if_clean: bool,
+    ) {
+        let cap_bytes = self.recording_storage_cap_bytes();
+        let Some(dir) = self.recording_dir.clone() else {
+            self.recorder.set_storage_stats(RecordingStorageStats {
+                cap_bytes,
+                ..RecordingStorageStats::default()
+            });
+            if announce_if_clean {
+                self.toast = Some(Toast::info("No built-in recording folder configured.", now));
+            }
+            return;
+        };
+        let active_video = self.replays.active_video_path().map(PathBuf::from);
+        self.replays.request_prune_native(
+            dir,
+            cap_bytes,
+            self.pinned_replays.clone(),
+            active_video,
+            truncated_by_safety_cap,
+            announce_if_clean,
+        );
+    }
+
+    /// Apply an asynchronous native prune outcome drained from the `"replays"` worker (`F4`).
+    fn apply_prune_completion(&mut self, completion: NativePruneCompletion, now: f64) {
+        let outcome = match completion.result {
+            Ok(o) => o,
+            Err(e) => {
+                self.toast = Some(Toast::export_warning(
+                    format!("Could not prune native recordings: {e}"),
+                    now,
+                ));
+                return;
+            }
+        };
+
+        let mut stats = self
+            .replays
+            .compute_native_storage_stats(completion.cap_bytes, &self.pinned_replays);
+        stats.total_bytes = outcome.bytes_after;
+        stats.pinned_bytes = outcome.pinned_bytes;
+        stats.unpinned_bytes = outcome.unpinned_bytes;
+        stats.cap_bytes = completion.cap_bytes;
+        stats.cap_exceeded_by_pinned = outcome.cap_exceeded_by_pinned;
+        self.recorder.set_storage_stats(stats);
+
+        if outcome.deleted_count > 0 {
+            self.replays.request_rescan();
+        }
+
+        if completion.truncated_by_safety_cap {
+            self.toast = Some(Toast::export_warning(
+                format!(
+                    "Recording stopped at {} min safety cap.",
+                    self.recording_max_duration_mins
+                ),
+                now,
+            ));
+        } else if outcome.cap_exceeded_by_pinned {
+            self.toast = Some(Toast::export_warning(
+                "Storage cap exceeded by pinned or active recordings. Unpin older matches or raise the cap.",
+                now,
+            ));
+        } else if outcome.deleted_count > 0 {
+            let word = if outcome.deleted_count == 1 {
+                "recording"
+            } else {
+                "recordings"
+            };
+            self.toast = Some(Toast::info(
+                format!(
+                    "Cleaned up {} older {word} to stay under the {} GB cap.",
+                    outcome.deleted_count, self.recording_storage_cap_gb
+                ),
+                now,
+            ));
+        } else if completion.announce_if_clean {
+            self.toast = Some(Toast::info(
+                format!(
+                    "Storage is within your {} GB cap; nothing pruned.",
+                    self.recording_storage_cap_gb
+                ),
+                now,
+            ));
+        }
+    }
+
+    pub fn set_recording_enabled(&mut self, enabled: bool) {
+        if self.recording_enabled == enabled {
+            return;
+        }
+        self.recording_enabled = enabled;
+        if enabled {
+            self.recording_card_expanded = true;
+        }
+        let _ = self.update_settings(|s| {
+            s.recording_enabled = enabled;
+        });
+        let cfg = self.current_recorder_config();
+        self.recorder.update_config(cfg);
+    }
+
+    pub fn choose_recording_dir(&mut self) {
+        if self.updater.install_in_progress() {
+            return;
+        }
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose folder for built-in recordings")
+            .pick_folder()
+        {
+            self.set_recording_dir(Some(p));
+        }
+    }
+
+    pub fn set_recording_dir(&mut self, dir: Option<PathBuf>) {
+        self.recording_dir_cli_override = false;
+        let saved = dir.clone();
+        let _ = self.update_settings(|s| {
+            s.recording_dir = saved;
+        });
+        let effective = resolve_native_recording_dir(None, dir, false);
+        self.recording_dir = effective.clone();
+        self.replays.set_native_dir(effective);
+        let cfg = self.current_recorder_config();
+        self.recorder.update_config(cfg);
+        self.refresh_cached_storage_stats();
+    }
+
+    pub fn set_recording_preset(&mut self, preset: RecordingPreset) {
+        if self.recording_preset == preset {
+            return;
+        }
+        self.recording_preset = preset;
+        let _ = self.update_settings(|s| {
+            s.recording_preset = preset;
+        });
+        let cfg = self.current_recorder_config();
+        self.recorder.update_config(cfg);
+    }
+
+    pub fn set_recording_audio_mode(&mut self, mode: RecordingAudioMode) {
+        if self.recording_audio_mode == mode {
+            return;
+        }
+        self.recording_audio_mode = mode;
+        let _ = self.update_settings(|s| {
+            s.recording_audio_mode = mode;
+        });
+        let cfg = self.current_recorder_config();
+        self.recorder.update_config(cfg);
+    }
+
+    pub fn set_recording_max_duration_mins(&mut self, mins: u16) {
+        let clamped = paths::clamp_recording_max_duration_mins(mins);
+        if self.recording_max_duration_mins == clamped {
+            return;
+        }
+        self.recording_max_duration_mins = clamped;
+        let _ = self.update_settings(|s| {
+            s.recording_max_duration_mins = clamped;
+        });
+        let cfg = self.current_recorder_config();
+        self.recorder.update_config(cfg);
+    }
+
+    pub fn set_recording_storage_cap_gb(&mut self, gb: u32) {
+        let clamped = paths::clamp_recording_storage_cap_gb(gb);
+        self.recording_cap_custom_draft = clamped.to_string();
+        if self.recording_storage_cap_gb == clamped {
+            return;
+        }
+        self.recording_storage_cap_gb = clamped;
+        let _ = self.update_settings(|s| {
+            s.recording_storage_cap_gb = clamped;
+        });
+        self.refresh_cached_storage_stats();
+    }
+
+    pub fn set_recording_modes(&mut self, modes: RecordingModeFilter) {
+        if self.recording_modes == modes {
+            return;
+        }
+        self.recording_modes = modes;
+        let _ = self.update_settings(|s| {
+            s.recording_modes = modes;
+        });
+        let cfg = self.current_recorder_config();
+        self.recorder.update_config(cfg);
+    }
+
+    pub fn prune_recordings_now(&mut self, now: f64) {
+        self.run_native_prune(now, false, true);
+    }
+
+    pub fn start_mpv_install(&mut self) {
+        self.recorder.start_mpv_install();
+    }
+
+    pub fn cancel_mpv_install(&mut self) {
+        self.recorder.cancel_mpv_install();
+    }
+
+    pub fn retry_mpv_install(&mut self) {
+        self.recorder.retry_mpv_install();
+    }
+
+    pub fn uninstall_managed_mpv(&mut self, now: f64) {
+        // Stop any active mpv IPC session before deleting `<data_dir>\players\mpv\`.
+        self.replays.stop_mpv_session();
+        self.last_observed_video_round = None;
+        self.last_watched_anchor = None;
+        match mpv_installer::uninstall_managed_mpv(&self.data) {
+            Ok(()) => {
+                self.recorder.mark_mpv_uninstalled();
+                self.replays.refresh_player_after_install();
+                self.toast = Some(Toast::info("Uninstalled managed mpv player.", now));
+            }
+            Err(e) => {
+                self.toast = Some(Toast::export_warning(
+                    format!("Could not uninstall managed mpv: {e}"),
+                    now,
+                ));
+            }
+        }
+    }
+
+    /// Toggle Keep/Pin on a native `Nem-PvP-Coach` recording without modifying `starred`.
+    /// Updates both `settings.pinned_replays` and the native sidecar JSON atomically.
+    /// Emits a calm non-error notice without disk writes if invoked on a WarcraftRecorder match.
+    pub fn toggle_pin_replay(&mut self, match_id: &str, now: f64) {
+        let Some(mr) = self.replays.matched_for(match_id).cloned() else {
+            return;
+        };
+        if mr.replay.source != ReplaySource::NemPvPCoach {
+            self.toast = Some(Toast::info(
+                "WarcraftRecorder files are read-only and never auto-pruned.",
+                now,
+            ));
+            return;
+        }
+        let stem = mr.replay.stem_key.clone();
+        let next_pinned = !self.is_replay_pinned(match_id);
+        if let Err(e) =
+            engine::local_replays::set_native_sidecar_pinned(&mr.replay.sidecar_path, next_pinned)
+        {
+            self.toast = Some(Toast::export_warning(
+                format!("Could not update recording pin state: {e}"),
+                now,
+            ));
+            return;
+        }
+        if next_pinned {
+            self.pinned_replays.insert(stem.clone());
+        } else {
+            self.pinned_replays.remove(&stem);
+        }
+        let pins = self.pinned_replays.clone();
+        let _ = self.update_settings(|s| {
+            s.pinned_replays = pins;
+        });
+        self.replays.request_rescan();
+        self.refresh_cached_storage_stats();
+        self.toast = Some(Toast::info(
+            if next_pinned {
+                "Pinned recording — protected from automatic cleanup."
+            } else {
+                "Unpinned recording."
+            },
+            now,
+        ));
+    }
+
+    pub fn recorder_status(&self) -> &RecorderStatus {
+        self.recorder.status()
+    }
+
+    pub fn recording_storage_stats(&self) -> &RecordingStorageStats {
+        self.recorder.storage_stats()
+    }
+
+    pub fn mpv_installer_status(&self) -> &MpvInstallStatus {
+        self.recorder.mpv_status()
+    }
+
+    pub fn is_replay_pinned(&self, match_id: &str) -> bool {
+        let Some(mr) = self.replays.matched_for(match_id) else {
+            return false;
+        };
+        if mr.replay.source != ReplaySource::NemPvPCoach {
+            return false;
+        }
+        mr.replay.pinned || self.pinned_replays.contains(&mr.replay.stem_key)
+    }
+
+    #[cfg(test)]
+    pub fn set_recorder_status_for_test(&mut self, status: RecorderStatus) {
+        self.recorder.set_status_for_test(status);
+    }
+
+    #[cfg(test)]
+    pub fn set_recording_storage_stats_for_test(&mut self, stats: RecordingStorageStats) {
+        self.recorder.set_storage_stats_for_test(stats);
+    }
+
+    #[cfg(test)]
+    pub fn set_mpv_installer_status_for_test(&mut self, status: MpvInstallStatus) {
+        self.recorder.set_mpv_status_for_test(status);
     }
 
     pub fn current_matched_replay(&self) -> Option<&MatchedReplay> {
@@ -2428,20 +2917,11 @@ impl App {
     }
 
     fn persist_replay_offset(&mut self, stem: &str, offset_ms: i32) {
-        let clamped = paths::clamp_replay_offset_ms(offset_ms);
-        if let Ok(updated) = self.update_settings(|s| {
-            s.set_replay_offset(stem, clamped);
-        }) {
-            self.replay_offsets = updated.replay_offsets;
-        } else {
-            let mut tmp = Settings {
-                replay_default_offset_ms: self.replay_default_offset_ms,
-                replay_offsets: self.replay_offsets.clone(),
-                ..Settings::default()
-            };
-            tmp.set_replay_offset(stem, clamped);
-            self.replay_offsets = tmp.replay_offsets;
-        }
+        let source = self
+            .replays
+            .source_for_stem(stem)
+            .unwrap_or(ReplaySource::WarcraftRecorder);
+        self.set_replay_offset_for_source(stem, source, offset_ms);
     }
 
     fn reseek_active_after_offset_change(&mut self, now: f64) {
@@ -2475,17 +2955,23 @@ impl App {
         self.reseek_active_after_offset_change(now);
     }
 
-    /// Reset per-replay sync offset override back to `replay_default_offset_ms` and re-seek live `mpv`
-    /// with `PlayMode::Preserve` + recomputed `LoopAction`.
+    /// Reset per-replay sync offset override back to that source's default (`0 ms` for native
+    /// `NemPvPCoach` recordings, `replay_default_offset_ms` for WarcraftRecorder) and re-seek live
+    /// `mpv` with `PlayMode::Preserve` + recomputed `LoopAction`.
     pub fn reset_replay_offset(&mut self, now: f64) {
-        let Some(stem) = self
+        let Some((stem, source)) = self
             .current_matched_replay()
-            .map(|mr| mr.replay.stem_key.clone())
+            .map(|mr| (mr.replay.stem_key.clone(), mr.replay.source))
         else {
             return;
         };
-        let default_ms = paths::clamp_replay_offset_ms(self.replay_default_offset_ms);
-        self.persist_replay_offset(&stem, default_ms);
+        let default_ms = match source {
+            ReplaySource::NemPvPCoach => 0,
+            ReplaySource::WarcraftRecorder => {
+                paths::clamp_replay_offset_ms(self.replay_default_offset_ms)
+            }
+        };
+        self.set_replay_offset_for_source(&stem, source, default_ms);
         self.reseek_active_after_offset_change(now);
     }
 
@@ -2702,6 +3188,40 @@ impl App {
     #[cfg(test)]
     pub fn recorded_ipc_commands_for_test(&self) -> &[String] {
         self.replays.recorded_ipc_commands_for_test()
+    }
+}
+
+fn resolve_native_recording_dir(
+    cli_dir: Option<PathBuf>,
+    settings_dir: Option<PathBuf>,
+    no_detect: bool,
+) -> Option<PathBuf> {
+    if let Some(d) = cli_dir {
+        return Some(d);
+    }
+    if let Some(d) = settings_dir {
+        return Some(d);
+    }
+    if no_detect || cfg!(test) {
+        return None;
+    }
+    default_videos_recordings_dir()
+}
+
+fn default_videos_recordings_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::recorder_win::videos_folder()
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Videos")))
+            .map(|v| v.join(crate::APP_NAME))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Movies").join(crate::APP_NAME))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Videos").join(crate::APP_NAME))
     }
 }
 
@@ -3827,6 +4347,579 @@ mod replay_lifecycle_tests {
             app.last_watched_anchor.as_ref().map(|a| a.round_at_ms),
             Some(40_000),
             "F1 positive: Mistake V hotkey MUST write last_watched_anchor"
+        );
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t05_dual_root_native_zero_ms_offsets_pin_keep_prune_not_found_and_mpv_uninstall() {
+        use engine::local_replays::{
+            NATIVE_ANCHOR_FRAME0_QPC, NATIVE_SIDECAR_SCHEMA_VERSION, NATIVE_SIDECAR_SOURCE,
+            NativeSidecar, NativeSidecarPlayer, NativeSidecarVideo, write_native_sidecar,
+        };
+
+        let base = std::env::temp_dir().join(format!("mc-app-t05-int-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let native_dir = base.join("native_recs");
+        let wr_dir = base.join("wr_recs");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::create_dir_all(&wr_dir).unwrap();
+
+        // Non-zero WR global default offset (-1_500 ms).
+        let init_settings = Settings {
+            replay_default_offset_ms: -1_500,
+            ..Settings::default()
+        };
+        init_settings.save(&data).unwrap();
+
+        // Write 1 native 3v3 recording and 1 WR 2v2 recording.
+        let native_mp4 = native_dir.join("2026-12-22_20-26-40_3v3.mp4");
+        let native_json = native_dir.join("2026-12-22_20-26-40_3v3.json");
+        std::fs::write(&native_mp4, vec![0xAA; 2_000]).unwrap();
+        write_native_sidecar(
+            &native_json,
+            &NativeSidecar {
+                category: "3v3".into(),
+                flavour: "Retail".into(),
+                zone_id: Some(1505),
+                zone_name: Some("Nagrand Arena".into()),
+                start: 1_798_000_000_000,
+                duration: 185.0,
+                overrun: 3.0,
+                player: Some(NativeSidecarPlayer { spec_id: 256 }),
+                solo_shuffle_timeline: Vec::new(),
+                deaths: Vec::new(),
+                source: NATIVE_SIDECAR_SOURCE.into(),
+                schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+                frame0_utc_ms: 1_798_000_000_000,
+                match_start_utc_ms: Some(1_798_000_065_000),
+                first_round_offset_s: Some(65.0),
+                anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+                video: NativeSidecarVideo {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    codec: "h264".into(),
+                    encoder: "hardware".into(),
+                    audio: "game".into(),
+                },
+                pinned: false,
+                truncated_by_safety_cap: false,
+            },
+        )
+        .unwrap();
+
+        let wr_mp4 = wr_dir.join("2026-12-14_15-13-20_-_2v2.mp4");
+        let wr_json = wr_dir.join("2026-12-14_15-13-20_-_2v2.json");
+        std::fs::write(&wr_mp4, b"wr-mp4").unwrap();
+        std::fs::write(
+            &wr_json,
+            r#"{"category":"2v2","zoneID":1505,"start":1797290000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        // 1. In tests / --no-detect without --recording-dir, recording_dir MUST resolve to None (F3).
+        let mut isolated = test_app(data.clone(), None);
+        assert_eq!(isolated.recording_dir, None);
+        isolated.release_background_workers();
+
+        // 2. With --recording-dir CLI override, settings.json is NOT mutated.
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let args = Args {
+            data_dir: Some(data.clone()),
+            replays: Some(wr_dir.clone()),
+            recording_dir: Some(native_dir.clone()),
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, data.clone(), Instant::now());
+        assert_eq!(app.recording_dir.as_deref(), Some(native_dir.as_path()));
+        assert!(app.recording_dir_cli_override);
+        assert_eq!(Settings::load(&data).unwrap().recording_dir, None);
+
+        // Seed 1 native match + 1 WR match and wait for dual-root scan.
+        let m_native = Arc::new(Match {
+            id: "m-native-3v3".into(),
+            date: "12/22/2026 20:27:45.100-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map: "Nagrand Arena".into(),
+            duration_ms: 117_000,
+            complete: true,
+            rounds: vec![Round {
+                id: "r-native".into(),
+                date: "12/22/2026 20:27:45.100-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map_id: 1505,
+                duration_ms: 117_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let m_wr = Arc::new(Match {
+            id: "m-wr-2v2".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena2v2,
+            map: "Nagrand Arena".into(),
+            duration_ms: 120_000,
+            complete: true,
+            rounds: vec![Round {
+                id: "r-wr".into(),
+                date: "12/14/2026 15:13:20.450-8".into(),
+                bracket: engine::Bracket::Arena2v2,
+                map_id: 1505,
+                duration_ms: 120_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.report.matches = vec![m_native, m_wr];
+        app.caches.bump_report();
+        app.sel = Some(0);
+
+        let start = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+
+        assert_eq!(
+            app.replays
+                .matched_for("m-native-3v3")
+                .unwrap()
+                .replay
+                .source,
+            ReplaySource::NemPvPCoach
+        );
+        assert_eq!(
+            app.replays.matched_for("m-wr-2v2").unwrap().replay.source,
+            ReplaySource::WarcraftRecorder
+        );
+
+        // 3. F2 + C4: Non-zero global default (-1_500 ms) -> native resolves & resets to 0 ms, WR to -1_500 ms!
+        assert_eq!(app.replay_offset_for_stem("2026-12-22_20-26-40_3v3"), 0);
+        assert_eq!(
+            app.replay_offset_for_stem("2026-12-14_15-13-20_-_2v2"),
+            -1_500
+        );
+        app.nudge_replay_offset(-500, 1.1);
+        assert_eq!(app.replay_offset_for_stem("2026-12-22_20-26-40_3v3"), -500);
+        app.reset_replay_offset(1.2);
+        assert_eq!(app.replay_offset_for_stem("2026-12-22_20-26-40_3v3"), 0);
+        assert!(
+            !app.replay_offsets.contains_key("2026-12-22_20-26-40_3v3"),
+            "resetting native offset back to 0 must clear override key"
+        );
+
+        // 4. Keep / Pin toggles both pinned_replays and native sidecar JSON without modifying starred.
+        assert!(!app.is_replay_pinned("m-native-3v3"));
+        assert!(app.starred.is_empty());
+        app.toggle_pin_replay("m-native-3v3", 1.3);
+        assert!(app.is_replay_pinned("m-native-3v3"));
+        assert!(
+            app.starred.is_empty(),
+            "Keep/Pin must be separate from Match Star"
+        );
+        let disk_settings = Settings::load(&data).unwrap();
+        assert!(
+            disk_settings
+                .pinned_replays
+                .contains("2026-12-22_20-26-40_3v3")
+        );
+        let disk_sidecar: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&native_json).unwrap()).unwrap();
+        assert_eq!(disk_sidecar["pinned"], serde_json::Value::Bool(true));
+
+        // Invoking toggle_pin_replay on a WR match emits calm Info toast without writing WR sidecar.
+        let wr_raw_before = std::fs::read_to_string(&wr_json).unwrap();
+        app.toggle_pin_replay("m-wr-2v2", 1.4);
+        assert!(!app.is_replay_pinned("m-wr-2v2"));
+        assert_eq!(std::fs::read_to_string(&wr_json).unwrap(), wr_raw_before);
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Info));
+
+        // 5. C2 + F4: prune_recordings_now executes off the UI thread and treats NotFound folder
+        //    as zero usage cleanly without error toast.
+        let pre_prune_wait = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.45);
+            assert!(pre_prune_wait.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let missing_native = base.join("does_not_exist_yet");
+        app.recording_dir = Some(missing_native);
+        app.prune_recordings_now(1.5);
+        let ui_tid = std::thread::current().id();
+        let prune_wait = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.5);
+            assert!(prune_wait.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.5);
+        let prune_tids = app.replays.prune_threads_for_test();
+        assert!(
+            !prune_tids.is_empty() && prune_tids.iter().all(|tid| *tid != ui_tid),
+            "F4: prune_recordings_now must execute off the UI thread, got: {prune_tids:?}"
+        );
+        assert_eq!(app.recording_storage_stats().total_bytes, 0);
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Info));
+
+        // 6. uninstall_managed_mpv stops active mpv session before deleting `<data_dir>/players/mpv`.
+        let managed_dir = crate::mpv_installer::managed_mpv_dir(&data);
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        std::fs::write(managed_dir.join("mpv.exe"), b"MZ-fake").unwrap();
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: native_mp4,
+            pos_ms: 5_000,
+            paused: false,
+            connected: true,
+            mapped_round: None,
+            updated_at: Instant::now(),
+        }));
+        assert!(app.replays.is_mpv_connected());
+        app.uninstall_managed_mpv(1.6);
+        assert!(!app.replays.is_mpv_connected());
+        assert!(!managed_dir.exists());
+
+        // 7. Exercise Ticket 05 _for_test seams cleanly.
+        app.set_recorder_status_for_test(RecorderStatus::ArmedPrep {
+            started_at: Instant::now(),
+            map_id: Some(1505),
+        });
+        assert!(app.recorder_status().is_active());
+        app.set_recording_storage_stats_for_test(RecordingStorageStats {
+            total_bytes: 1234,
+            pinned_bytes: 234,
+            unpinned_bytes: 1000,
+            cap_bytes: 5000,
+            native_count: 2,
+            pinned_count: 1,
+            cap_exceeded_by_pinned: false,
+        });
+        assert_eq!(app.recording_storage_stats().total_bytes, 1234);
+        app.set_mpv_installer_status_for_test(MpvInstallStatus::Verifying);
+        assert_eq!(app.mpv_installer_status(), &MpvInstallStatus::Verifying);
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f5_recording_finished_prunes_oldest_unpinned_native_recording_off_ui_thread() {
+        use engine::local_replays::{
+            NATIVE_ANCHOR_FRAME0_QPC, NATIVE_SIDECAR_SCHEMA_VERSION, NATIVE_SIDECAR_SOURCE,
+            NativeSidecar, NativeSidecarPlayer, NativeSidecarVideo, write_native_sidecar,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "mc-app-f5-rec-finished-prune-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let native_dir = base.join("native_recs");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&native_dir).unwrap();
+
+        let write_rec = |stem: &str, start_ms: i64, mp4_bytes: usize, pinned: bool| {
+            let mp4 = native_dir.join(format!("{stem}.mp4"));
+            let json = native_dir.join(format!("{stem}.json"));
+            std::fs::write(&mp4, vec![0xAB; mp4_bytes]).unwrap();
+            write_native_sidecar(
+                &json,
+                &NativeSidecar {
+                    category: "3v3".into(),
+                    flavour: "Retail".into(),
+                    zone_id: Some(1505),
+                    zone_name: Some("Nagrand Arena".into()),
+                    start: start_ms,
+                    duration: 120.0,
+                    overrun: 3.0,
+                    player: Some(NativeSidecarPlayer { spec_id: 254 }),
+                    solo_shuffle_timeline: Vec::new(),
+                    deaths: Vec::new(),
+                    source: NATIVE_SIDECAR_SOURCE.into(),
+                    schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+                    frame0_utc_ms: start_ms,
+                    match_start_utc_ms: Some(start_ms),
+                    first_round_offset_s: Some(0.0),
+                    anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+                    video: NativeSidecarVideo {
+                        width: 1920,
+                        height: 1080,
+                        fps: 60,
+                        codec: "h264".into(),
+                        encoder: "hardware".into(),
+                        audio: "game".into(),
+                    },
+                    pinned,
+                    truncated_by_safety_cap: false,
+                },
+            )
+            .unwrap();
+            (mp4, json)
+        };
+
+        // 3 native recordings (~4.5 KB each incl. sidecar -> ~13.5 KB total).
+        // Oldest is pinned (must survive), second-oldest is unpinned (must be pruned!),
+        // newest is unpinned (must survive under the 10 KB cap).
+        let (pinned_mp4, pinned_json) = write_rec(
+            "2026-12-20_10-00-00_3v3_pinned",
+            1_797_800_000_000,
+            4_000,
+            true,
+        );
+        let (oldest_unlocked_mp4, oldest_unlocked_json) = write_rec(
+            "2026-12-21_10-00-00_3v3_old",
+            1_797_890_000_000,
+            4_000,
+            false,
+        );
+        let (newest_mp4, newest_json) = write_rec(
+            "2026-12-22_10-00-00_3v3_new",
+            1_797_980_000_000,
+            4_000,
+            false,
+        );
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let args = Args {
+            data_dir: Some(data.clone()),
+            recording_dir: Some(native_dir.clone()),
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, data.clone(), Instant::now());
+        // Cap allows 2 recordings (~9 KB) but not all 3 (~13.5 KB).
+        app.recording_cap_bytes_override_for_test = Some(10_000);
+
+        let wait_idle = |app: &mut App, now: f64| {
+            let start = Instant::now();
+            while !app.replays.is_scan_idle() {
+                app.poll(now);
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.poll(now);
+        };
+        wait_idle(&mut app, 1.0);
+
+        // Deliver `RecordingFinished` through RecorderCoordinator -> App::poll -> background prune!
+        let ui_tid = std::thread::current().id();
+        app.recorder.push_finished_recording_for_test(
+            newest_mp4.clone(),
+            newest_json.clone(),
+            false,
+            120.0,
+        );
+        app.poll(2.0);
+        wait_idle(&mut app, 2.1);
+        // Drain any follow-up rescan triggered when deleted_count > 0.
+        wait_idle(&mut app, 2.2);
+
+        let prune_tids = app.replays.prune_threads_for_test();
+        assert!(
+            !prune_tids.is_empty() && prune_tids.iter().all(|tid| *tid != ui_tid),
+            "F4/F5: RecordingFinished prune must execute on background worker thread, got {prune_tids:?}"
+        );
+        assert!(
+            !oldest_unlocked_mp4.exists() && !oldest_unlocked_json.exists(),
+            "F5: oldest unpinned native recording must be deleted when over cap"
+        );
+        assert!(
+            pinned_mp4.exists() && pinned_json.exists(),
+            "F5: pinned older native recording must survive cap prune"
+        );
+        assert!(
+            newest_mp4.exists() && newest_json.exists(),
+            "F5: newest native recording must survive cap prune"
+        );
+        assert!(
+            app.recording_storage_stats().total_bytes <= 10_000,
+            "F5: updated storage stats must reflect post-prune usage <= 10_000 B, got {}",
+            app.recording_storage_stats().total_bytes
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.kind == ToastKind::Info
+                    && t.text.contains("Cleaned up 1 older recording")),
+            "F5: cleanup info toast expected, got {:?}",
+            app.toast
+        );
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f5_native_live_playhead_uses_zero_ms_default_when_wr_global_offset_is_nonzero() {
+        use engine::local_replays::{
+            NATIVE_ANCHOR_FRAME0_QPC, NATIVE_SIDECAR_SCHEMA_VERSION, NATIVE_SIDECAR_SOURCE,
+            NativeSidecar, NativeSidecarPlayer, NativeSidecarVideo, write_native_sidecar,
+        };
+
+        let base =
+            std::env::temp_dir().join(format!("mc-app-f5-native-playhead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let native_dir = base.join("native_recs");
+        let wr_dir = base.join("wr_recs");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::create_dir_all(&wr_dir).unwrap();
+
+        // Set a large non-zero global WarcraftRecorder default offset (+2_500 ms).
+        let init_settings = Settings {
+            replay_default_offset_ms: 2_500,
+            ..Settings::default()
+        };
+        init_settings.save(&data).unwrap();
+
+        // Native 3v3 Nagrand Arena recording starting exactly at match gate (1_797_290_000_450 ms).
+        let native_mp4 = native_dir.join("2026-12-14_15-13-20_3v3_native.mp4");
+        let native_json = native_dir.join("2026-12-14_15-13-20_3v3_native.json");
+        std::fs::write(&native_mp4, vec![0xAA; 1_024]).unwrap();
+        write_native_sidecar(
+            &native_json,
+            &NativeSidecar {
+                category: "3v3".into(),
+                flavour: "Retail".into(),
+                zone_id: Some(1505),
+                zone_name: Some("Nagrand Arena".into()),
+                start: 1_797_290_000_450,
+                duration: 123.0,
+                overrun: 3.0,
+                player: Some(NativeSidecarPlayer { spec_id: 254 }),
+                solo_shuffle_timeline: Vec::new(),
+                deaths: Vec::new(),
+                source: NATIVE_SIDECAR_SOURCE.into(),
+                schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+                frame0_utc_ms: 1_797_290_000_450,
+                match_start_utc_ms: Some(1_797_290_000_450),
+                first_round_offset_s: Some(0.0),
+                anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+                video: NativeSidecarVideo {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    codec: "h264".into(),
+                    encoder: "hardware".into(),
+                    audio: "game".into(),
+                },
+                pinned: false,
+                truncated_by_safety_cap: false,
+            },
+        )
+        .unwrap();
+
+        // WarcraftRecorder 2v2 recording starting at 1_797_300_000_000 ms for direct contrast.
+        let wr_mp4 = wr_dir.join("2026-12-14_18-00-00_-_2v2_wr.mp4");
+        let wr_json = wr_dir.join("2026-12-14_18-00-00_-_2v2_wr.json");
+        std::fs::write(&wr_mp4, b"wr-mp4").unwrap();
+        std::fs::write(
+            &wr_json,
+            r#"{"category":"2v2","zoneID":1505,"start":1797300000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let args = Args {
+            data_dir: Some(data.clone()),
+            recording_dir: Some(native_dir.clone()),
+            replays: Some(wr_dir.clone()),
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, data.clone(), Instant::now());
+        assert_eq!(app.replay_default_offset_ms, 2_500);
+
+        let m_native = Arc::new(Match {
+            id: "m-native-playhead".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map: "Nagrand Arena".into(),
+            duration_ms: 120_000,
+            complete: true,
+            rounds: vec![Round {
+                id: "r-native-playhead".into(),
+                date: "12/14/2026 15:13:20.450-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map_id: 1505,
+                duration_ms: 120_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let m_wr = Arc::new(Match {
+            id: "m-wr-playhead".into(),
+            date: "12/14/2026 18:00:00.000-8".into(),
+            bracket: engine::Bracket::Arena2v2,
+            map: "Nagrand Arena".into(),
+            duration_ms: 120_000,
+            complete: true,
+            rounds: vec![Round {
+                id: "r-wr-playhead".into(),
+                date: "12/14/2026 18:00:00.000-8".into(),
+                bracket: engine::Bracket::Arena2v2,
+                map_id: 1505,
+                duration_ms: 120_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.report.matches = vec![m_native, m_wr];
+        app.caches.bump_report();
+        app.sel = Some(0);
+
+        let start = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+
+        // Poll native replay at pos_ms = 30_000: MUST map to (0, 30_000) using 0 ms default,
+        // NOT (0, 27_500) from WarcraftRecorder's +2_500 ms global offset!
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: native_mp4,
+            pos_ms: 30_000,
+            paused: false,
+            connected: true,
+            mapped_round: None,
+            updated_at: Instant::now(),
+        }));
+        app.poll(1.1);
+        assert_eq!(
+            app.replays.live_video_state().and_then(|s| s.mapped_round),
+            Some((0, 30_000)),
+            "F5: native replay live playhead must use 0 ms default, ignoring global WR +2500 ms offset"
+        );
+
+        // Switch to WarcraftRecorder match at pos_ms = 30_000: MUST apply global +2_500 ms -> (0, 27_500).
+        app.sel = Some(1);
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: wr_mp4,
+            pos_ms: 30_000,
+            paused: false,
+            connected: true,
+            mapped_round: None,
+            updated_at: Instant::now(),
+        }));
+        app.poll(1.2);
+        assert_eq!(
+            app.replays.live_video_state().and_then(|s| s.mapped_round),
+            Some((0, 27_500)),
+            "F5: WarcraftRecorder live playhead must still apply global +2500 ms offset"
         );
 
         app.release_background_workers();

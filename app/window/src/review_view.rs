@@ -1848,6 +1848,13 @@ fn verdict_video_dock(
     let mut reset_offset_clicked = false;
     let mut copy_ms: Option<u64> = None;
     let mut open_folder_clicked = false;
+    let mut toggle_pin_clicked = false;
+    let current_match_id = app.current().map(|m| m.id.clone());
+    let is_native_recording =
+        matched.replay.source == engine::local_replays::ReplaySource::NemPvPCoach;
+    let is_pinned = current_match_id
+        .as_deref()
+        .is_some_and(|id| app.is_replay_pinned(id));
 
     let (pill_text, pill_fg, pill_bg, pill_bd) = match resolved.as_ref() {
         Some(Ok(replay_bridge::ResolvedBackend::Mpv(_))) if mpv_connected => {
@@ -2251,7 +2258,54 @@ fn verdict_video_dock(
                                 },
                             );
                         });
-                        ui.label(RichText::new(&file_name).font(mono(10.5)).color(MUTED));
+                        ui.horizontal(|ui| {
+                            let (src_label, src_fg, src_bg, src_bd) = if is_native_recording {
+                                ("Built-in", INFO, WELL, INFO.gamma_multiply(0.55))
+                            } else {
+                                ("WarcraftRecorder", MUTED, WELL, BORDER)
+                            };
+                            let sg = ui.painter().layout_no_wrap(
+                                src_label.into(),
+                                semi(10.5),
+                                src_fg,
+                            );
+                            let (sr, _) = ui.allocate_exact_size(
+                                vec2(sg.size().x + 12.0, 18.0),
+                                Sense::hover(),
+                            );
+                            pill(ui.painter(), sr, src_label, semi(10.5), src_fg, src_bg, src_bd);
+                            ui.label(RichText::new(&file_name).font(mono(10.5)).color(MUTED));
+                        });
+
+                        // Native-only Keep / Pin toggle (zero extra vertical height on verdict_strip).
+                        if is_native_recording {
+                            let (pin_text, pin_fg, pin_fill, pin_bd) = if is_pinned {
+                                (
+                                    "Pinned — protected from cleanup",
+                                    GOLD,
+                                    WELL,
+                                    GOLD.gamma_multiply(0.65),
+                                )
+                            } else {
+                                ("Pin to keep", INK, SURFACE2, BORDER_HI)
+                            };
+                            let pin_btn = egui::Button::new(
+                                RichText::new(pin_text).font(semi(11.5)).color(pin_fg),
+                            )
+                            .fill(pin_fill)
+                            .stroke(Stroke::new(1.0, pin_bd))
+                            .corner_radius(4);
+                            if ui
+                                .add_sized(vec2(ui.available_width(), 24.0), pin_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Protect this built-in recording from automatic storage-cap cleanup (separate from Match Star)",
+                                )
+                                .clicked()
+                            {
+                                toggle_pin_clicked = true;
+                            }
+                        }
 
                         // Optional SyncAlignmentInfo warning banner
                         if let Some(warn) = matched.alignment.warning {
@@ -2550,6 +2604,8 @@ fn verdict_video_dock(
         app.copy_replay_timestamp(ui.ctx(), ms, now);
     } else if open_folder_clicked && let Some(parent) = matched.replay.video_path.parent() {
         crate::paths::open_folder(parent);
+    } else if toggle_pin_clicked && let Some(id) = current_match_id {
+        app.toggle_pin_replay(&id, now);
     }
 }
 

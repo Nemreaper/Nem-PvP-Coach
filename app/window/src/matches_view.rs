@@ -8,7 +8,7 @@ use crate::{
 use eframe::egui::{self, Align2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use engine::{
     Match, Outcome,
-    local_replays::{MatchedReplay, RoundReplayCoverage},
+    local_replays::{MatchedReplay, ReplaySource, RoundReplayCoverage},
 };
 
 pub const RAIL_W: f32 = 216.0;
@@ -125,7 +125,9 @@ fn combo(ui: &mut Ui, id: &str, text: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn filters(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
-    let show_replay_filter = app.replays_dir.is_some() || app.replays.diagnostics().indexed > 0;
+    let show_replay_filter = app.replays_dir.is_some()
+        || app.recording_dir.is_some()
+        || app.replays.diagnostics().indexed > 0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.spacing_mut().interact_size.y = 32.0;
@@ -191,6 +193,7 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
     let scroll = std::mem::take(&mut app.scroll_list);
     let mut open: Option<(usize, Option<usize>)> = None;
     let mut star = None;
+    let mut pin_match_id: Option<String> = None;
     let mut export_idx: Option<usize> = None;
     let player_label: &'static str = app
         .replays
@@ -303,13 +306,16 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
                             let star_resp =
                                 ui.interact(star_rect, row_id.with("star"), Sense::click());
                             let matched_replay = app.replays.matched_for(&m.id);
+                            let is_native_replay = matched_replay
+                                .is_some_and(|mr| mr.replay.source == ReplaySource::NemPvPCoach);
+                            let is_replay_pinned = is_native_replay && app.is_replay_pinned(&m.id);
                             let (seg_click, replay_clicked) = row(
                                 ui,
                                 rect,
                                 m,
                                 row_id,
                                 *mistake_count,
-                                matched_replay.map(|mr| (player_label, mr)),
+                                matched_replay.map(|mr| (player_label, mr, is_replay_pinned)),
                                 selected,
                                 resp.hovered() || star_resp.hovered(),
                                 resp.has_focus(),
@@ -319,6 +325,32 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
                             }
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             resp.context_menu(|ui| {
+                                if is_native_replay {
+                                    let pin_label = if is_replay_pinned {
+                                        "Unpin recording"
+                                    } else {
+                                        "Pin recording"
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(pin_label)
+                                                    .font(body(13.0))
+                                                    .color(if is_replay_pinned { GOLD } else { INK }),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "Protect this built-in recording from automatic storage-cap cleanup",
+                                        )
+                                        .clicked()
+                                    {
+                                        pin_match_id = Some(m.id.clone());
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                }
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -373,6 +405,10 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
         });
     if let Some(id) = star {
         app.toggle_star(&id);
+    }
+    if let Some(id) = pin_match_id {
+        let now = ui.ctx().input(|i| i.time);
+        app.toggle_pin_replay(&id, now);
     }
     if let Some(i) = export_idx
         && let Some(m) = app.report.matches.get(i).cloned()
@@ -459,7 +495,7 @@ fn row(
     m: &Match,
     row_id: egui::Id,
     mistake_count: usize,
-    matched_replay: Option<(&str, &MatchedReplay)>,
+    matched_replay: Option<(&str, &MatchedReplay, bool)>,
     selected: bool,
     hovered: bool,
     focused: bool,
@@ -588,7 +624,7 @@ fn row(
 
     let coach_w = if narrow { 112.0 } else { 124.0 };
     let coach_x = rect.right() - if narrow { 222.0 } else { 268.0 };
-    let covered_rounds = matched_replay.map_or(0, |(_, mr)| {
+    let covered_rounds = matched_replay.map_or(0, |(_, mr, _)| {
         mr.round_coverage
             .iter()
             .filter(|c| matches!(c, RoundReplayCoverage::Covered { .. }))
@@ -597,8 +633,10 @@ fn row(
     let total_rounds = m.rounds.len();
     let partial_shuffle_replay =
         matched_replay.is_some() && shuffle && total_rounds > 1 && covered_rounds < total_rounds;
+    let is_replay_pinned = matched_replay.is_some_and(|(_, _, pinned)| pinned);
     let replay_badge_w = if matched_replay.is_some() {
-        if partial_shuffle_replay { 50.0 } else { 22.0 }
+        let base = if partial_shuffle_replay { 50.0 } else { 22.0 };
+        if is_replay_pinned { base + 26.0 } else { base }
     } else {
         0.0
     };
@@ -646,28 +684,44 @@ fn row(
     }
 
     let mut replay_clicked = false;
-    if let Some((player_name, mr)) = matched_replay {
+    if let Some((player_name, mr, is_pinned)) = matched_replay {
         let file_name = mr
             .replay
             .video_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| mr.replay.video_path.to_string_lossy().into_owned());
+        let src_tag = if mr.replay.source == ReplaySource::NemPvPCoach {
+            if is_pinned {
+                "Built-in recording (Pinned)"
+            } else {
+                "Built-in recording"
+            }
+        } else {
+            "Local replay"
+        };
         let replay_r = Rect::from_min_size(
             pos2(coach_x - 6.0 - replay_badge_w, y - 11.0),
             vec2(replay_badge_w, 22.0),
         );
         let tip = if shuffle && total_rounds > 0 {
             format!(
-                "Local replay · {covered_rounds}/{total_rounds} rounds covered ({player_name}): {file_name}\nClick to open in Review"
+                "{src_tag} · {covered_rounds}/{total_rounds} rounds covered ({player_name}): {file_name}\nClick to open in Review"
             )
         } else {
-            format!("Local replay ({player_name}): {file_name}\nClick to open in Review")
+            format!("{src_tag} ({player_name}): {file_name}\nClick to open in Review")
         };
         let badge_resp = ui
             .interact(replay_r, row_id.with("replay-badge"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tip);
+        let badge_border = if badge_resp.hovered() {
+            if is_pinned { GOLD } else { INFO }
+        } else if is_pinned {
+            GOLD.gamma_multiply(0.75)
+        } else {
+            INFO.gamma_multiply(0.55)
+        };
         p.rect_filled(
             replay_r,
             4.0,
@@ -676,17 +730,10 @@ fn row(
         p.rect_stroke(
             replay_r,
             4.0,
-            Stroke::new(
-                1.0,
-                if badge_resp.hovered() {
-                    INFO
-                } else {
-                    INFO.gamma_multiply(0.55)
-                },
-            ),
+            Stroke::new(1.0, badge_border),
             StrokeKind::Inside,
         );
-        let tri_cx = if partial_shuffle_replay {
+        let tri_cx = if partial_shuffle_replay || is_pinned {
             replay_r.left() + 10.0
         } else {
             replay_r.center().x
@@ -698,13 +745,29 @@ fn row(
             pos2(c.x + 4.5, c.y),
         ];
         p.add(egui::Shape::convex_polygon(tri, INFO, Stroke::NONE));
-        if partial_shuffle_replay {
+        if partial_shuffle_replay && is_pinned {
+            p.text(
+                pos2(replay_r.right() - 5.0, replay_r.center().y),
+                Align2::RIGHT_CENTER,
+                format!("{covered_rounds}/{total_rounds} PIN"),
+                monob(9.5),
+                GOLD,
+            );
+        } else if partial_shuffle_replay {
             p.text(
                 pos2(replay_r.right() - 6.0, replay_r.center().y),
                 Align2::RIGHT_CENTER,
                 format!("{covered_rounds}/{total_rounds}"),
                 monob(10.5),
                 INFO,
+            );
+        } else if is_pinned {
+            p.text(
+                pos2(replay_r.right() - 5.0, replay_r.center().y),
+                Align2::RIGHT_CENTER,
+                "PIN",
+                monob(9.5),
+                GOLD,
             );
         }
         if badge_resp.clicked() {
@@ -826,7 +889,7 @@ fn row(
             Outcome::Draw => "D",
             Outcome::Unknown => "?",
         };
-        let round_cov = matched_replay.and_then(|(_, mr)| mr.round_coverage.get(ri));
+        let round_cov = matched_replay.and_then(|(_, mr, _)| mr.round_coverage.get(ri));
         let is_covered = matches!(round_cov, Some(RoundReplayCoverage::Covered { .. }));
         let cov_note = if partial_shuffle_replay {
             if is_covered {
