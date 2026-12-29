@@ -2,6 +2,12 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.2.2] - 2026-12-29
+
+### Release & Cross-Platform Portability
+- Fixed cross-platform path-separator normalization in `normalize_replay_stem_key` (resolving the macOS failure in `paths::tests::settings_defaults_v110_migration_lenient_player_and_offsets_cap`) so macOS Universal and Windows x64 release builds both pass all tests cleanly.
+- First published `1.2.x` release shipping the complete `v1.2.0` **Arena Mistake Coverage (`RULE_VERSION = 10`)** and **Local WarcraftRecorder Replay Integration** feature set.
+
 ## [1.2.1] - 2026-12-29
 
 ### Release & Public-Mirror Portability

@@ -272,11 +272,10 @@ pub fn clamp_replay_offset_ms(ms: i32) -> i32 {
 }
 
 /// Normalize a replay filename, path, or stem into the canonical ASCII-lowercased `.mp4` stem key.
+/// Splits on both `/` and `\` so Windows and POSIX paths normalize identically on every OS.
 pub fn normalize_replay_stem_key(stem_or_path: &str) -> String {
-    let name = Path::new(stem_or_path)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| stem_or_path.to_string());
+    let trimmed = stem_or_path.trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lower = name.to_ascii_lowercase();
     lower.strip_suffix(".mp4").unwrap_or(&lower).to_string()
 }
@@ -1923,10 +1922,12 @@ mod tests {
         assert!(!dir.join("settings.json.bad").exists());
         assert_eq!(lenient.replay_player, ReplayPlayerKind::Auto);
 
-        // set_replay_offset: lowercased stem key, clamping, 0-removal, and 256-cap pop_first eviction.
+        // set_replay_offset: lowercased stem key (both Windows and POSIX paths), clamping, 0-removal, and 256-cap pop_first eviction.
         let mut s = Settings::default();
         s.set_replay_offset(r"C:\Videos\2026-12-14_Match_A.MP4", 99_999);
         assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&15_000));
+        s.set_replay_offset("/Users/player/Videos/2026-12-14_Match_A.MP4", 12_345);
+        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&12_345));
         s.set_replay_offset("2026-12-14_MATCH_A.mp4", -99_999);
         assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&-15_000));
         s.set_replay_offset("2026-12-14_Match_A", 0);
