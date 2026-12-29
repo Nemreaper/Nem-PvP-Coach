@@ -101,6 +101,9 @@ pub struct Mistake {
     pub spell: Option<String>,
     /// Set for another player's mistake.
     pub who: Option<String>,
+    /// Formatted target label (`"Enemy <ShortSpec>"`, `"Ally <ShortSpec>"`, `"You"`, or `"Unknown"`
+    /// on legacy/non-roster targeted rows). `None` for inherently non-targeted rules.
+    pub target: Option<String>,
     /// Canonical Nem rule slug for calibration and grouping.
     pub rule: Option<String>,
     /// Confidence label (`"High"`, `"Medium"`, or `"Low"`).
@@ -115,6 +118,51 @@ pub struct Mistake {
     pub grouped_text: Option<String>,
 }
 
+fn format_participant(p: &engine::Participant) -> String {
+    match p.side {
+        Side::Owner => "You".into(),
+        Side::Ally => format!("Ally {}", short_label(&p.spec)),
+        Side::Enemy => format!("Enemy {}", short_label(&p.spec)),
+    }
+}
+
+fn is_always_targeted_rule(slug: &str) -> bool {
+    matches!(
+        slug,
+        "ctl.walled"
+            | "ctl.wakeup"
+            | "ctl.stacked"
+            | "ctl.empty"
+            | "clr.linger"
+            | "clr.slow"
+            | "clr.curse"
+            | "clr.curse_slow"
+            | "clr.haven"
+            | "clr.haven_slow"
+            | "brst.sealed"
+            | "brst.bounce"
+            | "brst.evade"
+            | "brst.parry"
+            | "brst.mitigated"
+            | "death.d3"
+            | "kick.miss"
+    )
+}
+
+fn is_never_targeted_rule(slug: &str) -> bool {
+    matches!(
+        slug,
+        "death.d1"
+            | "death.d2"
+            | "trk.calm"
+            | "sav.redline"
+            | "sav.avoid_cc"
+            | "cd.unused"
+            | "cd.shelf"
+            | "brst.solo"
+    )
+}
+
 impl Mistake {
     fn from_engine(m: RoundMistake) -> Self {
         let who = m.actor.map(|p| {
@@ -125,6 +173,15 @@ impl Mistake {
             };
             format!("{side} {}", short_label(&p.spec))
         });
+        let target = if is_never_targeted_rule(&m.rule_slug) {
+            None
+        } else if let Some(p) = &m.target {
+            Some(format_participant(p))
+        } else if is_always_targeted_rule(&m.rule_slug) {
+            Some("Unknown".into())
+        } else {
+            None
+        };
         Self {
             at_ms: m.at_ms,
             cat: m.category.into(),
@@ -134,6 +191,7 @@ impl Mistake {
             tag: m.short_tag,
             spell: m.spell,
             who,
+            target,
             rule: Some(m.rule_slug),
             confidence: m.confidence,
             dismissed: m.dismissed,
@@ -314,5 +372,108 @@ mod tests {
             selected(&list, Some("gone"), 87_251).unwrap().key(),
             list[0].key()
         );
+    }
+
+    #[test]
+    fn t01_target_formatting_legacy_unknown_and_non_targeted_omission() {
+        let enemy_mage = engine::Participant {
+            side: Side::Enemy,
+            slot: 1,
+            spec: engine::Spec {
+                id: 64,
+                class: "Mage".into(),
+                name: "Frost".into(),
+            },
+        };
+        let owner_p = engine::Participant {
+            side: Side::Owner,
+            slot: 1,
+            spec: engine::Spec {
+                id: 254,
+                class: "Hunter".into(),
+                name: "Marksmanship".into(),
+            },
+        };
+        let r = Round {
+            id: "r-target-fmt".into(),
+            kicks: vec![
+                // Legacy/non-roster kick without target_participant -> "Unknown" (C6, B4)
+                engine::Kick {
+                    at_ms: 10_000,
+                    spell: "Counter Shot".into(),
+                    target: enemy_mage.spec.clone(),
+                    target_participant: None,
+                    landed: false,
+                    reason: "The kick was late by 40 ms after Polymorph completed.".into(),
+                    precognition: false,
+                    outcome: Some(engine::KickOutcome::Late {
+                        spell: "Polymorph".into(),
+                        late_ms: 40,
+                    }),
+                },
+                // Roster kick with target_participant -> "Enemy Frost Mage"
+                engine::Kick {
+                    at_ms: 20_000,
+                    spell: "Counter Shot".into(),
+                    target: enemy_mage.spec.clone(),
+                    target_participant: Some(enemy_mage.clone()),
+                    landed: false,
+                    reason: "The kick was late by 40 ms after Polymorph completed.".into(),
+                    precognition: false,
+                    outcome: Some(engine::KickOutcome::Late {
+                        spell: "Polymorph".into(),
+                        late_ms: 40,
+                    }),
+                },
+            ],
+            death_findings: vec![engine::DeathFinding {
+                rule: engine::DeathRule::D2,
+                actor: owner_p.clone(),
+                victim: owner_p,
+                spell_id: 186265,
+                spell: "Aspect of the Turtle".into(),
+                lethal_source: "Chaos Bolt".into(),
+                distance_yd: None,
+                finding: Finding {
+                    round: 1,
+                    at_ms: 40_000,
+                    fact: "Turtle ready when you died.".into(),
+                    tip: "Use Turtle.".into(),
+                    confidence: "High".into(),
+                    ..Default::default()
+                },
+            }],
+            slips: vec![engine::Slip {
+                rule: "sav.redline".into(),
+                at_ms: 30_000,
+                impact: MistakeImpact::Opportunity,
+                confidence: "Medium".into(),
+                spell_id: 109304,
+                spell_name: "Exhilaration".into(),
+                target: None,
+                fact: "Stayed under 35%.".into(),
+                tip: "Use Exhilaration.".into(),
+            }],
+            ..Default::default()
+        };
+        let list = mistakes(&r, false);
+        let legacy_kick = list.iter().find(|m| m.at_ms == 10_000).unwrap();
+        assert_eq!(
+            legacy_kick.target.as_deref(),
+            Some("Unknown"),
+            "C6/B4: legacy/non-roster Kick must render Unknown, never '(slot unknown)'"
+        );
+        let roster_kick = list.iter().find(|m| m.at_ms == 20_000).unwrap();
+        assert_eq!(roster_kick.target.as_deref(), Some("Enemy Frost Mage"));
+        let death_d2 = list
+            .iter()
+            .find(|m| m.rule.as_deref() == Some("death.d2"))
+            .unwrap();
+        assert_eq!(death_d2.target, None, "death.d2 is non-targeted");
+        let redline = list
+            .iter()
+            .find(|m| m.rule.as_deref() == Some("sav.redline"))
+            .unwrap();
+        assert_eq!(redline.target, None, "sav.redline is non-targeted");
     }
 }

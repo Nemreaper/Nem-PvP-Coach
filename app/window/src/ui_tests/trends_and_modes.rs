@@ -411,6 +411,7 @@ fn v6_trends_ui_excludes_v5_rounds_and_shows_clear_notice() {
                     impact: engine::MistakeImpact::High,
                     confidence: "High".into(),
                     spell_id: 24394,
+                    spell_name: "Intimidation".into(),
                     target: None,
                     fact: "Intimidation did nothing. Frost Mage had already taken two stuns."
                         .into(),

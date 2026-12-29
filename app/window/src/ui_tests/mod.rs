@@ -1,5 +1,7 @@
 //! Cross-view UI kittest suites grouped by domain.
+mod arena_mistakes_e2e;
 mod lifecycle_and_recovery;
+mod local_replays_e2e;
 mod navigation_and_views;
 mod trends_and_modes;
 

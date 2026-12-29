@@ -13,6 +13,7 @@ pub use death::{DeathFinding, DeathRule, Participant, Side};
 mod history;
 mod insights;
 mod ledger;
+pub mod local_replays;
 mod parse;
 pub mod replay;
 mod slips;
@@ -45,7 +46,7 @@ pub fn spell_cast_matcher(spell_id: u32) -> (Vec<u32>, bool) {
 pub const DEFAULT_LOGS: &str = "/Applications/World of Warcraft/_retail_/Logs";
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_LOGS: &str = r"C:\Program Files (x86)\World of Warcraft\_retail_\Logs";
-pub const RULE_VERSION: i32 = 9;
+pub const RULE_VERSION: i32 = 10;
 /// Bump when spell data or stored finding rules change in a way that keeps stored rounds valid.
 /// The window reads the logs it still has again; rounds whose logs are gone stay visible.
 pub const DATA_REVISION: u32 = 5;
@@ -330,6 +331,9 @@ pub enum KickOutcome {
     Immune,
     TeammateFirst,
     Penance,
+    ChannelNoInterrupt {
+        spell: String,
+    },
     NoRecentCast,
     NoInterrupt,
     Unknown,
@@ -362,10 +366,12 @@ impl KickOutcome {
                 "NO INTERRUPT".into(),
                 format!("No interrupt on a stopped {spell} cast."),
             ),
-            Self::Penance => ("NO INTERRUPT".into(), "No interrupt on Penance".into()),
-            Self::NoRecentCast => ("NO CAST".into(), "No enemy cast in the prior 5 s".into()),
+            Self::NoRecentCast => (
+                "NO CAST".into(),
+                "Target logged no cast in the prior 5 s".into(),
+            ),
             Self::Interrupted { spell } => ("INTERRUPTED".into(), format!("Interrupted {spell}")),
-            Self::NoInterrupt | Self::Unknown => {
+            Self::Penance | Self::ChannelNoInterrupt { .. } | Self::NoInterrupt | Self::Unknown => {
                 ("NO INTERRUPT".into(), "No interrupt logged".into())
             }
         }
@@ -377,6 +383,10 @@ pub struct Kick {
     pub at_ms: u32,
     pub spell: String,
     pub target: Spec,
+    /// Structured participant target when the kick targeted a roster player.
+    /// `None` for non-roster pet/NPC/missing destinations or legacy stored rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_participant: Option<Participant>,
     pub landed: bool,
     pub reason: String,
     pub precognition: bool,
@@ -394,6 +404,20 @@ impl Kick {
             return o.clone();
         }
         legacy_kick_outcome(self.landed, &self.reason)
+    }
+
+    /// Return the display/tooltip reason, suppressing retired legacy channel-naming strings
+    /// (`Omit-ChKick`) even when rendering an un-normalized in-memory `Round`.
+    pub fn display_reason(&self) -> &str {
+        if analyze::is_deferred_channel_kick(self) {
+            if self.precognition {
+                "No interrupt logged. The target gained Precognition."
+            } else {
+                "No interrupt logged."
+            }
+        } else {
+            &self.reason
+        }
     }
 }
 
@@ -467,6 +491,9 @@ fn legacy_kick_outcome(landed: bool, reason: &str) -> KickOutcome {
             after_ms,
         };
     }
+    if reason.contains("unproven") {
+        return KickOutcome::Unknown;
+    }
     if reason.contains("after Penance began") {
         return KickOutcome::Penance;
     }
@@ -538,6 +565,8 @@ pub struct Slip {
     pub impact: MistakeImpact,
     pub confidence: String,
     pub spell_id: u32,
+    #[serde(default)]
+    pub spell_name: String,
     pub target: Option<Participant>,
     pub fact: String,
     pub tip: String,
@@ -685,16 +714,18 @@ pub enum RuleGroup {
     Survival,
     Interrupt,
     Control,
+    Dispel,
     Cooldowns,
     Trinket,
     Pressure,
 }
 
 impl RuleGroup {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Survival,
         Self::Interrupt,
         Self::Control,
+        Self::Dispel,
         Self::Cooldowns,
         Self::Trinket,
         Self::Pressure,
@@ -705,6 +736,7 @@ impl RuleGroup {
             Self::Survival => "Survival",
             Self::Interrupt => "Interrupt",
             Self::Control => "Control",
+            Self::Dispel => "Dispel",
             Self::Cooldowns => "Cooldowns",
             Self::Trinket => "Trinket",
             Self::Pressure => "Pressure",
@@ -719,91 +751,157 @@ pub struct RuleDescriptor {
     pub group: RuleGroup,
     pub label: &'static str,
     pub summary: &'static str,
+    /// True when backed by at least one recorded positive detection in local 12.1.7 owner-POV logs.
+    pub live_verified: bool,
 }
 
-/// Canonical catalog of all 21 coachable rule slugs across 6 `RuleGroup`s, aligned 1-to-1
+/// Parent -> child rule splits for one-time mute inheritance and legacy `NotFair` fallback.
+pub const RULE_SPLITS: &[(&str, &str)] = &[
+    ("brst.evade", "brst.parry"),
+    ("clr.linger", "clr.curse"),
+    ("clr.slow", "clr.curse_slow"),
+    ("clr.haven", "clr.haven_slow"),
+];
+
+/// Return the legacy parent slug for a split child rule, if any.
+pub fn parent_split_slug(rule: &str) -> Option<&'static str> {
+    RULE_SPLITS
+        .iter()
+        .find_map(|&(parent, child)| (child == rule).then_some(parent))
+}
+
+/// Canonical catalog of coachable rule slugs, aligned 1-to-1
 /// with `RoundMistake.rule_slug` and `CalibrationEntry.rule`.
 pub const COACH_RULES: &[RuleDescriptor] = &[
-    // Survival (5)
+    // Survival (6)
     RuleDescriptor {
         slug: "death.d1",
         group: RuleGroup::Survival,
         label: "Died with immunity ready",
         summary: "Major immunity was estimated ready when you died.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "death.d2",
         group: RuleGroup::Survival,
         label: "Died with personal save ready",
         summary: "Personal defensive was estimated ready when you died.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "death.d3",
         group: RuleGroup::Survival,
         label: "Ally died with external ready",
         summary: "External save was estimated ready when an ally died.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "sav.redline",
         group: RuleGroup::Survival,
         label: "Stayed low with a save ready",
         summary: "Stayed under 35% health while free with a save estimated ready.",
+        live_verified: false,
     },
     RuleDescriptor {
         slug: "sav.double",
         group: RuleGroup::Survival,
         label: "Overlapped two major saves",
         summary: "Two major defensive cooldowns overlapped while healthy.",
+        live_verified: true,
+    },
+    RuleDescriptor {
+        slug: "sav.avoid_cc",
+        group: RuleGroup::Survival,
+        label: "Healer missed self-cast CC stop",
+        summary: "Full casted CC landed with ally below 75% HP and avoidance ready.",
+        live_verified: false,
     },
     // Interrupt (1)
     RuleDescriptor {
         slug: "kick.miss",
         group: RuleGroup::Interrupt,
-        label: "Missed interrupt",
-        summary: "Kick landed late, gave Precognition, or missed an active/stopped cast.",
+        label: "Kick locked nobody out",
+        summary: "Kick landed late, gave Precognition, or hit no interruptible cast on target.",
+        live_verified: true,
     },
-    // Control (7)
+    // Control (5)
     RuleDescriptor {
         slug: "ctl.walled",
         group: RuleGroup::Control,
         label: "Control into DR immunity",
         summary: "Single-target control cast into a DR-immune enemy.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "ctl.wakeup",
         group: RuleGroup::Control,
         label: "Broke teammate control early",
         summary: "Direct hit ended a teammate's breakable control early.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "ctl.stacked",
         group: RuleGroup::Control,
         label: "Stacked same-DR control",
         summary: "Control overlapped an active same-DR control too early.",
+        live_verified: false,
+    },
+    RuleDescriptor {
+        slug: "ctl.blocked",
+        group: RuleGroup::Control,
+        label: "Control countered or whiffed",
+        summary: "Control hit immunity or Grounding, or point-blank AoE hit nobody.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "ctl.empty",
         group: RuleGroup::Control,
         label: "Control found no target aura",
         summary: "Targeted control logged no aura or miss event (low confidence).",
+        live_verified: true,
     },
+    // Dispel (6)
     RuleDescriptor {
         slug: "clr.slow",
-        group: RuleGroup::Control,
+        group: RuleGroup::Dispel,
         label: "Slow cleanse on teammate",
         summary: "Removable control was dispelled after 2.5 s+ while free.",
+        live_verified: false,
     },
     RuleDescriptor {
         slug: "clr.linger",
-        group: RuleGroup::Control,
+        group: RuleGroup::Dispel,
         label: "Teammate left in dispelable CC",
         summary: "Teammate sat in removable control with dispel estimated ready.",
+        live_verified: false,
+    },
+    RuleDescriptor {
+        slug: "clr.curse",
+        group: RuleGroup::Dispel,
+        label: "Skipped decurse",
+        summary: "Teammate kept Hex or a relevant curse with decurse ready.",
+        live_verified: false,
+    },
+    RuleDescriptor {
+        slug: "clr.curse_slow",
+        group: RuleGroup::Dispel,
+        label: "Slow decurse",
+        summary: "Curse removed after avoidable free delay.",
+        live_verified: false,
     },
     RuleDescriptor {
         slug: "clr.haven",
-        group: RuleGroup::Control,
-        label: "Blessing of Sanctuary missed or late",
-        summary: "Stunned teammate sat without Blessing of Sanctuary estimated ready.",
+        group: RuleGroup::Dispel,
+        label: "Missed Blessing of Sanctuary",
+        summary: "Stunned teammate received no Blessing of Sanctuary while ready.",
+        live_verified: false,
+    },
+    RuleDescriptor {
+        slug: "clr.haven_slow",
+        group: RuleGroup::Dispel,
+        label: "Slow Sanctuary",
+        summary: "Stunned teammate cleared after 2 s+ free delay.",
+        live_verified: false,
     },
     // Cooldowns (2)
     RuleDescriptor {
@@ -811,12 +909,14 @@ pub const COACH_RULES: &[RuleDescriptor] = &[
         group: RuleGroup::Cooldowns,
         label: "Priority cooldown unused",
         summary: "Priority ability was never cast while estimated ready all round.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "cd.shelf",
         group: RuleGroup::Cooldowns,
         label: "Cooldown left on the shelf",
         summary: "Used ability sat estimated ready for 60 s+ net of control.",
+        live_verified: true,
     },
     // Trinket (2)
     RuleDescriptor {
@@ -824,37 +924,64 @@ pub const COACH_RULES: &[RuleDescriptor] = &[
         group: RuleGroup::Trinket,
         label: "Medallion in a quiet moment",
         summary: "Medallion spent while team was healthy with no burst active.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "trk.held",
         group: RuleGroup::Trinket,
         label: "Held Medallion through fatal CC",
         summary: "Died (or ally died while healing) in hard CC with Medallion and a save ready.",
+        live_verified: false,
     },
-    // Pressure (4)
+    // Pressure (7)
+    RuleDescriptor {
+        slug: "brst.whiff",
+        group: RuleGroup::Pressure,
+        label: "Offensive ability missed everyone",
+        summary: "Targeted or cone offensive cast logged no hit, absorb, or miss.",
+        live_verified: false,
+    },
+    RuleDescriptor {
+        slug: "brst.mitigated",
+        group: RuleGroup::Pressure,
+        label: "Offensive cast into major DR",
+        summary: "High-impact attack started into 40%+ damage reduction.",
+        live_verified: true,
+    },
     RuleDescriptor {
         slug: "brst.sealed",
         group: RuleGroup::Pressure,
         label: "Offensive cooldown into immunity",
         summary: "Major offensive cast into an active damage immunity.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "brst.bounce",
         group: RuleGroup::Pressure,
         label: "Hard cast reflected",
         summary: "Hard-cast spell reflected into Spell Reflection or Nether Ward.",
+        live_verified: false,
     },
     RuleDescriptor {
         slug: "brst.evade",
         group: RuleGroup::Pressure,
-        label: "Melee hits into avoidance",
-        summary: "Physical melee attacks dodged or parried into Evasion or Die by the Sword.",
+        label: "Attacks dodged into Evasion",
+        summary: "Physical attacks dodged into Evasion.",
+        live_verified: true,
+    },
+    RuleDescriptor {
+        slug: "brst.parry",
+        group: RuleGroup::Pressure,
+        label: "Melee hits into parry",
+        summary: "Melee attacks parried into Die by the Sword.",
+        live_verified: true,
     },
     RuleDescriptor {
         slug: "brst.solo",
         group: RuleGroup::Pressure,
         label: "Solo burst into free healer",
         summary: "3v3 major offensive into a free enemy healer with no follow-up.",
+        live_verified: true,
     },
 ];
 
@@ -892,6 +1019,11 @@ pub struct MistakeFilter {
 /// Rule 1 (Primary): Exact 4-tuple equality `(round_id, at_ms, rule, text)` always matches.
 /// Rule 2 (Fallback): Fires if and only if `stored_triple_count == 1 && current_triple_count == 1`
 /// for `(round_id, at_ms, rule)`, where `current_triple_count` is the owner-only pre-exclusion count.
+/// Rule 3 (Legacy Split Fallback, C8): If no exact or triple match exists for a split child rule,
+/// count ALL stored entries matching `(round_id, at_ms, parent)` before checking the verdict, and
+/// inherit only when `current_triple_count == 1`, that parent count is exactly `1`, and that single
+/// matching entry has verdict `CalibrationVerdict::NotFair`.
+#[allow(clippy::too_many_arguments)]
 pub fn match_calibration_index<T>(
     entries: &[T],
     round_id: &str,
@@ -900,6 +1032,7 @@ pub fn match_calibration_index<T>(
     text: &str,
     current_triple_count: usize,
     key_of: impl Fn(&T) -> (&str, u32, &str, &str),
+    verdict_of: impl Fn(&T) -> CalibrationVerdict,
 ) -> Option<usize> {
     if let Some(idx) = entries
         .iter()
@@ -911,16 +1044,38 @@ pub fn match_calibration_index<T>(
         return None;
     }
     let mut found: Option<usize> = None;
+    let mut same_rule_count = 0usize;
     for (idx, e) in entries.iter().enumerate() {
         let (e_round, e_at, e_rule, _) = key_of(e);
         if e_round == round_id && e_at == at_ms && e_rule == rule {
-            if found.is_some() {
-                return None;
-            }
+            same_rule_count += 1;
             found = Some(idx);
         }
     }
-    found
+    if same_rule_count == 1 {
+        return found;
+    }
+    if same_rule_count > 1 {
+        return None;
+    }
+    if let Some(parent) = parent_split_slug(rule) {
+        let mut parent_count = 0usize;
+        let mut parent_idx: Option<usize> = None;
+        for (idx, e) in entries.iter().enumerate() {
+            let (e_round, e_at, e_rule, _) = key_of(e);
+            if e_round == round_id && e_at == at_ms && e_rule == parent {
+                parent_count += 1;
+                parent_idx = Some(idx);
+            }
+        }
+        if parent_count == 1
+            && let Some(idx) = parent_idx
+            && verdict_of(&entries[idx]) == CalibrationVerdict::NotFair
+        {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Canonical mistake projection produced by `engine::round_mistakes` for both Trends and Review.
@@ -933,6 +1088,9 @@ pub struct RoundMistake {
     pub spell: Option<String>,
     /// `None` for the owner's own mistakes; `Some(participant)` for lobby teammate/enemy death findings.
     pub actor: Option<Participant>,
+    /// Target participant of the mistake when applicable (slips, kicks, and deaths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Participant>,
     /// Repeat-habit title used by Trends I2.
     pub kind_title: String,
     /// One factual sentence for Review cards and timeline tooltips.

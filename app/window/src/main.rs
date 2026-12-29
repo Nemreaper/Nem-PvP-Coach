@@ -11,6 +11,7 @@ mod logger_addon;
 mod matches_view;
 mod model;
 mod paths;
+mod replay_bridge;
 mod review_view;
 mod self_update;
 mod settings_view;
@@ -45,6 +46,7 @@ fn window_icon() -> eframe::egui::IconData {
 pub struct Args {
     pub data_dir: Option<std::path::PathBuf>,
     pub logs: Option<std::path::PathBuf>,
+    pub replays: Option<std::path::PathBuf>,
     pub no_detect: bool,
     pub shot: Option<std::path::PathBuf>,
     pub select: Option<String>,
@@ -78,6 +80,7 @@ where
         match k.as_str() {
             "--data-dir" => a.data_dir = Some(v().into()),
             "--logs" => a.logs = Some(v().into()),
+            "--replays" => a.replays = Some(v().into()),
             "--no-detect" => a.no_detect = true,
             "--shot" => a.shot = Some(v().into()),
             "--select" => a.select = Some(v()),
@@ -170,6 +173,7 @@ mod tests {
         let a = parse_args_from(std::iter::empty::<&str>());
         assert!(a.data_dir.is_none());
         assert!(a.logs.is_none());
+        assert!(a.replays.is_none());
         assert!(!a.no_detect);
         assert!(a.shot.is_none());
         assert!(a.select.is_none());
@@ -194,6 +198,8 @@ mod tests {
             "data/dir",
             "--logs",
             "wow/Logs",
+            "--replays",
+            "wr/Videos",
             "--no-detect",
             "--shot",
             "out/shot.png",
@@ -224,6 +230,7 @@ mod tests {
         ]);
         assert_eq!(a.data_dir, Some(std::path::PathBuf::from("data/dir")));
         assert_eq!(a.logs, Some(std::path::PathBuf::from("wow/Logs")));
+        assert_eq!(a.replays, Some(std::path::PathBuf::from("wr/Videos")));
         assert!(a.no_detect);
         assert_eq!(a.shot, Some(std::path::PathBuf::from("out/shot.png")));
         assert_eq!(a.select.as_deref(), Some("match-42"));

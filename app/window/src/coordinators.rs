@@ -5,15 +5,26 @@
 //!   and toast outcome translation.
 //! - `LoggerState`: companion `NemPvPLogger` addon path, mode toggles, and install/update/remove state.
 //! - `ViewCaches`: `report_gen` counter and cached view projections behind one `bump_report()` invariant.
+#[cfg(test)]
+use crate::replay_bridge::ProcessLauncher;
 use crate::{
     app::{MatchesCache, Toast, TrendsCache},
     export::{self, ExportOutcome},
     logger_addon::{self, AddonStatus},
     model,
-    paths::LogModes,
+    paths::{LogModes, ReplayPlayerKind},
+    replay_bridge::{
+        self, LaunchOutcome, LiveVideoState, PlayerBridge, ReplayLaunchError, ResolvedBackend,
+    },
 };
 use eframe::egui;
-use engine::{Match, replay::RoundSnapshot};
+use engine::{
+    Match,
+    local_replays::{MatchedReplay, ReplayIndex, ReplayScanDiagnostics},
+    replay::RoundSnapshot,
+};
+#[cfg(test)]
+use std::sync::{Mutex, atomic::AtomicUsize};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -23,6 +34,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    time::{Duration, Instant, SystemTime},
 };
 
 const TIMELINE_CACHE_CAP: usize = 8;
@@ -605,6 +617,675 @@ impl ViewCaches {
     }
 }
 
+const REPLAY_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const REPLAY_DRAG_SEEK_THROTTLE_S: f64 = 0.10;
+
+enum ReplayWorkerReq {
+    SetDir {
+        gen_id: u64,
+        dir: Option<PathBuf>,
+    },
+    Rescan {
+        gen_id: u64,
+    },
+    ResolvePlayer {
+        gen_id: u64,
+        kind: ReplayPlayerKind,
+        custom_exe: Option<String>,
+    },
+}
+
+enum ReplayWorkerRes {
+    Scanned {
+        gen_id: u64,
+        result: Result<ReplayIndex, String>,
+    },
+    Cleared {
+        gen_id: u64,
+    },
+    PlayerResolved {
+        gen_id: u64,
+        result: Result<ResolvedBackend, ReplayLaunchError>,
+    },
+}
+
+fn dir_modified_time(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).ok().and_then(|m| m.modified().ok())
+}
+
+struct PendingLaunch {
+    kind: ReplayPlayerKind,
+    custom_exe: Option<String>,
+    custom_args: String,
+    video_path: PathBuf,
+    target_ms: u64,
+}
+
+/// Off-UI-thread coordinator for WarcraftRecorder Local Replay indexing, lazy mtime refresh,
+/// match-to-sidecar linking, and process-isolated external player control (`ADR-0004`/`ADR-0005`).
+pub(crate) struct ReplayCoordinator {
+    dir: Option<PathBuf>,
+    index: Arc<ReplayIndex>,
+    matched: HashMap<String, MatchedReplay>,
+    diagnostics: ReplayScanDiagnostics,
+    last_error: Option<String>,
+    index_gen: u64,
+    replay_gen: u64,
+    matched_index_gen: u64,
+    matched_report_gen: u64,
+    next_scan_gen: u64,
+    pending_scan_gen: u64,
+    completed_scan_gen: u64,
+    player_kind: ReplayPlayerKind,
+    player_custom_exe: Option<String>,
+    cached_backend: Option<Result<ResolvedBackend, ReplayLaunchError>>,
+    next_player_gen: u64,
+    pending_player_gen: u64,
+    completed_player_gen: u64,
+    pending_launch: Option<PendingLaunch>,
+    req_tx: Option<mpsc::Sender<ReplayWorkerReq>>,
+    res_rx: mpsc::Receiver<ReplayWorkerRes>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    bridge: PlayerBridge,
+    live_video_state: Option<LiveVideoState>,
+    last_drag_seek_at: Option<f64>,
+    #[cfg(test)]
+    player_resolve_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    player_resolve_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+    #[cfg(test)]
+    test_backend_override: Option<Result<ResolvedBackend, ReplayLaunchError>>,
+    #[cfg(test)]
+    test_live_state_override: bool,
+}
+
+/// Player selection parameters passed to `ReplayCoordinator::launch_or_seek`.
+pub(crate) struct ReplayPlayerConfig<'a> {
+    pub kind: ReplayPlayerKind,
+    pub custom_exe: Option<&'a str>,
+    pub custom_args: &'a str,
+}
+
+impl ReplayCoordinator {
+    pub(crate) fn spawn(
+        ctx: egui::Context,
+        dir: Option<PathBuf>,
+        watch_mtime: bool,
+        player_kind: ReplayPlayerKind,
+        player_custom_exe: Option<String>,
+    ) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<ReplayWorkerReq>();
+        let (res_tx, res_rx) = mpsc::channel::<ReplayWorkerRes>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let ctx_worker = ctx.clone();
+        #[cfg(test)]
+        let player_resolve_count = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let resolve_count_worker = Arc::clone(&player_resolve_count);
+        #[cfg(test)]
+        let player_resolve_threads = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(test)]
+        let resolve_threads_worker = Arc::clone(&player_resolve_threads);
+
+        let handle = std::thread::Builder::new()
+            .name("replays".into())
+            .spawn(move || {
+                let mut active_dir: Option<PathBuf> = None;
+                let mut last_mtime: Option<SystemTime> = None;
+                let mut last_check = Instant::now();
+                let mut auto_gen: u64 = 0;
+
+                while !stop_worker.load(Ordering::Acquire) {
+                    let mut pending_set: Option<(u64, Option<PathBuf>)> = None;
+                    let mut pending_rescan: Option<u64> = None;
+                    let mut pending_player: Option<(u64, ReplayPlayerKind, Option<String>)> = None;
+                    let mut ingest = |req: ReplayWorkerReq| match req {
+                        ReplayWorkerReq::SetDir { gen_id, dir } => {
+                            pending_set = Some((gen_id, dir));
+                            pending_rescan = None;
+                        }
+                        ReplayWorkerReq::Rescan { gen_id } => {
+                            if let Some((ref mut g, _)) = pending_set {
+                                *g = (*g).max(gen_id);
+                            } else {
+                                pending_rescan = Some(gen_id);
+                            }
+                        }
+                        ReplayWorkerReq::ResolvePlayer {
+                            gen_id,
+                            kind,
+                            custom_exe,
+                        } => {
+                            pending_player = Some((gen_id, kind, custom_exe));
+                        }
+                    };
+
+                    match req_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(first) => {
+                            ingest(first);
+                            while let Ok(next) = req_rx.try_recv() {
+                                ingest(next);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    if let Some((gen_id, kind, custom_exe)) = pending_player {
+                        #[cfg(test)]
+                        {
+                            resolve_count_worker.fetch_add(1, Ordering::AcqRel);
+                            resolve_threads_worker
+                                .lock()
+                                .unwrap()
+                                .push(std::thread::current().id());
+                        }
+                        let result =
+                            replay_bridge::resolve_player_backend(kind, custom_exe.as_deref());
+                        if res_tx
+                            .send(ReplayWorkerRes::PlayerResolved { gen_id, result })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        ctx_worker.request_repaint();
+                    }
+
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    if let Some((gen_id, new_dir)) = pending_set {
+                        active_dir = new_dir;
+                        last_check = Instant::now();
+                        match active_dir.as_deref() {
+                            Some(d) => {
+                                last_mtime = dir_modified_time(d);
+                                let result =
+                                    engine::local_replays::scan_dir(d).map_err(|e| e.to_string());
+                                if res_tx
+                                    .send(ReplayWorkerRes::Scanned { gen_id, result })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                ctx_worker.request_repaint();
+                            }
+                            None => {
+                                last_mtime = None;
+                                if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
+                                    break;
+                                }
+                                ctx_worker.request_repaint();
+                            }
+                        }
+                        continue;
+                    }
+
+                    if let Some(gen_id) = pending_rescan {
+                        last_check = Instant::now();
+                        if let Some(d) = active_dir.as_deref() {
+                            last_mtime = dir_modified_time(d);
+                            let result =
+                                engine::local_replays::scan_dir(d).map_err(|e| e.to_string());
+                            if res_tx
+                                .send(ReplayWorkerRes::Scanned { gen_id, result })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx_worker.request_repaint();
+                        } else if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if watch_mtime
+                        && last_check.elapsed() >= REPLAY_MTIME_POLL_INTERVAL
+                        && let Some(d) = active_dir.as_deref()
+                    {
+                        last_check = Instant::now();
+                        let cur_mtime = dir_modified_time(d);
+                        if cur_mtime != last_mtime {
+                            last_mtime = cur_mtime;
+                            let result =
+                                engine::local_replays::scan_dir(d).map_err(|e| e.to_string());
+                            auto_gen = auto_gen.wrapping_add(1);
+                            if res_tx
+                                .send(ReplayWorkerRes::Scanned { gen_id: 0, result })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx_worker.request_repaint();
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let on_ipc_event: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            ctx.request_repaint();
+        });
+
+        let mut coord = Self {
+            dir: None,
+            index: Arc::new(ReplayIndex::default()),
+            matched: HashMap::new(),
+            diagnostics: ReplayScanDiagnostics::default(),
+            last_error: None,
+            index_gen: 0,
+            replay_gen: 0,
+            matched_index_gen: u64::MAX,
+            matched_report_gen: u64::MAX,
+            next_scan_gen: 0,
+            pending_scan_gen: 0,
+            completed_scan_gen: 0,
+            player_kind,
+            player_custom_exe: player_custom_exe.clone(),
+            cached_backend: None,
+            next_player_gen: 0,
+            pending_player_gen: 0,
+            completed_player_gen: 0,
+            pending_launch: None,
+            req_tx: Some(req_tx),
+            res_rx,
+            stop,
+            handle,
+            bridge: PlayerBridge::new(on_ipc_event),
+            live_video_state: None,
+            last_drag_seek_at: None,
+            #[cfg(test)]
+            player_resolve_count,
+            #[cfg(test)]
+            player_resolve_threads,
+            #[cfg(test)]
+            test_backend_override: None,
+            #[cfg(test)]
+            test_live_state_override: false,
+        };
+        coord.request_resolve_player(player_kind, player_custom_exe);
+        if dir.is_some() {
+            coord.set_dir(dir);
+        }
+        coord
+    }
+
+    /// Schedule off-UI-thread player backend detection / validation on the `"replays"` worker.
+    pub(crate) fn request_resolve_player(
+        &mut self,
+        kind: ReplayPlayerKind,
+        custom_exe: Option<String>,
+    ) {
+        self.player_kind = kind;
+        self.player_custom_exe = custom_exe.clone();
+        self.next_player_gen = self.next_player_gen.wrapping_add(1).max(1);
+        let gen_id = self.next_player_gen;
+        self.pending_player_gen = gen_id;
+        if let Some(tx) = &self.req_tx {
+            let _ = tx.send(ReplayWorkerReq::ResolvePlayer {
+                gen_id,
+                kind,
+                custom_exe,
+            });
+        }
+    }
+
+    pub(crate) fn set_dir(&mut self, dir: Option<PathBuf>) {
+        self.dir = dir.clone();
+        self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
+        let gen_id = self.next_scan_gen;
+        self.pending_scan_gen = gen_id;
+        if dir.is_none() {
+            self.index = Arc::new(ReplayIndex::default());
+            self.matched.clear();
+            self.diagnostics = ReplayScanDiagnostics::default();
+            self.last_error = None;
+            self.index_gen = self.index_gen.wrapping_add(1);
+            self.replay_gen = self.replay_gen.wrapping_add(1);
+            self.completed_scan_gen = gen_id;
+        }
+        if let Some(tx) = &self.req_tx {
+            let _ = tx.send(ReplayWorkerReq::SetDir { gen_id, dir });
+        }
+    }
+
+    pub(crate) fn request_rescan(&mut self) {
+        self.request_resolve_player(self.player_kind, self.player_custom_exe.clone());
+        if self.dir.is_none() {
+            return;
+        }
+        self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
+        let gen_id = self.next_scan_gen;
+        self.pending_scan_gen = gen_id;
+        if let Some(tx) = &self.req_tx {
+            let _ = tx.send(ReplayWorkerReq::Rescan { gen_id });
+        }
+    }
+
+    pub(crate) fn is_scan_idle(&self) -> bool {
+        self.completed_scan_gen >= self.pending_scan_gen
+            && self.completed_player_gen >= self.pending_player_gen
+    }
+
+    pub(crate) fn replay_gen(&self) -> u64 {
+        self.replay_gen
+    }
+
+    pub(crate) fn diagnostics(&self) -> &ReplayScanDiagnostics {
+        &self.diagnostics
+    }
+
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(crate) fn matched_for(&self, match_id: &str) -> Option<&MatchedReplay> {
+        self.matched.get(match_id)
+    }
+
+    pub(crate) fn is_mpv_connected(&self) -> bool {
+        self.live_video_state.as_ref().is_some_and(|s| s.connected)
+            || self.bridge.is_mpv_connected()
+    }
+
+    pub(crate) fn live_video_state(&self) -> Option<&LiveVideoState> {
+        self.live_video_state.as_ref()
+    }
+
+    /// Read the cached player backend resolved on the background worker thread.
+    /// Strictly in-memory: performs ZERO filesystem or `PATH` probing on the UI thread (`F3`).
+    pub(crate) fn cached_backend(&self) -> Option<&Result<ResolvedBackend, ReplayLaunchError>> {
+        #[cfg(test)]
+        if let Some(over) = &self.test_backend_override {
+            return Some(over);
+        }
+        self.cached_backend.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn player_resolve_count_for_test(&self) -> usize {
+        self.player_resolve_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn player_resolve_threads_for_test(&self) -> Vec<std::thread::ThreadId> {
+        self.player_resolve_threads.lock().unwrap().clone()
+    }
+
+    /// Non-blocking poll draining background replay scans, rebuilding match links when either
+    /// the replay index or `report_gen` changes, dispatching any queued launch once player
+    /// resolution settles (`B2`), and draining `"mpv-ipc"` live playback status.
+    pub(crate) fn poll(
+        &mut self,
+        matches: &[Arc<Match>],
+        report_gen: u64,
+        current_match: Option<&Arc<Match>>,
+        offset_for_stem: impl Fn(&str) -> i32,
+    ) -> Option<Result<LaunchOutcome, ReplayLaunchError>> {
+        let mut index_changed = false;
+        let mut player_updated = false;
+        while let Ok(msg) = self.res_rx.try_recv() {
+            match msg {
+                ReplayWorkerRes::Scanned { gen_id, result } => {
+                    if gen_id > 0 {
+                        self.completed_scan_gen = self.completed_scan_gen.max(gen_id);
+                    }
+                    match result {
+                        Ok(idx) => {
+                            self.diagnostics = idx.diagnostics.clone();
+                            self.index = Arc::new(idx);
+                            self.last_error = None;
+                        }
+                        Err(e) => {
+                            self.index = Arc::new(ReplayIndex::default());
+                            self.diagnostics = ReplayScanDiagnostics::default();
+                            self.last_error = Some(e);
+                        }
+                    }
+                    self.index_gen = self.index_gen.wrapping_add(1);
+                    index_changed = true;
+                }
+                ReplayWorkerRes::Cleared { gen_id } => {
+                    if gen_id > 0 {
+                        self.completed_scan_gen = self.completed_scan_gen.max(gen_id);
+                    }
+                    self.index = Arc::new(ReplayIndex::default());
+                    self.diagnostics = ReplayScanDiagnostics::default();
+                    self.last_error = None;
+                    self.index_gen = self.index_gen.wrapping_add(1);
+                    index_changed = true;
+                }
+                ReplayWorkerRes::PlayerResolved { gen_id, result } => {
+                    self.completed_player_gen = self.completed_player_gen.max(gen_id);
+                    if gen_id >= self.pending_player_gen {
+                        self.cached_backend = Some(result);
+                        player_updated = true;
+                    }
+                }
+            }
+        }
+
+        let mut queued_launch_outcome = None;
+        if player_updated
+            && self.completed_player_gen >= self.pending_player_gen
+            && let Some(pending) = self.pending_launch.take()
+            && let Some(backend_res) = self.cached_backend().cloned()
+        {
+            queued_launch_outcome = Some(self.dispatch_with_backend(
+                backend_res,
+                pending.kind,
+                pending.custom_exe.as_deref(),
+                &pending.custom_args,
+                &pending.video_path,
+                pending.target_ms,
+                false,
+            ));
+        }
+
+        if index_changed
+            || self.matched_index_gen != self.index_gen
+            || self.matched_report_gen != report_gen
+        {
+            self.rebuild_matches(matches, report_gen);
+        }
+
+        let _ = self.bridge.poll_ipc();
+        #[cfg(test)]
+        let keep_test_live = self.test_live_state_override;
+        #[cfg(not(test))]
+        let keep_test_live = false;
+
+        if !keep_test_live {
+            self.live_video_state = self.bridge.live_video_state().cloned();
+        }
+
+        if let Some(live) = self.live_video_state.as_mut() {
+            live.mapped_round = current_match
+                .and_then(|m| self.matched.get(&m.id).map(|mr| (m, mr)))
+                .filter(|(_, mr)| mr.replay.video_path == live.video_path)
+                .and_then(|(m, mr)| {
+                    let offset = offset_for_stem(&mr.replay.stem_key);
+                    engine::local_replays::inverse_map_video_ms(
+                        &mr.replay,
+                        &m.rounds,
+                        live.pos_ms as i64,
+                        offset,
+                    )
+                });
+        }
+        queued_launch_outcome
+    }
+
+    fn rebuild_matches(&mut self, matches: &[Arc<Match>], report_gen: u64) {
+        self.matched.clear();
+        for m in matches {
+            if let Some(mr) = engine::local_replays::match_replay_for_match(&self.index, m) {
+                self.matched.insert(m.id.clone(), mr);
+            }
+        }
+        self.diagnostics.matched = self.matched.len();
+        self.matched_index_gen = self.index_gen;
+        self.matched_report_gen = report_gen;
+        self.replay_gen = self.replay_gen.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_with_backend(
+        &mut self,
+        backend_res: Result<ResolvedBackend, ReplayLaunchError>,
+        kind: ReplayPlayerKind,
+        custom_exe: Option<&str>,
+        custom_args: &str,
+        video_path: &Path,
+        target_ms: u64,
+        requeue_on_unavailable: bool,
+    ) -> Result<LaunchOutcome, ReplayLaunchError> {
+        let backend = match backend_res {
+            Ok(b) => b,
+            Err(err) => {
+                if requeue_on_unavailable {
+                    self.request_resolve_player(kind, custom_exe.map(ToOwned::to_owned));
+                }
+                return Err(err);
+            }
+        };
+        let res = self
+            .bridge
+            .launch_or_seek(&backend, video_path, target_ms, custom_args);
+        if matches!(res, Err(ReplayLaunchError::SpawnFailed(_))) {
+            self.request_resolve_player(kind, custom_exe.map(ToOwned::to_owned));
+        }
+        res
+    }
+
+    /// Launch or seek `video_path` at `target_ms`, enforcing the `100 ms` (~10 Hz) drag-seek gate.
+    /// Strictly non-blocking (`B2`): NEVER calls `resolve_player_backend` on the UI thread; if
+    /// resolution is pending or uncached, queues `pending_launch` for dispatch in `poll()`.
+    /// Returns `Ok(None)` when a drag seek was throttled or the launch was queued pending resolve.
+    pub(crate) fn launch_or_seek(
+        &mut self,
+        cfg: ReplayPlayerConfig<'_>,
+        video_path: &Path,
+        target_ms: u64,
+        is_drag: bool,
+        now: f64,
+    ) -> Result<Option<LaunchOutcome>, ReplayLaunchError> {
+        if is_drag {
+            if self
+                .last_drag_seek_at
+                .is_some_and(|last| (now - last) < REPLAY_DRAG_SEEK_THROTTLE_S)
+            {
+                return Ok(None);
+            }
+            self.last_drag_seek_at = Some(now);
+        } else {
+            self.last_drag_seek_at = None;
+        }
+
+        #[cfg(test)]
+        let has_test_override = self.test_backend_override.is_some();
+        #[cfg(not(test))]
+        let has_test_override = false;
+
+        let cache_ready = has_test_override
+            || (self.completed_player_gen >= self.pending_player_gen
+                && self.cached_backend.is_some()
+                && self.player_kind == cfg.kind
+                && self.player_custom_exe.as_deref() == cfg.custom_exe);
+
+        if !cache_ready {
+            if self.completed_player_gen >= self.pending_player_gen
+                || self.player_kind != cfg.kind
+                || self.player_custom_exe.as_deref() != cfg.custom_exe
+            {
+                self.request_resolve_player(cfg.kind, cfg.custom_exe.map(ToOwned::to_owned));
+            }
+            self.pending_launch = Some(PendingLaunch {
+                kind: cfg.kind,
+                custom_exe: cfg.custom_exe.map(ToOwned::to_owned),
+                custom_args: cfg.custom_args.to_string(),
+                video_path: video_path.to_path_buf(),
+                target_ms,
+            });
+            return Ok(None);
+        }
+
+        self.pending_launch = None;
+        let backend_res = self
+            .cached_backend()
+            .cloned()
+            .expect("cache_ready guarantees cached_backend is Some");
+        self.dispatch_with_backend(
+            backend_res,
+            cfg.kind,
+            cfg.custom_exe,
+            cfg.custom_args,
+            video_path,
+            target_ms,
+            true,
+        )
+        .map(Some)
+    }
+
+    pub(crate) fn toggle_pause(&mut self) -> bool {
+        let toggled = self.bridge.toggle_pause();
+        #[cfg(test)]
+        if toggled && self.test_live_state_override {
+            self.live_video_state = self.bridge.live_video_state().cloned();
+        }
+        toggled
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.req_tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.bridge.shutdown();
+        self.live_video_state = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_launcher_for_test(&mut self, launcher: Arc<dyn ProcessLauncher>) {
+        self.bridge.set_launcher_for_test(launcher);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_video_state_for_test(&mut self, state: Option<LiveVideoState>) {
+        self.test_live_state_override = state.is_some();
+        self.live_video_state = state.clone();
+        self.bridge.set_live_video_state_for_test(state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resolved_backend_for_test(
+        &mut self,
+        backend: Option<Result<ResolvedBackend, ReplayLaunchError>>,
+    ) {
+        self.test_backend_override = backend;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_ipc_commands_for_test(&self) -> &[String] {
+        self.bridge.recorded_ipc_commands()
+    }
+}
+
+impl Drop for ReplayCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,6 +1390,300 @@ mod tests {
         assert_eq!(logger.status, AddonStatus::NotInstalled);
         assert!(!logger.just_installed);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_coordinator_scans_off_thread_throttles_drag_and_exposes_test_seams() {
+        use crate::replay_bridge::MockProcessLauncher;
+
+        let dir = std::env::temp_dir().join(format!("mc-coord-replays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("2026-12-14_15-13-20_-_3v3.mp4");
+        let sidecar = dir.join("2026-12-14_15-13-20_-_3v3.json");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+        std::fs::write(
+            &sidecar,
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        let m = Arc::new(Match {
+            id: "m-3v3-coord".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map: "Nagrand Arena".into(),
+            duration_ms: 120_000,
+            complete: true,
+            rounds: vec![engine::Round {
+                id: "r1".into(),
+                date: "12/14/2026 15:13:20.450-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map_id: 1505,
+                duration_ms: 120_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let matches = vec![Arc::clone(&m)];
+
+        let ctx = egui::Context::default();
+        let mut coord =
+            ReplayCoordinator::spawn(ctx, Some(dir.clone()), false, ReplayPlayerKind::Auto, None);
+        let launcher = Arc::new(MockProcessLauncher::new());
+        coord.set_launcher_for_test(launcher.clone());
+        coord.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from(
+            "mpv.exe",
+        )))));
+
+        // Wait for background scan completion.
+        let start = Instant::now();
+        while !coord.is_scan_idle() {
+            coord.poll(&matches, 1, Some(&m), |_| 0);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        coord.poll(&matches, 1, Some(&m), |_| 0);
+        assert_eq!(coord.diagnostics().indexed, 1);
+        assert_eq!(coord.diagnostics().matched, 1);
+        assert!(coord.matched_for("m-3v3-coord").is_some());
+
+        // Drag-seek throttling: 1st drag at t=1.0 launches, 2nd at t=1.05 throttles,
+        // 3rd at t=1.12 fires, release (!is_drag) at t=1.14 fires immediately.
+        let cfg = || ReplayPlayerConfig {
+            kind: ReplayPlayerKind::Auto,
+            custom_exe: None,
+            custom_args: "",
+        };
+        let r1 = coord
+            .launch_or_seek(cfg(), &mp4, 10_000, true, 1.00)
+            .unwrap();
+        assert!(r1.is_some());
+        let r2 = coord
+            .launch_or_seek(cfg(), &mp4, 15_000, true, 1.05)
+            .unwrap();
+        assert!(r2.is_none(), "drag seek within 100 ms must throttle");
+        let r3 = coord
+            .launch_or_seek(cfg(), &mp4, 20_000, true, 1.12)
+            .unwrap();
+        assert!(r3.is_some());
+        let r4 = coord
+            .launch_or_seek(cfg(), &mp4, 25_000, false, 1.14)
+            .unwrap();
+        assert!(r4.is_some(), "drag release must fire immediately");
+        assert_eq!(
+            launcher.calls().len(),
+            1,
+            "mpv spawns once then seeks over IPC"
+        );
+        assert_eq!(coord.recorded_ipc_commands_for_test().len(), 2);
+
+        // N2: Exercise set_live_video_state_for_test seam and inverse round mapping.
+        coord.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4.clone(),
+            pos_ms: 30_450,
+            paused: false,
+            connected: true,
+            mapped_round: None,
+        }));
+        coord.poll(&matches, 1, Some(&m), |_| 0);
+        assert_eq!(
+            coord.live_video_state().and_then(|s| s.mapped_round),
+            Some((0, 30_000))
+        );
+        assert!(coord.toggle_pause());
+        assert_eq!(coord.live_video_state().map(|s| s.paused), Some(true));
+
+        coord.shutdown();
+        assert_eq!(launcher.termination_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f3_cached_player_resolution_runs_off_thread_and_refreshes_on_pref_rescan_and_failure() {
+        use crate::replay_bridge::MockProcessLauncher;
+
+        let dir = std::env::temp_dir().join(format!("mc-coord-f3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("match.mp4");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut coord =
+            ReplayCoordinator::spawn(ctx, None, false, ReplayPlayerKind::OsDefault, None);
+        let launcher = Arc::new(MockProcessLauncher::new());
+        coord.set_launcher_for_test(launcher.clone());
+
+        let wait_idle = |c: &mut ReplayCoordinator| {
+            let start = Instant::now();
+            while !c.is_scan_idle() {
+                c.poll(&[], 0, None, |_| 0);
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            c.poll(&[], 0, None, |_| 0);
+        };
+
+        // 1. Initial startup resolution runs once on the background worker.
+        wait_idle(&mut coord);
+        assert_eq!(coord.player_resolve_count_for_test(), 1);
+        assert_eq!(
+            coord.cached_backend(),
+            Some(&Ok(ResolvedBackend::OsDefault))
+        );
+
+        // 2. Repeated UI queries read in-memory cache ONLY (zero filesystem/PATH probes).
+        for _ in 0..100 {
+            assert_eq!(
+                coord.cached_backend(),
+                Some(&Ok(ResolvedBackend::OsDefault))
+            );
+        }
+        assert_eq!(
+            coord.player_resolve_count_for_test(),
+            1,
+            "F3: cached_backend() must never re-probe PATH on repeated UI reads"
+        );
+
+        // 3. Preference change refreshes off-thread once.
+        coord.request_resolve_player(
+            ReplayPlayerKind::Custom,
+            Some(r"C:\bad\script.bat".to_string()),
+        );
+        wait_idle(&mut coord);
+        assert_eq!(coord.player_resolve_count_for_test(), 2);
+        assert!(matches!(
+            coord.cached_backend(),
+            Some(Err(ReplayLaunchError::UnsafeShellScript(_)))
+        ));
+
+        // 4. Explicit Rescan refreshes off-thread once.
+        coord.request_rescan();
+        wait_idle(&mut coord);
+        assert_eq!(coord.player_resolve_count_for_test(), 3);
+
+        // 5. Launch failure triggers background player refresh.
+        coord.request_resolve_player(ReplayPlayerKind::OsDefault, None);
+        wait_idle(&mut coord);
+        assert_eq!(coord.player_resolve_count_for_test(), 4);
+        launcher.set_fail_with(Some("simulated spawn failure".into()));
+        let err = coord.launch_or_seek(
+            ReplayPlayerConfig {
+                kind: ReplayPlayerKind::OsDefault,
+                custom_exe: None,
+                custom_args: "",
+            },
+            &mp4,
+            5_000,
+            false,
+            1.0,
+        );
+        assert!(matches!(err, Err(ReplayLaunchError::SpawnFailed(_))));
+        wait_idle(&mut coord);
+        assert_eq!(
+            coord.player_resolve_count_for_test(),
+            5,
+            "F3: launch failure must trigger background player re-resolution"
+        );
+
+        coord.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b2_launch_while_resolve_pending_never_resolves_on_ui_thread_and_dispatches_in_poll() {
+        use crate::replay_bridge::MockProcessLauncher;
+
+        let ui_thread = std::thread::current().id();
+        let dir = std::env::temp_dir().join(format!("mc-coord-b2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = dir.join("queued.mp4");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut coord =
+            ReplayCoordinator::spawn(ctx, None, false, ReplayPlayerKind::OsDefault, None);
+        let launcher = Arc::new(MockProcessLauncher::new());
+        coord.set_launcher_for_test(launcher.clone());
+
+        // Trigger a fresh pending resolve right before launching (simulating Watch/V right
+        // after startup, Rescan, or preference change).
+        coord.request_resolve_player(ReplayPlayerKind::OsDefault, None);
+        let count_before_ui_call = coord.player_resolve_count_for_test();
+
+        // Call launch_or_seek on the UI thread while resolution is pending:
+        // must queue immediately with Ok(None) and NEVER run resolve_player_backend on UI thread.
+        let immediate = coord
+            .launch_or_seek(
+                ReplayPlayerConfig {
+                    kind: ReplayPlayerKind::OsDefault,
+                    custom_exe: None,
+                    custom_args: "",
+                },
+                &mp4,
+                12_345,
+                false,
+                1.0,
+            )
+            .unwrap();
+        assert!(
+            immediate.is_none(),
+            "B2: launch while resolve pending must queue instead of blocking UI thread"
+        );
+        assert!(
+            launcher.calls().is_empty(),
+            "B2: launch must wait until PlayerResolved arrives in poll()"
+        );
+
+        // Supersede queued launch with a newer target while still pending -> latest wins.
+        let superseded = coord
+            .launch_or_seek(
+                ReplayPlayerConfig {
+                    kind: ReplayPlayerKind::OsDefault,
+                    custom_exe: None,
+                    custom_args: "",
+                },
+                &mp4,
+                54_321,
+                false,
+                1.1,
+            )
+            .unwrap();
+        assert!(superseded.is_none());
+
+        // Poll until the background worker delivers PlayerResolved and dispatches the queued launch.
+        let start = Instant::now();
+        let mut dispatched = None;
+        while dispatched.is_none() {
+            if let Some(res) = coord.poll(&[], 0, None, |_| 0) {
+                dispatched = Some(res);
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "B2: queued launch did not dispatch after PlayerResolved"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            dispatched,
+            Some(Ok(LaunchOutcome::OpenedWithoutSeek { target_ms: 54_321 })),
+            "B2: latest queued launch must dispatch once PlayerResolved settles"
+        );
+        assert_eq!(launcher.calls().len(), 1);
+        assert!(coord.player_resolve_count_for_test() >= count_before_ui_call);
+        let threads = coord.player_resolve_threads_for_test();
+        assert!(!threads.is_empty());
+        assert!(
+            threads.iter().all(|&tid| tid != ui_thread),
+            "B2: ZERO resolve_player_backend invocations may occur on the UI thread"
+        );
+
+        coord.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

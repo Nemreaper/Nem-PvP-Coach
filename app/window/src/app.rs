@@ -1,13 +1,19 @@
 //! App state: the four tabs, focused coordinators, and lifecycle.
+#[cfg(test)]
+use crate::replay_bridge::{LiveVideoState, ProcessLauncher, ResolvedBackend};
 use crate::{
     Args,
     coordinators::{
-        ExportCoordinator, LoggerState, RoundSliceKey, SourceAvailability, TimelineLoader,
-        TimelineState, ViewCaches,
+        ExportCoordinator, LoggerState, ReplayCoordinator, ReplayPlayerConfig, RoundSliceKey,
+        SourceAvailability, TimelineLoader, TimelineState, ViewCaches,
     },
     matches_view::{ROW_H, SHUFFLE_ROW_H},
     model,
-    paths::{self, CalibrationStore, CalibrationVerdict, ImpactFilter, LogModes, Settings},
+    paths::{
+        self, CalibrationStore, CalibrationVerdict, ImpactFilter, LogModes, ReplayPlayerKind,
+        Settings,
+    },
+    replay_bridge::{self, LaunchOutcome, ReplayLaunchError},
     theme::install,
     updater::Updater,
     util::{
@@ -17,9 +23,12 @@ use crate::{
     worker::{self, Cmd, Msg, Worker},
 };
 use eframe::egui;
-use engine::{Match, Outcome, Report, Round};
+use engine::{
+    Match, Outcome, Report, Round,
+    local_replays::{MatchedReplay, RoundReplayCoverage},
+};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
@@ -169,6 +178,7 @@ pub struct Filters {
     pub map: Option<String>,
     pub result: Option<Outcome>,
     pub mistakes_only: bool,
+    pub has_replay: bool,
     pub oldest_first: bool,
 }
 
@@ -176,6 +186,7 @@ pub struct Filters {
 pub(crate) struct MatchesCacheKey {
     pub report_gen: u64,
     pub filter_gen: u64,
+    pub replay_gen: u64,
     pub matches_len: usize,
     pub first_id: Option<String>,
     pub last_id: Option<String>,
@@ -185,6 +196,7 @@ pub(crate) struct MatchesCacheKey {
     pub map: Option<String>,
     pub result: Option<Outcome>,
     pub mistakes_only: bool,
+    pub has_replay: bool,
     pub oldest_first: bool,
     pub starred: Vec<String>,
 }
@@ -296,6 +308,18 @@ pub struct App {
     pub matchup_by_spec: bool,
     pub show_low: bool,
     pub logs: Option<PathBuf>,
+    pub replays_dir: Option<PathBuf>,
+    pub(crate) replays_dir_cli_override: bool,
+    pub replay_player: ReplayPlayerKind,
+    pub replay_custom_exe: Option<String>,
+    /// Raw un-trimmed text-edit buffer for Custom player executable path while editing (`F4`).
+    pub replay_custom_exe_draft: String,
+    pub replay_custom_args: String,
+    pub replay_lead_in_secs: u8,
+    pub replay_default_offset_ms: i32,
+    pub replay_follow_video: bool,
+    pub replay_offsets: BTreeMap<String, i32>,
+    pub(crate) last_observed_video_round: Option<(PathBuf, usize)>,
     pub(crate) logger: LoggerState,
     pub folder: Folder,
     pub log_files: usize,
@@ -310,6 +334,7 @@ pub struct App {
     /// Match whose "not every round logged" strip was closed.
     pub(crate) strip_closed: Option<String>,
     pub(crate) timelines: TimelineLoader,
+    pub(crate) replays: ReplayCoordinator,
     pub(crate) exports: ExportCoordinator,
     pub(crate) caches: ViewCaches,
     pub(crate) zoom: Option<f32>,
@@ -324,6 +349,8 @@ pub struct App {
     pub(crate) worker: Worker,
     pub updater: Updater,
     pub(crate) scroll_list: bool,
+    /// Countdown frames to scroll Settings ScrollArea to the Local Replays card (`--page settings --tab replays`).
+    pub(crate) scroll_settings_to_replays: u8,
     pub(crate) started: Instant,
     pub(crate) first_frame: bool,
     pub(crate) load_ms: f64,
@@ -406,6 +433,27 @@ impl App {
         let logger_skipped = settings.logger_skipped;
         let log_modes = settings.log_modes;
         let logger = LoggerState::new(addons_dir, logger_skipped, log_modes);
+        let replays_dir_cli_override = args.replays.is_some();
+        let replays_dir = args
+            .replays
+            .clone()
+            .or_else(|| settings.replays_dir.clone())
+            .or_else(|| {
+                if args.no_detect {
+                    None
+                } else {
+                    paths::detect_warcraft_recorder_replays_dir()
+                }
+            });
+        let replay_player = settings.replay_player;
+        let replay_custom_exe = settings.replay_custom_exe.clone();
+        let replay_custom_exe_draft = replay_custom_exe.clone().unwrap_or_default();
+        let replay_custom_args = settings.replay_custom_args.clone();
+        let replay_lead_in_secs = paths::clamp_replay_lead_in(settings.replay_lead_in_secs);
+        let replay_default_offset_ms =
+            paths::clamp_replay_offset_ms(settings.replay_default_offset_ms);
+        let replay_follow_video = settings.replay_follow_video;
+        let replay_offsets = settings.replay_offsets.clone();
         // P2-2: Move startup SQLite load off the UI thread; the worker sends Msg::InitialReport first.
         let worker = worker::spawn(
             cc.egui_ctx.clone(),
@@ -414,6 +462,13 @@ impl App {
             args.shot.is_none(),
         );
         let timelines = TimelineLoader::spawn(cc.egui_ctx.clone());
+        let replays = ReplayCoordinator::spawn(
+            cc.egui_ctx.clone(),
+            replays_dir.clone(),
+            args.shot.is_none(),
+            replay_player,
+            replay_custom_exe.clone(),
+        );
         let exports = ExportCoordinator::new();
         let updater = Updater::spawn(cc.egui_ctx.clone(), !cfg!(test) && args.shot.is_none());
         let (calibration, calibration_notice) = match CalibrationStore::load_with_notice(&data) {
@@ -449,6 +504,7 @@ impl App {
                 map: None,
                 result: None,
                 mistakes_only: false,
+                has_replay: false,
                 oldest_first: false,
             },
             starred: settings.starred,
@@ -474,6 +530,17 @@ impl App {
                 Folder::Missing
             },
             logs,
+            replays_dir,
+            replays_dir_cli_override,
+            replay_player,
+            replay_custom_exe,
+            replay_custom_exe_draft,
+            replay_custom_args,
+            replay_lead_in_secs,
+            replay_default_offset_ms,
+            replay_follow_video,
+            replay_offsets,
+            last_observed_video_round: None,
             logger,
             log_files: 0,
             importing: None,
@@ -486,6 +553,7 @@ impl App {
             confirm_reset: false,
             strip_closed: None,
             timelines,
+            replays,
             exports,
             caches: ViewCaches::default(),
             zoom: args.zoom,
@@ -500,6 +568,13 @@ impl App {
             worker,
             updater,
             scroll_list: true,
+            scroll_settings_to_replays: if args.page.as_deref() == Some("settings")
+                && args.tab.as_deref() == Some("replays")
+            {
+                3
+            } else {
+                0
+            },
             started,
             first_frame: true,
             load_ms: 0.0,
@@ -793,6 +868,7 @@ impl App {
             && f.spec.as_ref().is_none_or(|s| &m.own.label() == s)
             && f.map.as_ref().is_none_or(|x| &m.map == x)
             && (!f.mistakes_only || crate::model::count_filtered(m, &self.mistake_filter()) > 0)
+            && (!f.has_replay || self.replays.matched_for(&m.id).is_some())
     }
 
     /// Indexes of the listed matches, in the order shown.
@@ -813,6 +889,7 @@ impl App {
         let k = &cache.key;
         k.report_gen == self.caches.report_gen()
             && k.filter_gen == self.filter_gen
+            && k.replay_gen == self.replays.replay_gen()
             && k.matches_len == self.report.matches.len()
             && k.first_id.as_deref() == self.report.matches.first().map(|m| m.id.as_str())
             && k.last_id.as_deref() == self.report.matches.last().map(|m| m.id.as_str())
@@ -822,6 +899,7 @@ impl App {
             && k.map == self.filters.map
             && k.result == self.filters.result
             && k.mistakes_only == self.filters.mistakes_only
+            && k.has_replay == self.filters.has_replay
             && k.oldest_first == self.filters.oldest_first
             && k.starred == self.starred
     }
@@ -834,6 +912,7 @@ impl App {
         let key = MatchesCacheKey {
             report_gen: self.caches.report_gen(),
             filter_gen: self.filter_gen,
+            replay_gen: self.replays.replay_gen(),
             matches_len: self.report.matches.len(),
             first_id: self.report.matches.first().map(|m| m.id.clone()),
             last_id: self.report.matches.last().map(|m| m.id.clone()),
@@ -843,6 +922,7 @@ impl App {
             map: self.filters.map.clone(),
             result: self.filters.result,
             mistakes_only: self.filters.mistakes_only,
+            has_replay: self.filters.has_replay,
             oldest_first: self.filters.oldest_first,
             starred: self.starred.clone(),
         };
@@ -920,6 +1000,7 @@ impl App {
                 || f.result.is_some_and(|want| outcome(m) != want)
                 || f.spec.as_ref().is_some_and(|s| m.own.label() != *s)
                 || f.map.as_ref().is_some_and(|x| &m.map != x)
+                || (f.has_replay && self.replays.matched_for(&m.id).is_none())
             {
                 continue;
             }
@@ -1235,6 +1316,7 @@ impl App {
         self.reset_failed = false;
         self.exports.invalidate_source_cache();
         self.clear_failed_snapshot();
+        self.replays.request_rescan();
         let _ = self.worker.send(Cmd::Refresh);
     }
 
@@ -1275,6 +1357,7 @@ impl App {
     pub(crate) fn release_background_workers(&mut self) {
         self.worker.shutdown();
         self.timelines.shutdown();
+        self.replays.shutdown();
         self.updater.shutdown_check_worker();
     }
 
@@ -1288,6 +1371,13 @@ impl App {
             self.shot.is_none(),
         );
         self.timelines = TimelineLoader::spawn(ctx.clone());
+        self.replays = ReplayCoordinator::spawn(
+            ctx.clone(),
+            self.replays_dir.clone(),
+            self.shot.is_none(),
+            self.replay_player,
+            self.replay_custom_exe.clone(),
+        );
         self.updater.restart_check_worker();
     }
 
@@ -1394,6 +1484,27 @@ impl App {
             self.toast = Some(toast);
         }
         self.poll_timelines();
+        let current_match = self.current().cloned();
+        let offsets = &self.replay_offsets;
+        let default_offset = self.replay_default_offset_ms;
+        let queued_launch = self.replays.poll(
+            &self.report.matches,
+            self.caches.report_gen(),
+            current_match.as_ref(),
+            |stem| {
+                offsets
+                    .get(stem)
+                    .copied()
+                    .map(paths::clamp_replay_offset_ms)
+                    .unwrap_or_else(|| paths::clamp_replay_offset_ms(default_offset))
+            },
+        );
+        if let Some(res) = queued_launch {
+            self.handle_replay_launch_result(res.map(Some), now);
+        }
+        if self.replays.live_video_state().is_none_or(|s| !s.connected) {
+            self.last_observed_video_round = None;
+        }
         loop {
             match self.worker.rx.try_recv() {
                 Ok(msg) => match msg {
@@ -1665,6 +1776,335 @@ impl App {
         self.exports
             .start_export(m, self.data.clone(), self.logs.clone(), ctx);
     }
+
+    // ---------------------------------------------------------------- local replays
+
+    pub fn choose_replays_folder(&mut self) {
+        if self.updater.install_in_progress() {
+            return;
+        }
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose your WarcraftRecorder recordings folder")
+            .pick_folder()
+        {
+            self.set_replays_folder(Some(p));
+        }
+    }
+
+    pub fn set_replays_folder(&mut self, dir: Option<PathBuf>) {
+        self.replays_dir = dir.clone();
+        self.replays_dir_cli_override = false;
+        let saved = dir.clone();
+        let _ = self.update_settings(|s| {
+            s.replays_dir = saved;
+        });
+        self.replays.set_dir(dir);
+    }
+
+    pub fn auto_detect_replays_folder(&mut self, now: f64) {
+        match paths::detect_warcraft_recorder_replays_dir() {
+            Some(dir) => {
+                self.set_replays_folder(Some(dir));
+                self.toast = Some(Toast::info("Detected WarcraftRecorder replay folder.", now));
+            }
+            None => {
+                self.toast = Some(Toast::export_warning(
+                    "Could not auto-detect a WarcraftRecorder replay folder.",
+                    now,
+                ));
+            }
+        }
+    }
+
+    pub fn clear_replays_folder(&mut self) {
+        self.set_replays_folder(None);
+    }
+
+    pub fn rescan_replays(&mut self) {
+        self.replays.request_rescan();
+    }
+
+    pub fn set_replay_player(&mut self, kind: ReplayPlayerKind) {
+        if self.replay_player == kind {
+            return;
+        }
+        self.replay_player = kind;
+        self.replays
+            .request_resolve_player(kind, self.replay_custom_exe.clone());
+        let _ = self.update_settings(|s| {
+            s.replay_player = kind;
+        });
+    }
+
+    /// Update the raw un-trimmed Custom executable text buffer while typing (`F4`).
+    /// Trims and persists only on focus loss (`commit_replay_custom_exe`) so spaces can be typed.
+    pub fn set_replay_custom_exe_draft(&mut self, draft: String) {
+        if self.replay_custom_exe_draft == draft {
+            return;
+        }
+        self.replay_custom_exe_draft = draft.clone();
+        self.replays
+            .request_resolve_player(self.replay_player, Some(draft));
+    }
+
+    /// Trim and persist the Custom executable draft (called on text-edit focus loss).
+    pub fn commit_replay_custom_exe(&mut self) {
+        let draft = self.replay_custom_exe_draft.clone();
+        self.set_replay_custom_exe(Some(draft));
+    }
+
+    pub fn set_replay_custom_exe(&mut self, exe: Option<String>) {
+        let normalized = exe.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        self.replay_custom_exe_draft = normalized.clone().unwrap_or_default();
+        if self.replay_custom_exe == normalized {
+            self.replays
+                .request_resolve_player(self.replay_player, self.replay_custom_exe.clone());
+            return;
+        }
+        self.replay_custom_exe = normalized.clone();
+        self.replays
+            .request_resolve_player(self.replay_player, self.replay_custom_exe.clone());
+        let _ = self.update_settings(|s| {
+            s.replay_custom_exe = normalized;
+        });
+    }
+
+    pub fn set_replay_custom_args(&mut self, args: String) {
+        if self.replay_custom_args == args {
+            return;
+        }
+        self.replay_custom_args = args.clone();
+        let _ = self.update_settings(|s| {
+            s.replay_custom_args = args;
+        });
+    }
+
+    pub fn set_replay_lead_in(&mut self, secs: u8) {
+        let clamped = paths::clamp_replay_lead_in(secs);
+        if self.replay_lead_in_secs == clamped {
+            return;
+        }
+        self.replay_lead_in_secs = clamped;
+        let _ = self.update_settings(|s| {
+            s.replay_lead_in_secs = clamped;
+        });
+    }
+
+    pub fn set_replay_default_offset_ms(&mut self, ms: i32) {
+        let clamped = paths::clamp_replay_offset_ms(ms);
+        if self.replay_default_offset_ms == clamped {
+            return;
+        }
+        self.replay_default_offset_ms = clamped;
+        let _ = self.update_settings(|s| {
+            s.replay_default_offset_ms = clamped;
+        });
+    }
+
+    pub fn set_replay_follow_video(&mut self, follow: bool) {
+        if self.replay_follow_video == follow {
+            return;
+        }
+        self.replay_follow_video = follow;
+        let _ = self.update_settings(|s| {
+            s.replay_follow_video = follow;
+        });
+    }
+
+    pub fn replay_offset_for_stem(&self, stem_key: &str) -> i32 {
+        let key = paths::normalize_replay_stem_key(stem_key);
+        self.replay_offsets
+            .get(&key)
+            .copied()
+            .map(paths::clamp_replay_offset_ms)
+            .unwrap_or_else(|| paths::clamp_replay_offset_ms(self.replay_default_offset_ms))
+    }
+
+    pub fn current_matched_replay(&self) -> Option<&MatchedReplay> {
+        let m = self.current()?;
+        self.replays.matched_for(&m.id)
+    }
+
+    pub fn replay_target_for_at_ms(
+        &self,
+        at_ms: u32,
+        apply_lead_in: bool,
+    ) -> Option<(PathBuf, u64)> {
+        let m = self.current()?;
+        let mr = self.replays.matched_for(&m.id)?;
+        let ri = self.round.min(m.rounds.len().saturating_sub(1));
+        let RoundReplayCoverage::Covered { round_base_ms } = *mr.round_coverage.get(ri)? else {
+            return None;
+        };
+        let offset_ms = self.replay_offset_for_stem(&mr.replay.stem_key);
+        let seek_ms = engine::local_replays::forward_seek_ms(
+            round_base_ms,
+            at_ms,
+            offset_ms,
+            self.replay_lead_in_secs,
+            apply_lead_in,
+            mr.replay.duration_s,
+        );
+        Some((mr.replay.video_path.clone(), seek_ms))
+    }
+
+    pub fn current_replay_target_ms(&self, apply_lead_in: bool) -> Option<(PathBuf, u64)> {
+        let m = self.current()?;
+        let ri = self.round.min(m.rounds.len().saturating_sub(1));
+        let r = m.rounds.get(ri)?;
+        let at_ms = self
+            .focus
+            .as_ref()
+            .filter(|f| f.round == ri)
+            .map(|f| f.at_ms)
+            .unwrap_or_else(|| {
+                let filter = self.mistake_filter();
+                crate::model::mistakes_filtered(r, self.lobby, &filter)
+                    .first()
+                    .map(|x| x.at_ms)
+                    .unwrap_or(r.duration_ms)
+            });
+        self.replay_target_for_at_ms(at_ms, apply_lead_in)
+    }
+
+    pub fn launch_or_seek_replay_at(
+        &mut self,
+        at_ms: u32,
+        apply_lead_in: bool,
+        is_drag: bool,
+        now: f64,
+    ) {
+        let Some((video_path, target_ms)) = self.replay_target_for_at_ms(at_ms, apply_lead_in)
+        else {
+            return;
+        };
+        self.dispatch_replay_seek(&video_path, target_ms, is_drag, now);
+    }
+
+    pub fn launch_or_seek_replay(&mut self, apply_lead_in: bool, is_drag: bool, now: f64) {
+        let Some((video_path, target_ms)) = self.current_replay_target_ms(apply_lead_in) else {
+            return;
+        };
+        self.dispatch_replay_seek(&video_path, target_ms, is_drag, now);
+    }
+
+    fn dispatch_replay_seek(
+        &mut self,
+        video_path: &std::path::Path,
+        target_ms: u64,
+        is_drag: bool,
+        now: f64,
+    ) {
+        let kind = self.replay_player;
+        let custom_exe = self.replay_custom_exe.clone();
+        let custom_args = self.replay_custom_args.clone();
+        let res = self.replays.launch_or_seek(
+            ReplayPlayerConfig {
+                kind,
+                custom_exe: custom_exe.as_deref(),
+                custom_args: &custom_args,
+            },
+            video_path,
+            target_ms,
+            is_drag,
+            now,
+        );
+        self.handle_replay_launch_result(res, now);
+    }
+
+    fn handle_replay_launch_result(
+        &mut self,
+        res: Result<Option<LaunchOutcome>, ReplayLaunchError>,
+        now: f64,
+    ) {
+        match res {
+            Ok(Some(LaunchOutcome::OpenedWithoutSeek { target_ms })) => {
+                let ts = replay_bridge::format_mm_ss(target_ms);
+                self.toast = Some(Toast::info(
+                    format!("Opened replay in OS default player. Jump to {ts}."),
+                    now,
+                ));
+            }
+            Ok(
+                Some(LaunchOutcome::LaunchedWithSeek { .. })
+                | Some(LaunchOutcome::LiveSeeked { .. })
+                | None,
+            ) => {}
+            Err(ReplayLaunchError::MissingFile(p)) => {
+                self.toast = Some(Toast::export_warning(
+                    ReplayLaunchError::MissingFile(p).to_string(),
+                    now,
+                ));
+                self.replays.request_rescan();
+            }
+            Err(err) => {
+                self.toast = Some(Toast::export_warning(err.to_string(), now));
+            }
+        }
+    }
+
+    pub fn toggle_replay_pause(&mut self) -> bool {
+        self.replays.toggle_pause()
+    }
+
+    pub fn nudge_replay_offset(&mut self, delta_ms: i32, now: f64) {
+        let Some(stem) = self
+            .current_matched_replay()
+            .map(|mr| mr.replay.stem_key.clone())
+        else {
+            return;
+        };
+        let current = self.replay_offset_for_stem(&stem);
+        let next = paths::clamp_replay_offset_ms(current.saturating_add(delta_ms));
+        if let Ok(updated) = self.update_settings(|s| {
+            s.set_replay_offset(&stem, next);
+        }) {
+            self.replay_offsets = updated.replay_offsets;
+        } else {
+            let mut tmp = Settings {
+                replay_default_offset_ms: self.replay_default_offset_ms,
+                replay_offsets: self.replay_offsets.clone(),
+                ..Settings::default()
+            };
+            tmp.set_replay_offset(&stem, next);
+            self.replay_offsets = tmp.replay_offsets;
+        }
+        if self.replays.is_mpv_connected() {
+            self.launch_or_seek_replay(true, false, now);
+        }
+    }
+
+    pub fn copy_replay_timestamp(&mut self, ctx: &egui::Context, target_ms: u64, now: f64) {
+        let ts = replay_bridge::format_mm_ss(target_ms);
+        ctx.copy_text(ts.clone());
+        self.toast = Some(Toast::info(format!("Copied timestamp {ts}"), now));
+    }
+
+    #[cfg(test)]
+    pub fn set_launcher_for_test(&mut self, launcher: Arc<dyn ProcessLauncher>) {
+        self.replays.set_launcher_for_test(launcher);
+    }
+
+    #[cfg(test)]
+    pub fn set_live_video_state_for_test(&mut self, state: Option<LiveVideoState>) {
+        self.replays.set_live_video_state_for_test(state);
+    }
+
+    #[cfg(test)]
+    pub fn set_resolved_backend_for_test(
+        &mut self,
+        backend: Option<Result<ResolvedBackend, ReplayLaunchError>>,
+    ) {
+        self.replays.set_resolved_backend_for_test(backend);
+    }
+
+    #[cfg(test)]
+    pub fn recorded_ipc_commands_for_test(&self) -> &[String] {
+        self.replays.recorded_ipc_commands_for_test()
+    }
 }
 
 fn watching(files: usize) -> String {
@@ -1714,6 +2154,9 @@ impl App {
         if self.report.matches.is_empty() {
             if let Some(p) = &args.page {
                 self.page = page_named(p);
+                if p == "settings" && args.tab.as_deref() == Some("replays") {
+                    self.scroll_settings_to_replays = 3;
+                }
             }
             return;
         }
@@ -1735,6 +2178,9 @@ impl App {
         }
         if let Some(p) = &args.page {
             self.page = page_named(p);
+            if p == "settings" && args.tab.as_deref() == Some("replays") {
+                self.scroll_settings_to_replays = 3;
+            }
         }
         if let Some(r) = args.round {
             self.round = r.saturating_sub(1);
@@ -1779,5 +2225,116 @@ fn page_named(name: &str) -> Page {
         "trends" => Page::Trends,
         "settings" => Page::Settings,
         _ => Page::Matches,
+    }
+}
+
+#[cfg(test)]
+mod replay_lifecycle_tests {
+    use super::*;
+    use crate::replay_bridge::MockProcessLauncher;
+
+    #[test]
+    fn cli_replays_override_does_not_overwrite_settings_and_missing_mp4_triggers_rescan() {
+        let base = std::env::temp_dir().join(format!("mc-app-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let saved_dir = base.join("saved_replays");
+        let cli_dir = base.join("cli_replays");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&saved_dir).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+
+        let init = Settings {
+            replays_dir: Some(saved_dir.clone()),
+            ..Settings::default()
+        };
+        init.save(&data).unwrap();
+
+        let mp4 = cli_dir.join("2026-12-14_15-13-20_-_3v3.mp4");
+        let json = cli_dir.join("2026-12-14_15-13-20_-_3v3.json");
+        std::fs::write(&mp4, b"fake-mp4").unwrap();
+        std::fs::write(
+            &json,
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0,"overrun":3}"#,
+        )
+        .unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = Args {
+            data_dir: Some(data.clone()),
+            replays: Some(cli_dir.clone()),
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, data.clone(), Instant::now());
+        assert_eq!(app.replays_dir.as_deref(), Some(cli_dir.as_path()));
+        assert!(app.replays_dir_cli_override);
+        // Confirm settings.json was NOT overwritten by --replays.
+        let persisted = Settings::load(&data).unwrap();
+        assert_eq!(persisted.replays_dir.as_deref(), Some(saved_dir.as_path()));
+
+        // Seed a matching 3v3 match and exercise App test seams (N2).
+        let launcher = Arc::new(MockProcessLauncher::new());
+        app.set_launcher_for_test(launcher.clone());
+        app.set_resolved_backend_for_test(Some(Ok(ResolvedBackend::Mpv(PathBuf::from("mpv.exe")))));
+        app.report.matches = vec![Arc::new(Match {
+            id: "m-3v3-app".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map: "Nagrand Arena".into(),
+            duration_ms: 120_000,
+            complete: true,
+            rounds: vec![Round {
+                id: "r1".into(),
+                date: "12/14/2026 15:13:20.450-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map_id: 1505,
+                duration_ms: 120_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })];
+        app.caches.bump_report();
+        app.sel = Some(0);
+        app.set_focus(0, 30_000, 1.0);
+
+        let start = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+        assert!(app.current_matched_replay().is_some());
+
+        // Delete the .mp4 mid-session and launch -> warning toast + rescan without panic.
+        std::fs::remove_file(&mp4).unwrap();
+        app.launch_or_seek_replay(true, false, 2.0);
+        assert_eq!(app.toast.as_ref().map(|t| t.kind), Some(ToastKind::Warning));
+        let start2 = Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(2.1);
+            assert!(start2.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(2.1);
+        assert!(app.current_matched_replay().is_none());
+
+        // Exercise App::set_live_video_state_for_test seam directly (N2).
+        app.set_live_video_state_for_test(Some(LiveVideoState {
+            video_path: mp4,
+            pos_ms: 5_000,
+            paused: false,
+            connected: true,
+            mapped_round: Some((0, 4_550)),
+        }));
+        assert!(app.replays.is_mpv_connected());
+        assert!(app.toggle_replay_pause());
+        assert_eq!(app.recorded_ipc_commands_for_test().len(), 1);
+        app.set_live_video_state_for_test(None);
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

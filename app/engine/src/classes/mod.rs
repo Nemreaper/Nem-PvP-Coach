@@ -393,6 +393,25 @@ pub struct ClassDef {
     pub extra_findings: Option<ClassFindingsHook>,
 }
 
+/// Verified active Gladiator's Medallion (spell 336126 — sole cast proof signal) item IDs.
+/// Note: 365043 (Gladiator's Distinction) is a shared set bonus present on excluded items too.
+/// Explicitly EXCLUDE:
+///   Badges   (345228): 270602, 270559, 218421, 218713, 230638
+///   Insignia (345229): 270603, 270558, 230639
+///   Emblems  (345231): 230640, 255615
+/// Unverified tiers (data dependency — add only after tooltip/DB2 verification):
+///   Galactic Aspirant's, Midnight Crafted/Competitor's, Midnight Warmode/Bloody Token (if any),
+///   Prized Gladiator's, Prized Aspirant's, Astral Aspirant's, and Algari Competitor's crafted
+///   output item ID (recipe 225475).
+pub const MEDALLION_ITEMS: &[u32] = &[
+    270605, // Venomous Gladiator's Medallion (local 12.1.7 logs: 127 casts + Wowhead tooltip)
+    270556, // Venomous Aspirant's Medallion (local 12.1.7 logs: 8 casts + Wowhead tooltip)
+    255616, // Galactic Gladiator's Medallion (Wowhead tooltip)
+    218422, // Forged Aspirant's Medallion (Wowhead tooltip; replaces Badge 218421)
+    218716, // Forged Gladiator's Medallion (Wowhead tooltip; replaces Badge 218713)
+    230641, // Astral Gladiator's Medallion (Wowhead tooltip; replaces Badge 230638)
+];
+
 /// Universal PvP trinkets and racials available across all 40 specializations.
 pub const SHARED_SPELLS: &[SpellDef] = &[
     SpellDef {
@@ -421,7 +440,7 @@ pub const SHARED_SPELLS: &[SpellDef] = &[
         category: SpellCategory::Trinket,
         cd_ms: 120_000,
         requires: SpellRequires::Gear,
-        items: &[270605],
+        items: MEDALLION_ITEMS,
         ..SpellDef::DEFAULT
     },
 ];
@@ -691,6 +710,9 @@ pub(crate) fn spell_eligible(
 ) -> bool {
     if cast_count > 0 {
         return true;
+    }
+    if spell.id == 336126 {
+        return p.medallion_proven_in_match || spell.items.iter().any(|item| p.gear.contains(item));
     }
     if spell
         .replaced_by

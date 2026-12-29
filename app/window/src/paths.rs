@@ -2,6 +2,7 @@
 use crate::storage::JsonFile;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -189,7 +190,98 @@ impl<'de> Deserialize<'de> for ImpactFilter {
     }
 }
 
-#[derive(Default, Serialize, Deserialize, Clone)]
+/// External video player preference for Local Replays (`ADR-0005`).
+/// Uses a lenient deserializer so unrecognized strings fall back to `Auto` without
+/// triggering a `.bad` settings quarantine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayPlayerKind {
+    #[default]
+    Auto,
+    Mpv,
+    Ffplay,
+    Vlc,
+    OsDefault,
+    Custom,
+}
+
+impl ReplayPlayerKind {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Mpv,
+        Self::Ffplay,
+        Self::Vlc,
+        Self::OsDefault,
+        Self::Custom,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Mpv => "mpv",
+            Self::Ffplay => "ffplay",
+            Self::Vlc => "VLC",
+            Self::OsDefault => "OS Default",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReplayPlayerKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            Some("mpv") => Self::Mpv,
+            Some("ffplay") => Self::Ffplay,
+            Some("vlc") => Self::Vlc,
+            Some("os_default") => Self::OsDefault,
+            Some("custom") => Self::Custom,
+            _ => Self::Auto,
+        })
+    }
+}
+
+pub const DEFAULT_REPLAY_CUSTOM_ARGS: &str = "--start={seconds} {file}";
+pub const DEFAULT_REPLAY_LEAD_IN_SECS: u8 = 3;
+pub const MAX_REPLAY_LEAD_IN_SECS: u8 = 10;
+pub const MIN_REPLAY_OFFSET_MS: i32 = -15_000;
+pub const MAX_REPLAY_OFFSET_MS: i32 = 15_000;
+pub const MAX_REPLAY_OFFSETS: usize = 256;
+
+fn default_replay_custom_args() -> String {
+    DEFAULT_REPLAY_CUSTOM_ARGS.to_string()
+}
+
+fn default_replay_lead_in_secs() -> u8 {
+    DEFAULT_REPLAY_LEAD_IN_SECS
+}
+
+fn default_replay_follow_video() -> bool {
+    true
+}
+
+pub fn clamp_replay_lead_in(secs: u8) -> u8 {
+    secs.min(MAX_REPLAY_LEAD_IN_SECS)
+}
+
+pub fn clamp_replay_offset_ms(ms: i32) -> i32 {
+    ms.clamp(MIN_REPLAY_OFFSET_MS, MAX_REPLAY_OFFSET_MS)
+}
+
+/// Normalize a replay filename, path, or stem into the canonical ASCII-lowercased `.mp4` stem key.
+pub fn normalize_replay_stem_key(stem_or_path: &str) -> String {
+    let name = Path::new(stem_or_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| stem_or_path.to_string());
+    let lower = name.to_ascii_lowercase();
+    lower.strip_suffix(".mp4").unwrap_or(&lower).to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Settings {
     pub logs_dir: Option<PathBuf>,
     /// Match ids the owner marked with a star.
@@ -207,16 +299,112 @@ pub struct Settings {
     /// Persisted Review impact filter (`all` or `critical_high`).
     #[serde(default)]
     pub review_impact_filter: ImpactFilter,
+    /// One-time migration version for rule-split mute inheritance (`RULE_VERSION = 10`).
+    #[serde(default)]
+    pub rule_split_migration: u32,
+    /// Optional explicit local WarcraftRecorder Replay Folder (`None` = auto-detect unless `--no-detect`).
+    #[serde(default)]
+    pub replays_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub replay_player: ReplayPlayerKind,
+    #[serde(default)]
+    pub replay_custom_exe: Option<String>,
+    #[serde(default = "default_replay_custom_args")]
+    pub replay_custom_args: String,
+    #[serde(default = "default_replay_lead_in_secs")]
+    pub replay_lead_in_secs: u8,
+    #[serde(default)]
+    pub replay_default_offset_ms: i32,
+    #[serde(default = "default_replay_follow_video")]
+    pub replay_follow_video: bool,
+    /// Per-replay sync offsets (ms), keyed strictly by ASCII-lowercased `.mp4` stem.
+    #[serde(default)]
+    pub replay_offsets: BTreeMap<String, i32>,
 }
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            logs_dir: None,
+            starred: Vec::new(),
+            addons_dir: None,
+            logger_skipped: false,
+            log_modes: LogModes::default(),
+            muted_rules: Vec::new(),
+            review_impact_filter: ImpactFilter::default(),
+            rule_split_migration: 0,
+            replays_dir: None,
+            replay_player: ReplayPlayerKind::Auto,
+            replay_custom_exe: None,
+            replay_custom_args: default_replay_custom_args(),
+            replay_lead_in_secs: default_replay_lead_in_secs(),
+            replay_default_offset_ms: 0,
+            replay_follow_video: default_replay_follow_video(),
+            replay_offsets: BTreeMap::new(),
+        }
+    }
+}
+
 impl Settings {
+    /// Update a per-replay sync offset keyed strictly by the ASCII-lowercased `.mp4` stem.
+    /// Clamps values to `-15_000..=15_000`, removes the key when the value matches the global
+    /// `replay_default_offset_ms` (so explicit `0` overrides stay reachable when default != `0`),
+    /// and evicts the lexicographically earliest key via `pop_first()` before inserting once `len >= 256`.
+    pub fn set_replay_offset(&mut self, stem_or_path: &str, offset_ms: i32) {
+        let key = normalize_replay_stem_key(stem_or_path);
+        if key.is_empty() {
+            return;
+        }
+        let clamped = clamp_replay_offset_ms(offset_ms);
+        let default_clamped = clamp_replay_offset_ms(self.replay_default_offset_ms);
+        if clamped == default_clamped {
+            self.replay_offsets.remove(&key);
+            return;
+        }
+        if !self.replay_offsets.contains_key(&key) {
+            while self.replay_offsets.len() >= MAX_REPLAY_OFFSETS {
+                self.replay_offsets.pop_first();
+            }
+        }
+        self.replay_offsets.insert(key, clamped);
+    }
+    /// Apply one-time parent->child mute inheritance for split rules without overwriting
+    /// later manual child unmutes on subsequent launches.
+    fn apply_rule_split_migration(&mut self) -> bool {
+        if self.rule_split_migration >= 1 {
+            return false;
+        }
+        for &(parent, child) in engine::RULE_SPLITS {
+            if self.muted_rules.iter().any(|s| s == parent)
+                && !self.muted_rules.iter().any(|s| s == child)
+            {
+                self.muted_rules.push(child.to_string());
+            }
+        }
+        self.muted_rules.sort();
+        self.muted_rules.dedup();
+        self.rule_split_migration = 1;
+        true
+    }
+
     /// Load `settings.json`, returning `Ok(Default)` only if the file does not exist.
     pub fn load(dir: &Path) -> Result<Self, String> {
-        SETTINGS_FILE.load(dir)
+        let existed = dir.join("settings.json").exists();
+        let mut s = SETTINGS_FILE.load(dir)?;
+        if s.apply_rule_split_migration() && existed {
+            let _ = s.save(dir);
+        }
+        Ok(s)
     }
 
     /// Load `settings.json` at startup with `.bad` backup and I/O-error pause recovery.
     pub fn load_with_notice(dir: &Path) -> Result<(Self, Option<String>), String> {
-        SETTINGS_FILE.load_with_notice(dir)
+        let existed = dir.join("settings.json").exists();
+        let (mut s, notice) = SETTINGS_FILE.load_with_notice(dir)?;
+        if s.apply_rule_split_migration() && existed && notice.is_none() {
+            let _ = s.save(dir);
+        }
+        Ok((s, notice))
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
@@ -225,7 +413,10 @@ impl Settings {
 
     /// Read `settings.json`, apply `f`, and save atomically.
     pub fn update(dir: &Path, f: impl FnOnce(&mut Self)) -> Result<Self, String> {
-        SETTINGS_FILE.update(dir, f)
+        SETTINGS_FILE.update(dir, |s| {
+            s.apply_rule_split_migration();
+            f(s);
+        })
     }
 }
 
@@ -307,8 +498,17 @@ impl CalibrationStore {
         rule: &str,
         fact: &str,
     ) -> Option<CalibrationVerdict> {
-        engine::match_calibration_index(&self.entries, round_id, at_ms, rule, fact, 0, entry_key)
-            .map(|idx| self.entries[idx].verdict)
+        engine::match_calibration_index(
+            &self.entries,
+            round_id,
+            at_ms,
+            rule,
+            fact,
+            0,
+            entry_key,
+            |e| e.verdict,
+        )
+        .map(|idx| self.entries[idx].verdict)
     }
 
     /// Resolve verdict for a projected Review `Mistake` using the shared engine matcher and
@@ -328,6 +528,7 @@ impl CalibrationStore {
             &m.text,
             m.triple_count as usize,
             entry_key,
+            |e| e.verdict,
         ) {
             return Some(self.entries[idx].verdict);
         }
@@ -434,6 +635,7 @@ impl CalibrationStore {
                 fact,
                 triple_count,
                 entry_key,
+                |e| e.verdict,
             ) && self.entries[idx].verdict == CalibrationVerdict::NotFair
             {
                 self.entries.remove(idx);
@@ -454,7 +656,9 @@ impl CalibrationStore {
                             fair_fact,
                             triple_count,
                             entry_key,
+                            |e| e.verdict,
                         ) {
+                            self.entries[idx].rule = rule.to_string();
                             self.entries[idx].verdict = CalibrationVerdict::Fair;
                             self.entries[idx].fact = fair_fact.to_string();
                         } else {
@@ -487,10 +691,22 @@ impl CalibrationStore {
             fact,
             triple_count,
             entry_key,
+            |e| e.verdict,
         ) {
             if self.entries[idx].verdict == verdict {
                 self.entries.remove(idx);
                 None
+            } else if self.entries[idx].rule != rule {
+                // Matched via legacy split parent fallback: remove parent and store under child.
+                self.entries.remove(idx);
+                self.entries.push(CalibrationEntry {
+                    round_id: round_id.to_string(),
+                    at_ms,
+                    rule: rule.to_string(),
+                    fact: fact.to_string(),
+                    verdict,
+                });
+                Some(verdict)
             } else {
                 self.entries[idx].verdict = verdict;
                 self.entries[idx].fact = fact.to_string();
@@ -686,6 +902,83 @@ pub fn detect_logs() -> Option<PathBuf> {
 /// Returns `None` when no World of Warcraft folder exists.
 pub fn detect_addons() -> Option<PathBuf> {
     detect_addons_in(platform_wow_roots())
+}
+
+const MAX_WR_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Strictly read-only discovery of WarcraftRecorder's local Replay Folder inside `user_data_dir`.
+/// Probes `config-v3.json`, `config-v2.json`, and `config.json` extracting ONLY the string key
+/// `storagePath` (ignoring all `cloud*` keys), then falls back to `Warcraft Recorder Videos`.
+pub fn detect_replays_in(user_data_dir: &Path) -> Option<PathBuf> {
+    for cfg_name in ["config-v3.json", "config-v2.json", "config.json"] {
+        let cfg_path = user_data_dir.join(cfg_name);
+        let Ok(meta) = fs::metadata(&cfg_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_WR_CONFIG_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(storage_path) = val
+            .as_object()
+            .and_then(|o| o.get("storagePath"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let candidate = PathBuf::from(storage_path);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let fallback = user_data_dir.join("Warcraft Recorder Videos");
+    fallback.is_dir().then_some(fallback)
+}
+
+fn warcraft_recorder_user_data_dir_for(
+    os: &str,
+    app_data: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    user_profile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    match os {
+        "windows" => app_data
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("WarcraftRecorder"))
+            .or_else(|| {
+                user_profile.filter(|v| !v.is_empty()).map(|h| {
+                    PathBuf::from(h)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("WarcraftRecorder")
+                })
+            }),
+        "macos" => home.filter(|v| !v.is_empty()).map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("WarcraftRecorder")
+        }),
+        _ => None,
+    }
+}
+
+/// Auto-detect WarcraftRecorder's local Replay Folder read-only from the current OS user data dir.
+pub fn detect_warcraft_recorder_replays_dir() -> Option<PathBuf> {
+    let dir = warcraft_recorder_user_data_dir_for(
+        std::env::consts::OS,
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )?;
+    detect_replays_in(&dir)
 }
 
 #[cfg(windows)]
@@ -1311,6 +1604,8 @@ mod tests {
             log_modes: LogModes::default(),
             muted_rules: Vec::new(),
             review_impact_filter: ImpactFilter::All,
+            rule_split_migration: 1,
+            ..Settings::default()
         };
         original_settings.save(&base).unwrap();
         let original_settings_bytes = fs::read(&settings_path).unwrap();
@@ -1542,6 +1837,132 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn detect_replays_in_probes_configs_and_ignores_cloud_keys() {
+        let dir = std::env::temp_dir().join(format!("mc-wr-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let videos_v3 = dir.join("V3Videos");
+        let videos_v2 = dir.join("V2Videos");
+        let videos_fallback = dir.join("Warcraft Recorder Videos");
+        fs::create_dir_all(&videos_v3).unwrap();
+        fs::create_dir_all(&videos_v2).unwrap();
+        fs::create_dir_all(&videos_fallback).unwrap();
+
+        // 1. config-v3.json takes precedence and cloud* keys are strictly ignored.
+        let cfg_v3 = serde_json::json!({
+            "storagePath": videos_v3.to_string_lossy(),
+            "cloudStorage": true,
+            "cloudUpload": true,
+            "cloudAccountName": "secret_user",
+            "cloudAccountPassword": "super_secret_password_123",
+            "cloudGuildName": "SecretGuild"
+        });
+        fs::write(dir.join("config-v3.json"), cfg_v3.to_string()).unwrap();
+        let cfg_v2 = serde_json::json!({
+            "storagePath": videos_v2.to_string_lossy()
+        });
+        fs::write(dir.join("config-v2.json"), cfg_v2.to_string()).unwrap();
+        assert_eq!(detect_replays_in(&dir), Some(videos_v3.clone()));
+
+        // 2. Empty storagePath in config-v3 falls back to config-v2.json.
+        fs::write(dir.join("config-v3.json"), r#"{"storagePath":""}"#).unwrap();
+        assert_eq!(detect_replays_in(&dir), Some(videos_v2.clone()));
+
+        // 3. Removing config-v2 falls back to Warcraft Recorder Videos default folder.
+        fs::remove_file(dir.join("config-v2.json")).unwrap();
+        assert_eq!(detect_replays_in(&dir), Some(videos_fallback.clone()));
+
+        // 4. Removing fallback returns None without creating any files.
+        fs::remove_dir_all(&videos_fallback).unwrap();
+        assert_eq!(detect_replays_in(&dir), None);
+        assert!(!videos_fallback.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_defaults_v110_migration_lenient_player_and_offsets_cap() {
+        let dir = std::env::temp_dir().join(format!("mc-wr-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Fresh install defaults.
+        let fresh = Settings::default();
+        assert_eq!(fresh.replays_dir, None);
+        assert_eq!(fresh.replay_player, ReplayPlayerKind::Auto);
+        assert_eq!(fresh.replay_custom_exe, None);
+        assert_eq!(fresh.replay_custom_args, DEFAULT_REPLAY_CUSTOM_ARGS);
+        assert_eq!(fresh.replay_lead_in_secs, 3);
+        assert_eq!(fresh.replay_default_offset_ms, 0);
+        assert!(fresh.replay_follow_video);
+        assert!(fresh.replay_offsets.is_empty());
+
+        // v1.1.0 settings.json with zero replay_* fields gets exact non-zero defaults & zero .bad backup.
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"logs_dir":null,"starred":["m1"],"logger_skipped":false,"rule_split_migration":1}"#,
+        )
+        .unwrap();
+        let (loaded, notice) = Settings::load_with_notice(&dir).unwrap();
+        assert!(notice.is_none());
+        assert!(!dir.join("settings.json.bad").exists());
+        assert_eq!(loaded.replay_lead_in_secs, 3);
+        assert!(loaded.replay_follow_video);
+        assert_eq!(loaded.replay_custom_args, "--start={seconds} {file}");
+        assert_eq!(loaded.replay_player, ReplayPlayerKind::Auto);
+
+        // Unknown replay_player string falls back leniently to Auto without .bad quarantine.
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"logs_dir":null,"replay_player":"future_player_99","rule_split_migration":1}"#,
+        )
+        .unwrap();
+        let (lenient, notice2) = Settings::load_with_notice(&dir).unwrap();
+        assert!(notice2.is_none());
+        assert!(!dir.join("settings.json.bad").exists());
+        assert_eq!(lenient.replay_player, ReplayPlayerKind::Auto);
+
+        // set_replay_offset: lowercased stem key, clamping, 0-removal, and 256-cap pop_first eviction.
+        let mut s = Settings::default();
+        s.set_replay_offset(r"C:\Videos\2026-12-14_Match_A.MP4", 99_999);
+        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&15_000));
+        s.set_replay_offset("2026-12-14_MATCH_A.mp4", -99_999);
+        assert_eq!(s.replay_offsets.get("2026-12-14_match_a"), Some(&-15_000));
+        s.set_replay_offset("2026-12-14_Match_A", 0);
+        assert!(!s.replay_offsets.contains_key("2026-12-14_match_a"));
+
+        for i in 0..256u32 {
+            s.set_replay_offset(&format!("2026-12-14_{i:04}.mp4"), 500);
+        }
+        assert_eq!(s.replay_offsets.len(), 256);
+        assert!(s.replay_offsets.contains_key("2026-12-14_0000"));
+        s.set_replay_offset("2026-12-14_9999.mp4", 1_000);
+        assert_eq!(s.replay_offsets.len(), 256);
+        assert!(!s.replay_offsets.contains_key("2026-12-14_0000"));
+        assert!(s.replay_offsets.contains_key("2026-12-14_0001"));
+        assert_eq!(s.replay_offsets.get("2026-12-14_9999"), Some(&1_000));
+
+        // N1: When default offset is non-zero, explicit per-video 0 stays stored and reachable,
+        // and only matching the global default removes the override key.
+        let mut s_nonzero = Settings {
+            replay_default_offset_ms: 1_500,
+            ..Settings::default()
+        };
+        s_nonzero.set_replay_offset("2026-12-14_match_b.mp4", 0);
+        assert_eq!(
+            s_nonzero.replay_offsets.get("2026-12-14_match_b"),
+            Some(&0),
+            "N1: explicit 0 override must persist when replay_default_offset_ms != 0"
+        );
+        s_nonzero.set_replay_offset("2026-12-14_match_b.mp4", 1_500);
+        assert!(
+            !s_nonzero.replay_offsets.contains_key("2026-12-14_match_b"),
+            "N1: setting back to replay_default_offset_ms removes redundant override key"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1768,6 +2189,131 @@ mod t03_tests {
             store.verdict_for_mistake(&r.id, &reprojected_fair[0]),
             Some(CalibrationVerdict::Fair),
             "F1: re-projected regrouped card must preserve Fair verdict"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t01_rule_split_mute_migration_runs_once_and_legacy_calibration_c8_counts_all_parents() {
+        let dir = std::env::temp_dir().join(format!("mc-t01-split-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy settings.json (no `rule_split_migration` field) with all 4 muted parents.
+        let legacy_json = r#"{
+            "logs_dir": null,
+            "muted_rules": ["brst.evade", "clr.haven", "clr.linger", "clr.slow"]
+        }"#;
+        fs::write(dir.join("settings.json"), legacy_json).unwrap();
+        let loaded = Settings::load(&dir).unwrap();
+        assert_eq!(loaded.rule_split_migration, 1);
+        for expected in [
+            "brst.evade",
+            "brst.parry",
+            "clr.haven",
+            "clr.haven_slow",
+            "clr.linger",
+            "clr.curse",
+            "clr.slow",
+            "clr.curse_slow",
+        ] {
+            assert!(
+                loaded.muted_rules.iter().any(|s| s == expected),
+                "expected inherited rule {expected} in {:?}",
+                loaded.muted_rules
+            );
+        }
+
+        // User manually unmutes `brst.parry`; reload must NOT re-mute it.
+        Settings::update(&dir, |s| {
+            s.muted_rules.retain(|r| r != "brst.parry");
+        })
+        .unwrap();
+        let reloaded = Settings::load(&dir).unwrap();
+        assert_eq!(reloaded.rule_split_migration, 1);
+        assert!(
+            !reloaded.muted_rules.iter().any(|s| s == "brst.parry"),
+            "manual child unmute must persist across restarts without re-migration"
+        );
+        assert!(reloaded.muted_rules.iter().any(|s| s == "brst.evade"));
+
+        // 2. C8 legacy Calibration parent->child fallback:
+        //    - Single parent NotFair matches child when triple_count == 1.
+        //    - Toggling child removes legacy parent entry and stores under child.
+        //    - >1 parent entries (e.g. one Fair + one NotFair) must NOT match child!
+        let child_m = crate::model::Mistake {
+            at_ms: 25_000,
+            cat: crate::model::Cat::Pressure,
+            impact: crate::model::Impact::High,
+            text: "2 melee hits parried into Die by the Sword.".into(),
+            tip: "Swap targets.".into(),
+            tag: "PARRIED".into(),
+            spell: Some("Mortal Strike".into()),
+            who: None,
+            target: Some("Enemy Arms Warrior".into()),
+            rule: Some("brst.parry".into()),
+            confidence: "Medium".into(),
+            dismissed: false,
+            triple_count: 1,
+            member_keys: vec![],
+            grouped_text: None,
+        };
+        let mut store = CalibrationStore {
+            entries: vec![CalibrationEntry {
+                round_id: "r1".into(),
+                at_ms: 25_000,
+                rule: "brst.evade".into(),
+                fact: "Old merged parry fact.".into(),
+                verdict: CalibrationVerdict::NotFair,
+            }],
+            read_failed: false,
+        };
+        assert_eq!(
+            store.verdict_for_mistake("r1", &child_m),
+            Some(CalibrationVerdict::NotFair)
+        );
+        // Flipping verdict on child replaces legacy parent entry with child slug.
+        let flipped = store
+            .toggle_mistake(&dir, "r1", &child_m, CalibrationVerdict::Fair)
+            .unwrap();
+        assert_eq!(flipped, Some(CalibrationVerdict::Fair));
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.entries[0].rule, "brst.parry");
+        assert_eq!(store.entries[0].verdict, CalibrationVerdict::Fair);
+
+        // Single parent Fair must NOT match child.
+        store.entries = vec![CalibrationEntry {
+            round_id: "r1".into(),
+            at_ms: 25_000,
+            rule: "brst.evade".into(),
+            fact: "Old merged parry fact.".into(),
+            verdict: CalibrationVerdict::Fair,
+        }];
+        assert_eq!(store.verdict_for_mistake("r1", &child_m), None);
+
+        // C8: Two parent entries (one Fair + one NotFair) -> count ALL matching parent entries
+        // BEFORE checking verdict -> parent_count == 2 -> MUST return None!
+        store.entries = vec![
+            CalibrationEntry {
+                round_id: "r1".into(),
+                at_ms: 25_000,
+                rule: "brst.evade".into(),
+                fact: "Old fact 1.".into(),
+                verdict: CalibrationVerdict::Fair,
+            },
+            CalibrationEntry {
+                round_id: "r1".into(),
+                at_ms: 25_000,
+                rule: "brst.evade".into(),
+                fact: "Old fact 2.".into(),
+                verdict: CalibrationVerdict::NotFair,
+            },
+        ];
+        assert_eq!(
+            store.verdict_for_mistake("r1", &child_m),
+            None,
+            "C8: multiple parent entries (even mixed Fair/NotFair) must NOT inherit to child"
         );
 
         let _ = fs::remove_dir_all(&dir);

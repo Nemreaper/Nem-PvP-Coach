@@ -2,9 +2,6 @@ use super::*;
 use classes::{ClassRoundContext, SpellCategory, SpellDef};
 use parse::{Event, EventKind, Segment, UnitId};
 
-/// Discipline Priest Penance & Dark Reprimand cast/channel spell IDs (locale-independent).
-const PENANCE_CAST_IDS: &[u32] = &[47540, 400169, 373129, 47666, 47750];
-
 /// Shared actionable tip generator for missed kicks used by both `analyze` and `insights`.
 pub(crate) fn kick_tip(k: &Kick) -> String {
     match k.resolved_outcome() {
@@ -41,9 +38,15 @@ pub(crate) fn kick_tip(k: &Kick) -> String {
                 k.spell
             )
         }
-        KickOutcome::Penance => {
+        KickOutcome::NoRecentCast => {
+            let who = k.target.label();
+            let who = if who.trim().is_empty() || who.contains("Unknown") {
+                "Target".to_string()
+            } else {
+                who
+            };
             format!(
-                "Penance channel was not interrupted -> kick earlier in the channel or hold {} to avoid giving Precognition.",
+                "{who} logged no cast in the prior 5 s -> confirm a committed cast bar on {who} before pressing {}.",
                 k.spell
             )
         }
@@ -109,6 +112,238 @@ pub(crate) fn mark_situational(r: &mut crate::Round) {
     let mut keep_all_it = keep_all_flags.into_iter();
     r.all_findings
         .retain(|_| keep_all_it.next().unwrap_or(true));
+}
+
+/// True when saved legacy text carries retired channel-specific missed-kick claims or advice.
+pub(crate) fn has_deferred_channel_text(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("channel was not interrupted")
+        || low.contains("channel continuation")
+        || low.contains("after penance began")
+        || (low.contains("no interrupt logged after ") && low.contains(" began"))
+        || (low.contains(" began ") && low.contains("before the kick"))
+        || low.contains("penance channel")
+}
+
+/// True when a `Kick` record represents a retired/deferred channel-kick classification or reason.
+pub(crate) fn is_deferred_channel_kick(k: &Kick) -> bool {
+    !k.landed
+        && (matches!(
+            k.resolved_outcome(),
+            KickOutcome::Penance | KickOutcome::ChannelNoInterrupt { .. }
+        ) || has_deferred_channel_text(&k.reason))
+}
+
+/// Fail-closed allowlist for `ctl.blocked` coaching slips.
+/// Retains a `ctl.blocked` slip ONLY when its retained evidence positively identifies one of the
+/// two supported subtypes:
+/// 1. Verified targeted CC immunity (known targeted control spell ID, attributed enemy target,
+///    proactive immunity or reactive counter evidence, no retired partial/zero-contact wording).
+/// 2. Exact Grounding Totem attribution (known targeted control spell ID + explicit Grounding
+///    Totem counter evidence).
+///
+/// All PB-AoE immunity, partial-AoE, PB-AoE zero-contact/spacing, and unidentifiable legacy
+/// `ctl.blocked` slips return `false` (suppressed centrally across Review, CLI, and Trends).
+pub(crate) fn is_supported_blocked_control_slip(sl: &Slip) -> bool {
+    if sl.rule != "ctl.blocked" {
+        return true;
+    }
+    if !slips::is_targeted_control_id(sl.spell_id) {
+        return false;
+    }
+    let fact_low = sl.fact.to_ascii_lowercase();
+    let tip_low = sl.tip.to_ascii_lowercase();
+    if fact_low.contains("partial")
+        || tip_low.contains("partial")
+        || fact_low.contains("landed on another target")
+        || tip_low.contains("landed on another target")
+        || fact_low.contains("landed on no enemies")
+        || tip_low.contains("landed on no enemies")
+        || tip_low.contains("distance and spacing")
+    {
+        return false;
+    }
+    // Subtype 2: Exact Grounding Totem attribution (proactive or reactive).
+    if fact_low.contains("grounding totem")
+        && (fact_low.contains("was grounded by ")
+            || fact_low.contains("countered by grounding totem"))
+    {
+        return true;
+    }
+    // Subtype 1: Verified targeted CC immunity (attributed enemy target + immunity/counter proof).
+    sl.target.is_some()
+        && ((fact_low.contains(" hit ") && fact_low.contains(" was active for "))
+            || fact_low.contains(" was countered by "))
+}
+
+/// Historical curated PB-AoE CC spell names emitted by retired `Omit-PBAoEImm` /
+/// `Omit-PBAoEZeroContact` coaching branches (`e65f060`–`addbefd`).
+const RETIRED_PB_AOE_CC_NAMES: &[&str] = &[
+    "Leg Sweep",
+    "Chaos Nova",
+    "Psychic Scream",
+    "Howl of Terror",
+    "Intimidating Shout",
+    "Blinding Light",
+    "Dragon's Breath",
+    "Shockwave",
+    "Incapacitating Roar",
+];
+
+/// Narrow compatibility classifier for untyped/orphan findings that resolve to `FindingKind::Other`
+/// (e.g., `Finding.kind == None` with companion `Round.slips` absent).
+/// Returns `true` ONLY for the known historical deferred coaching branches:
+/// 1. `Omit-PBAoEZeroContact`: `"landed on no enemies"` with a retired PB-AoE spell or spacing tip
+///    (distinct from `brst.whiff`, which uses `"missed everyone"` / offensive whiff copy).
+/// 2. `Omit-PartialAoE`: `"landed on another target"`, `"partially blocked"`, `"partial block"`,
+///    or `"aoe control partially blocked"`.
+/// 3. `Omit-PBAoEImm`: a retired PB-AoE control spell name combined with immunity-block wording
+///    (`" hit "` + `" was active for "` or `" was countered by "`).
+/// 4. `Omit-ChKick`: retired channel-blame copy (`has_deferred_channel_text` on fact or tip,
+///    including tips containing advisory `"to avoid giving Precognition"` prevention wording; real
+///    observed Precognition is carried by structured `Kick { precognition: true }` / `KickMiss`
+///    and canonical factual Precognition copy never matches `has_deferred_channel_text`).
+///
+/// Unrelated genuine legacy `Other` findings return `false` and are preserved cleanly.
+pub(crate) fn is_retired_untyped_finding(f: &Finding) -> bool {
+    let fact_low = f.fact.to_ascii_lowercase();
+    let tip_low = f.tip.to_ascii_lowercase();
+
+    let names_pb_aoe = RETIRED_PB_AOE_CC_NAMES.iter().any(|name| {
+        let nl = name.to_ascii_lowercase();
+        fact_low.contains(&nl) || tip_low.contains(&nl)
+    });
+
+    // 1. Retired `Omit-PBAoEZeroContact` spacing fact/tip (distinct from `brst.whiff`).
+    if (fact_low.contains("landed on no enemies") || tip_low.contains("landed on no enemies"))
+        && (names_pb_aoe || tip_low.contains("distance and spacing"))
+    {
+        return true;
+    }
+
+    // 2. Retired `Omit-PartialAoE` fact/tip.
+    if fact_low.contains("landed on another target")
+        || tip_low.contains("landed on another target")
+        || fact_low.contains("partially blocked")
+        || tip_low.contains("partially blocked")
+        || fact_low.contains("partial block")
+        || tip_low.contains("partial block")
+        || fact_low.contains("aoe control partially blocked")
+        || tip_low.contains("aoe control partially blocked")
+    {
+        return true;
+    }
+
+    // 3. Retired `Omit-PBAoEImm` fact/tip.
+    if names_pb_aoe
+        && ((fact_low.contains(" hit ") && fact_low.contains(" was active for "))
+            || fact_low.contains(" was countered by "))
+    {
+        return true;
+    }
+
+    // 4. Retired `Omit-ChKick` channel-blame fact/tip (untyped orphan with no structured Kick).
+    if has_deferred_channel_text(&f.fact) || has_deferred_channel_text(&f.tip) {
+        return true;
+    }
+
+    false
+}
+
+/// Normalize retired legacy channel-kick and unsupported `ctl.blocked` records on a loaded `Round`
+/// (`Omit-ChKick` and deferred PB-AoE immunity/partial/zero-contact coaching) so every downstream
+/// consumer (Review, Events, timeline, Verdict Strip, Trends, and CLI JSON) agrees cleanly without
+/// deleting or rewriting user data.
+pub fn normalize_legacy_round(r: &mut crate::Round) {
+    // 1. Normalize deferred channel kicks (F1).
+    let mut deferred_kicks: Vec<(u32, String)> = Vec::new();
+    for k in &mut r.kicks {
+        if is_deferred_channel_kick(k) {
+            deferred_kicks.push((k.at_ms, k.spell.clone()));
+            if k.precognition {
+                k.outcome = Some(KickOutcome::NoInterrupt);
+                k.reason = "No interrupt logged. The target gained Precognition.".into();
+            } else {
+                k.outcome = Some(KickOutcome::Unknown);
+                k.reason = "No interrupt logged.".into();
+            }
+        }
+    }
+
+    // 2. Apply fail-closed `ctl.blocked` allowlist before mutating `r.slips`
+    // so `Finding::resolved_kind(r)` can still resolve legacy `kind: None` rows.
+    let mut keep_slip_flags: Vec<bool> = Vec::with_capacity(r.slips.len());
+    let mut kept_blocked_keys: Vec<(u32, String)> = Vec::new();
+    for sl in &r.slips {
+        let keep = is_supported_blocked_control_slip(sl);
+        keep_slip_flags.push(keep);
+        if keep && sl.rule == "ctl.blocked" {
+            kept_blocked_keys.push((sl.at_ms, sl.fact.clone()));
+        }
+    }
+
+    // 3. Normalize `r.findings` and `r.all_findings`.
+    let normalize_findings = |src: &[Finding]| -> Vec<Finding> {
+        let mut out = Vec::with_capacity(src.len());
+        for f in src {
+            match f.resolved_kind(r) {
+                FindingKind::KickMiss { spell } => {
+                    let matching_kick = r
+                        .kicks
+                        .iter()
+                        .find(|k| !k.landed && k.at_ms == f.at_ms && k.spell == spell);
+                    let was_deferred = deferred_kicks
+                        .iter()
+                        .any(|(at, sp)| *at == f.at_ms && *sp == spell)
+                        || has_deferred_channel_text(&f.tip)
+                        || has_deferred_channel_text(&f.fact);
+                    if was_deferred {
+                        if let Some(k) = matching_kick
+                            && k.precognition
+                        {
+                            let mut nf = f.clone();
+                            nf.fact = format!(
+                                "You used {} on {}. {}",
+                                k.spell,
+                                k.target.label(),
+                                k.reason
+                            );
+                            nf.tip = kick_tip(k);
+                            out.push(nf);
+                        }
+                        // Non-Precognition deferred channel kick findings are dropped.
+                    } else {
+                        out.push(f.clone());
+                    }
+                }
+                FindingKind::Slip { rule } if rule == "ctl.blocked" => {
+                    // Fail-closed: retain `ctl.blocked` findings ONLY when backed by an
+                    // allowlisted targeted-immunity or exact Grounding Totem slip in `r.slips`.
+                    if kept_blocked_keys
+                        .iter()
+                        .any(|(at, fact)| *at == f.at_ms && *fact == f.fact)
+                    {
+                        out.push(f.clone());
+                    }
+                }
+                FindingKind::Other => {
+                    if !is_retired_untyped_finding(f) {
+                        out.push(f.clone());
+                    }
+                }
+                _ => out.push(f.clone()),
+            }
+        }
+        out
+    };
+    let norm_findings = normalize_findings(&r.findings);
+    let norm_all_findings = normalize_findings(&r.all_findings);
+    r.findings = norm_findings;
+    r.all_findings = norm_all_findings;
+
+    // 4. Filter unsupported `ctl.blocked` slips from `r.slips`.
+    let mut keep_it = keep_slip_flags.into_iter();
+    r.slips.retain(|_| keep_it.next().unwrap_or(true));
 }
 impl Event {
     pub(super) fn cast(&self) -> bool {
@@ -380,16 +615,12 @@ fn attempt_for_spell<'a>(
                 open = None;
             }
         }
+        // Clear open/stopped cast state on any logged interrupt targeting `k.dst`.
         if e.dst == k.dst && e.kind == EventKind::SpellInterrupt {
             open = None;
             stopped = None;
         }
     }
-    let penance = prior()
-        .filter(|e| {
-            e.src == k.dst && e.cast() && PENANCE_CAST_IDS.contains(&e.id) && k.at - e.at <= 2000
-        })
-        .last();
 
     let near = || s.events.iter().filter(|e| e.at.abs_diff(k.at) <= 500);
     let hit = match result {
@@ -425,9 +656,7 @@ fn attempt_for_spell<'a>(
             KickOutcome::TeammateFirst,
             None,
         )
-    } else if let Some(start) =
-        open.filter(|e| k.at - e.at <= 3000 && penance.is_none_or(|p| p.at < e.at))
-    {
+    } else if let Some(start) = open.filter(|e| k.at - e.at <= 3000) {
         let known_interruptible =
             classes::is_important_cast(start.id) || classes::is_important_heal(start.id);
         let never_finished = !s.events.iter().any(|e| {
@@ -485,12 +714,6 @@ fn attempt_for_spell<'a>(
             },
             Some(actionable(cast_start, c.at)),
         )
-    } else if let Some(c) = penance {
-        (
-            "No interrupt logged after Penance began.".into(),
-            KickOutcome::Penance,
-            precognition.then(|| actionable(c.at, k.at)),
-        )
     } else if precognition {
         (
             "No interrupt logged.".into(),
@@ -504,16 +727,15 @@ fn attempt_for_spell<'a>(
             && (e.kind == EventKind::SpellCastStart || e.cast())
     }) {
         (
-            "No cast recorded in the prior 5 s.".into(),
+            "Target logged no cast in the prior 5 s.".into(),
             KickOutcome::NoRecentCast,
-            None,
+            Some(true),
         )
     } else {
-        (
-            "No interrupt logged. Cause unknown.".into(),
-            KickOutcome::Unknown,
-            None,
-        )
+        // Channel-specific missed-kick coaching is deferred: recent casts/channels without
+        // confirmed interrupt, hard-cast failure, or Precognition stay neutral observational
+        // evidence and emit zero mistake cards (never falling through to NoRecentCast).
+        ("No interrupt logged.".into(), KickOutcome::Unknown, None)
     };
     if precognition {
         reason.push_str(" The target gained Precognition.")
@@ -522,6 +744,7 @@ fn attempt_for_spell<'a>(
         at_ms: k.at,
         spell: k.name.clone(),
         target,
+        target_participant: death::who_opt(s, k.dst),
         landed: hit.is_some(),
         precognition,
         reason,
@@ -1594,9 +1817,20 @@ mod tests {
                 name: "Gegenschuss".into(),
                 ..Default::default()
             },
+            Event {
+                at: 6500,
+                kind: EventKind::SpellDamage,
+                src: enemy,
+                dst: me,
+                id: 47666,
+                name: "Sühne".into(),
+                ..Default::default()
+            },
         ];
-        let (k, _) = attempt(&s, &s.events[1]);
-        assert_eq!(k.reason, "No interrupt logged after Penance began.");
+        let (k, tip) = attempt(&s, &s.events[1]);
+        assert_eq!(k.resolved_outcome(), KickOutcome::Unknown);
+        assert_eq!(k.reason, "No interrupt logged.");
+        assert!(tip.is_none());
     }
 }
 
@@ -1884,10 +2118,15 @@ mod review_tests {
             "0 of 4 should produce summary finding: {:?}",
             r_noise.findings
         );
-        assert!(
-            crate::actionable_mistakes(&r_noise).is_empty(),
-            "v7 must not promote Immune/TeammateFirst/NoRecentCast/Unknown on low accuracy alone"
+        // RV=10 Director D3: NoRecentCast is promoted (provable no-cast on target);
+        // Immune, TeammateFirst, and Unknown stay strictly excluded from kick.miss.
+        let noise_mistakes = crate::actionable_mistakes(&r_noise);
+        assert_eq!(
+            noise_mistakes.len(),
+            1,
+            "Director D3 must promote NoRecentCast while excluding Immune/TeammateFirst/Unknown: {noise_mistakes:?}"
         );
+        assert_eq!(noise_mistakes[0].at_ms, 1000);
 
         let mut r = Round {
             kicks: vec![
@@ -2120,6 +2359,7 @@ mod review_tests {
                 entries: vec![],
                 pvp: vec![213691],
                 gear: vec![270605],
+                ..Default::default()
             },
         );
         s.players.insert(

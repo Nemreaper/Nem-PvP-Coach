@@ -111,7 +111,18 @@ impl HistoryCache {
         initial_build: &str,
     ) -> Result<IncrementalImport> {
         let mut c = connect(db.as_ref())?;
-        let parsed = parse::parse_from_offset(file.as_ref(), from_offset, initial_build)?;
+        let seeds: Vec<parse::LobbyRoundSeed> = self
+            .rows
+            .values()
+            .map(|(_, _, st)| parse::LobbyRoundSeed::from_stored(st))
+            .collect();
+        let mut lobby_proof = parse::LobbyProofTracker::from_seeds(seeds);
+        let parsed = parse::parse_from_offset_with_tracker(
+            file.as_ref(),
+            from_offset,
+            initial_build,
+            &mut lobby_proof,
+        )?;
         let tx = c.transaction()?;
         let mut staged: Vec<(String, i64, Stored)> = Vec::with_capacity(parsed.rows.len());
         for s in parsed.rows {
@@ -254,8 +265,9 @@ fn import_into(c: &mut Connection, root: &Path) -> Result<ImportSummary> {
     files.sort();
     let tx = c.transaction()?;
     let mut scanned = 0;
+    let mut lobby_proof = parse::LobbyProofTracker::default();
     for file in files {
-        let parsed = match parse::parse(&file) {
+        let parsed = match parse::parse_with_tracker(&file, &mut lobby_proof) {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(format!("{}: {e}", file.display()));
@@ -324,6 +336,7 @@ fn assemble_report(
     for s in rows {
         let mut r = s.round;
         crate::analyze::mark_situational(&mut r);
+        crate::analyze::normalize_legacy_round(&mut r);
         let join = r.bracket.is_shuffle()
             && s.roster != 0
             && s.roster == previous.0

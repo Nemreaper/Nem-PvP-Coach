@@ -62,6 +62,12 @@ pub(crate) fn who(s: &Segment, id: UnitId) -> Participant {
     }
 }
 
+/// Roster-guarded participant lookup returning `None` for missing, pet, or NPC unit IDs
+/// instead of indexing `s.players` directly (B4).
+pub(crate) fn who_opt(s: &Segment, id: UnitId) -> Option<Participant> {
+    (id != parse::NO_UNIT && s.players.contains_key(&id)).then(|| who(s, id))
+}
+
 fn ready(save: &DeathSave, p: &Player, events: &[Event], actor: UnitId, at: u32) -> bool {
     let cd = if save.modifier != 0 && p.entries.contains(&save.modifier) {
         save.adjusted_ms

@@ -239,6 +239,32 @@ fn is_dispel_punish(id: u32) -> bool {
     matches!(id, 1259790 | 316099 | 342938 | 233490 | 30108 | 34914)
 }
 
+/// Non-CC verified 12.1.7 hostile Curses plus all 9 Hex variants tracked in `Ledger.curse_intervals`.
+pub(crate) fn curse_debuff_meta(spell_id: u32) -> Option<(&'static str, bool)> {
+    match spell_id {
+        1714 => Some(("Curse of Tongues", false)),
+        702 => Some(("Curse of Weakness", false)),
+        334275 => Some(("Curse of Exhaustion", false)),
+        51514 | 210873 | 211004 | 211010 | 211015 | 269352 | 277778 | 277784 | 309328 => {
+            Some(("Hex", true))
+        }
+        _ => None,
+    }
+}
+
+fn is_major_dr_aura(id: u32) -> Option<&'static str> {
+    match id {
+        47585 => Some("Dispersion"),
+        414658 => Some("Ice Cold"),
+        61336 => Some("Survival Instincts"),
+        86659 | 393108 => Some("Guardian of Ancient Kings"),
+        33206 => Some("Pain Suppression"),
+        108271 => Some("Astral Shift"),
+        871 => Some("Shield Wall"),
+        _ => None,
+    }
+}
+
 fn is_avoidance_aura(id: u32) -> Option<&'static str> {
     match id {
         5277 => Some("Evasion"),
@@ -635,7 +661,28 @@ pub(crate) struct DispelRecord {
 #[derive(Clone, Debug)]
 pub(crate) struct AvoidanceWindow {
     pub target: UnitId,
+    pub spell_id: u32,
     pub name: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct MajorDrWindow {
+    pub target: UnitId,
+    pub spell_id: u32,
+    pub name: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CurseInterval {
+    pub target: UnitId,
+    pub spell_id: u32,
+    pub spell_name: String,
+    pub is_hex: bool,
     pub start_ms: u32,
     pub end_ms: u32,
 }
@@ -710,6 +757,15 @@ struct OpenControl {
     breaker_spell_name: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GroundingTotem {
+    pub totem_uid: UnitId,
+    pub owner_uid: UnitId,
+    pub team: u32,
+    pub summon_ms: u32,
+    pub end_ms: u32,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Ledger {
     pub control_intervals: Vec<ControlInterval>,
@@ -721,13 +777,19 @@ pub(crate) struct Ledger {
     pub dr_at_immune: BTreeMap<usize, (u8, bool)>,
     pub breaks: Vec<BreakRecord>,
     pub dispels: Vec<DispelRecord>,
+    pub curse_intervals: Vec<CurseInterval>,
     pub punish_debuffs: Vec<(UnitId, u32, u32, u32)>,
     pub avoidance: Vec<AvoidanceWindow>,
+    pub major_dr_windows: Vec<MajorDrWindow>,
     pub save_auras: Vec<SaveAuraWindow>,
     pub offense_windows: Vec<OffenseWindow>,
     pub overlaps: Vec<OverlapRecord>,
     pub player_deaths: HashMap<UnitId, u32>,
     pub grounding_windows: Vec<(u32, u32, u32)>,
+    /// Exact parser-retained Grounding Totem (`SPELL_SUMMON 204336`, NPC `5925`) lifetimes (B3).
+    pub grounding_totems: Vec<GroundingTotem>,
+    /// Player `SPELL_CAST_START` `(src, spell_id, at_ms)` for cast-start timing checks.
+    pub cast_starts: Vec<(UnitId, u32, u32)>,
     pub los_failures: Vec<u32>,
     /// All owner `SPELL_CAST_FAILED` `(at_ms, spell_id)` events (locale-independent).
     pub failed_casts: Vec<(u32, u32)>,
@@ -794,6 +856,8 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         BTreeMap::new();
     let mut open_punish: BTreeMap<(UnitId, u32), u32> = BTreeMap::new();
     let mut open_avoidance: BTreeMap<(UnitId, u32), (u32, String)> = BTreeMap::new();
+    let mut open_major_dr: BTreeMap<(UnitId, u32), (u32, String)> = BTreeMap::new();
+    let mut open_curses: BTreeMap<(UnitId, u32), (u32, String, bool)> = BTreeMap::new();
     let mut open_saves: BTreeMap<(UnitId, u32), (u32, UnitId, u32, &'static classes::DeathSave)> =
         BTreeMap::new();
     let mut open_offense: BTreeMap<(UnitId, u32), (u32, u32, u32)> = BTreeMap::new();
@@ -844,10 +908,18 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             ledger.failed_casts.push((e.at, e.id));
         }
 
+        // Player `SPELL_CAST_START` timing for cast-start aura checks (`brst.mitigated`, `brst.sealed`, `brst.bounce`).
+        if kind == EventKind::SpellCastStart && s.players.contains_key(&e.src) {
+            ledger.cast_starts.push((e.src, e.id, e.at));
+        }
+
         // Drop-target / phase-avoid casts (Vanish 1856, Shadowmeld 58984, Feign Death 5384,
-        // Fade 586, Blink 1953, Shimmer 212653) for conservative `ctl.empty` suppression.
+        // Fade 586, Blink 1953, Shimmer 212653, Invisibility / Greater Invisibility 110959/110960/66).
         if kind == EventKind::SpellCastSuccess
-            && matches!(e.id, 1856 | 58984 | 5384 | 586 | 1953 | 212653)
+            && matches!(
+                e.id,
+                1856 | 58984 | 5384 | 586 | 1953 | 212653 | 110959 | 110960 | 66
+            )
             && s.players.contains_key(&e.src)
         {
             ledger.avoid_casts.push((e.src, e.at, e.id));
@@ -862,6 +934,38 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 ledger
                     .grounding_windows
                     .push((p.team, e.at, e.at.saturating_add(4_500)));
+            }
+        }
+
+        // Exact parser-retained Grounding Totem (`SPELL_SUMMON 204336`, NPC `5925`) lifetime (B3).
+        if kind == EventKind::SpellSummon
+            && e.id == 204336
+            && e.dst != parse::NO_UNIT
+            && parse::is_grounding_totem_guid(s.guids.resolve(e.dst))
+            && let Some(p) = s.players.get(&e.src)
+        {
+            ledger.grounding_totems.push(GroundingTotem {
+                totem_uid: e.dst,
+                owner_uid: e.src,
+                team: p.team,
+                summon_ms: e.at,
+                end_ms: e.at.saturating_add(3_500),
+            });
+        }
+        // Close Grounding Totem lifetime early on exact totem UNIT_DIED or owner 8178 aura removal.
+        if kind == EventKind::UnitDied && e.dst != parse::NO_UNIT {
+            for gt in &mut ledger.grounding_totems {
+                if gt.totem_uid == e.dst && e.at >= gt.summon_ms {
+                    gt.end_ms = gt.end_ms.min(e.at);
+                }
+            }
+        }
+        if kind == EventKind::SpellAuraRemoved && e.id == 8178 {
+            let owner = resolve_owner(s, e.dst);
+            for gt in &mut ledger.grounding_totems {
+                if gt.owner_uid == owner && e.at >= gt.summon_ms && e.at <= gt.end_ms {
+                    gt.end_ms = gt.end_ms.min(e.at);
+                }
             }
         }
 
@@ -897,6 +1001,24 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 }
             }
             dr.retain(|&(t, _), _| t != e.dst);
+            // Close any open hostile curses on the dead player.
+            let dead_keys: Vec<(UnitId, u32)> = open_curses
+                .keys()
+                .copied()
+                .filter(|&(t, _)| t == e.dst)
+                .collect();
+            for key in dead_keys {
+                if let Some((start_ms, spell_name, is_hex)) = open_curses.remove(&key) {
+                    ledger.curse_intervals.push(CurseInterval {
+                        target: key.0,
+                        spell_id: key.1,
+                        spell_name,
+                        is_hex,
+                        start_ms,
+                        end_ms: e.at,
+                    });
+                }
+            }
         }
 
         // Active whitelisted dispel events on players.
@@ -1002,6 +1124,29 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                 } else if let Some((start_ms, name)) = open_avoidance.remove(&key) {
                     ledger.avoidance.push(AvoidanceWindow {
                         target: e.dst,
+                        spell_id: e.id,
+                        name,
+                        start_ms,
+                        end_ms: e.at,
+                    });
+                }
+            }
+
+            if let Some(dr_name) = is_major_dr_aura(e.id) {
+                let key = (e.dst, e.id);
+                if kind == EventKind::SpellAuraApplied {
+                    open_major_dr.entry(key).or_insert_with(|| {
+                        let name = if e.name.is_empty() {
+                            dr_name.to_string()
+                        } else {
+                            e.name.clone()
+                        };
+                        (e.at, name)
+                    });
+                } else if let Some((start_ms, name)) = open_major_dr.remove(&key) {
+                    ledger.major_dr_windows.push(MajorDrWindow {
+                        target: e.dst,
+                        spell_id: e.id,
                         name,
                         start_ms,
                         end_ms: e.at,
@@ -1043,6 +1188,40 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
         }
 
+        // Verified 12.1.7 hostile Curse Debuffs (1714, 702, 334275) + Hex variants (`dispel-001/005`).
+        if (is_aura_applied_or_removed || kind == EventKind::SpellAuraRefresh)
+            && let Some((default_name, is_hex)) = curse_debuff_meta(e.id)
+        {
+            let src_owner = resolve_owner(s, e.src);
+            let hostile = s
+                .players
+                .get(&src_owner)
+                .zip(s.players.get(&e.dst))
+                .is_none_or(|(sp, dp)| sp.team != dp.team);
+            let key = (e.dst, e.id);
+            if kind == EventKind::SpellAuraRemoved {
+                if let Some((start_ms, spell_name, hex)) = open_curses.remove(&key) {
+                    ledger.curse_intervals.push(CurseInterval {
+                        target: e.dst,
+                        spell_id: e.id,
+                        spell_name,
+                        is_hex: hex,
+                        start_ms,
+                        end_ms: e.at,
+                    });
+                }
+            } else if hostile {
+                open_curses.entry(key).or_insert_with(|| {
+                    let name = if e.name.is_empty() {
+                        default_name.to_string()
+                    } else {
+                        e.name.clone()
+                    };
+                    (e.at, name, is_hex)
+                });
+            }
+        }
+
         if !(is_aura_applied_or_removed
             || matches!(
                 kind,
@@ -1068,7 +1247,7 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             }
             EventKind::SpellAuraApplied => {
                 // R4b: check for same-DR overlap on an active unbroken non-root control
-                // with >= 1,500 ms expected remaining and > 400 ms after the existing start.
+                // active >= 1,500 ms AND strictly > 1,500 ms expected remaining (`cc-004`).
                 if meta.seen_1217 && meta.dr != DrCategory::Root {
                     let new_caster = resolve_owner(s, e.src);
                     if let Some(existing) = open_controls
@@ -1077,8 +1256,8 @@ pub(crate) fn build(s: &Segment) -> Ledger {
                             c.target == e.dst
                                 && c.category == meta.dr
                                 && c.broken_at.is_none()
-                                && c.expected_end_ms.saturating_sub(e.at) >= 1_500
-                                && e.at.saturating_sub(c.start_ms) > 400
+                                && c.expected_end_ms.saturating_sub(e.at) > 1_500
+                                && e.at.saturating_sub(c.start_ms) >= 1_500
                         })
                         .max_by_key(|c| c.expected_end_ms.saturating_sub(e.at))
                     {
@@ -1289,9 +1468,19 @@ pub(crate) fn build(s: &Segment) -> Ledger {
             .punish_debuffs
             .push((target, spell_id, start_ms, s.r.duration_ms));
     }
-    for ((target, _), (start_ms, name)) in open_avoidance {
+    for ((target, spell_id), (start_ms, name)) in open_avoidance {
         ledger.avoidance.push(AvoidanceWindow {
             target,
+            spell_id,
+            name,
+            start_ms,
+            end_ms: s.r.duration_ms,
+        });
+    }
+    for ((target, spell_id), (start_ms, name)) in open_major_dr {
+        ledger.major_dr_windows.push(MajorDrWindow {
+            target,
+            spell_id,
             name,
             start_ms,
             end_ms: s.r.duration_ms,
@@ -1322,16 +1511,87 @@ pub(crate) fn build(s: &Segment) -> Ledger {
         });
     }
 
+    for ((target, spell_id), (start_ms, spell_name, is_hex)) in open_curses {
+        ledger.curse_intervals.push(CurseInterval {
+            target,
+            spell_id,
+            spell_name,
+            is_hex,
+            start_ms,
+            end_ms: s.r.duration_ms,
+        });
+    }
+
     ledger.control_intervals.sort_by_key(|c| c.start_ms);
+    ledger.curse_intervals.sort_by_key(|c| c.start_ms);
     ledger.protections.sort_by_key(|p| p.start_ms);
     ledger.save_auras.sort_by_key(|w| w.start_ms);
     ledger.avoidance.sort_by_key(|w| w.start_ms);
+    ledger.major_dr_windows.sort_by_key(|w| w.start_ms);
     ledger.offense_windows.sort_by_key(|w| w.start_ms);
     ledger.dr_final = dr;
     ledger
 }
 
 impl Ledger {
+    /// Return the timestamp when `src` started casting `spell_id` within `[at_ms - 5_000, at_ms]`,
+    /// falling back to `at_ms` for instant spells.
+    pub(crate) fn cast_start_for(&self, src: UnitId, spell_id: u32, at_ms: u32) -> u32 {
+        self.cast_starts
+            .iter()
+            .rev()
+            .find(|&&(s, id, t)| s == src && id == spell_id && t <= at_ms && at_ms - t <= 5_000)
+            .map_or(at_ms, |&(_, _, t)| t)
+    }
+
+    /// Return the earliest-started Major DR aura (>= 40% reduction) active on `target` at `at_ms`.
+    pub(crate) fn active_major_dr(&self, target: UnitId, at_ms: u32) -> Option<&MajorDrWindow> {
+        self.major_dr_windows
+            .iter()
+            .filter(|w| w.target == target && w.start_ms <= at_ms && at_ms <= w.end_ms)
+            .min_by_key(|w| w.start_ms)
+    }
+
+    /// Return the active avoidance aura matching `spell_id` on `target` at `at_ms`.
+    pub(crate) fn active_avoidance_by_id(
+        &self,
+        target: UnitId,
+        at_ms: u32,
+        spell_id: u32,
+    ) -> Option<&AvoidanceWindow> {
+        self.avoidance
+            .iter()
+            .filter(|w| {
+                w.target == target
+                    && w.spell_id == spell_id
+                    && w.start_ms <= at_ms
+                    && at_ms <= w.end_ms
+            })
+            .min_by_key(|w| w.start_ms)
+    }
+
+    /// Return the active non-reflect protection aura blocking control (or silence) at `at_ms`.
+    pub(crate) fn active_control_immunity(
+        &self,
+        target: UnitId,
+        at_ms: u32,
+        school: u32,
+        is_silence: bool,
+    ) -> Option<&ProtectionWindow> {
+        self.protections
+            .iter()
+            .filter(|p| {
+                p.target == target
+                    && !p.reflect
+                    && p.start_ms <= at_ms
+                    && at_ms <= p.end_ms
+                    && ((p.blocks_control_mask != 0
+                        && (school == 0 || (p.blocks_control_mask & school) != 0))
+                        || (is_silence && p.blocks_silence))
+            })
+            .min_by_key(|p| p.start_ms)
+    }
+
     /// True if `target` had any active aura at `at_ms` that blocks control of `school`.
     pub(crate) fn has_control_immunity(&self, target: UnitId, at_ms: u32, school: u32) -> bool {
         self.protections.iter().any(|p| {
@@ -1591,6 +1851,7 @@ impl Ledger {
             .any(|&(t, _, s, e)| t == target && s <= end_ms && e >= start_ms)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn active_avoidance(&self, target: UnitId, at_ms: u32) -> Option<&AvoidanceWindow> {
         self.avoidance
             .iter()
@@ -2048,9 +2309,9 @@ mod tests {
                 1833,
                 "Cheap Shot",
             ),
-            // 500 ms after start with 4,500 ms remaining: MUST record overlap.
+            // RV=10: 1,500 ms after start with 3,500 ms remaining (> 1,500 ms): MUST record overlap.
             ev(
-                1_500,
+                2_500,
                 EventKind::SpellAuraApplied,
                 p0,
                 p1,
@@ -2058,16 +2319,16 @@ mod tests {
                 "Cheap Shot",
             ),
             ev(
-                2_000,
+                3_000,
                 EventKind::SpellAuraRemoved,
                 p0,
                 p1,
                 1833,
                 "Cheap Shot",
             ),
-            // At 4,501 ms only 1,499 ms remain on Kidney Shot (< 1,500 ms): must NOT record overlap.
+            // At 4,500 ms exactly 1,500 ms remain on Kidney Shot (not strictly > 1,500 ms): must NOT record overlap.
             ev(
-                4_501,
+                4_500,
                 EventKind::SpellAuraApplied,
                 p0,
                 p1,
@@ -2111,10 +2372,10 @@ mod tests {
 
         let l = build(&s);
         assert_eq!(l.overlaps.len(), 1);
-        assert_eq!(l.overlaps[0].at_ms, 1_500);
+        assert_eq!(l.overlaps[0].at_ms, 2_500);
         assert_eq!(l.overlaps[0].existing_spell_id, 408);
         assert_eq!(l.overlaps[0].new_spell_id, 1833);
-        assert_eq!(l.overlaps[0].existing_remaining_ms, 4_500);
+        assert_eq!(l.overlaps[0].existing_remaining_ms, 3_500);
         assert_eq!(l.overlaps[0].category, DrCategory::Stun);
     }
 

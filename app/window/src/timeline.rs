@@ -296,6 +296,13 @@ fn activate_key_moment_with_identity(
         f.moment_identity = Some(identity);
     }
     app.ensure_timeline_visible(&r.id, r.duration_ms, moment.at_ms);
+    if app.replays.is_mpv_connected() {
+        let apply_lead_in = matches!(
+            moment.kind,
+            KeyMomentKind::Mistake { .. } | KeyMomentKind::Death
+        );
+        app.launch_or_seek_replay_at(moment.at_ms, apply_lead_in, false, now);
+    }
 }
 
 /// Step backward (`delta < 0`, `[`) or forward (`delta > 0`, `]`) through
@@ -1006,11 +1013,19 @@ pub fn show(
         )
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let mut picked: Option<(u32, Option<String>)> = None;
-    if (ruler_resp.clicked() || ruler_resp.dragged())
+    let mut picked_from_ruler_drag = false;
+    let mut picked_apply_lead_in = false;
+    if ruler_resp.dragged()
+        && let Some(pos) = ruler_resp.interact_pointer_pos()
+    {
+        picked = Some((x_to_ms(pos.x), None));
+        picked_from_ruler_drag = true;
+    } else if ruler_resp.clicked()
         && let Some(pos) = ruler_resp.interact_pointer_pos()
     {
         picked = Some((x_to_ms(pos.x), None));
     }
+    let ruler_drag_stopped = ruler_resp.drag_stopped();
 
     // 2. Drag on track lanes pans when zoomed; click jumps playhead.
     let lanes_rect = Rect::from_min_max(pos2(left - 6.0, line_y), pos2(right + 6.0, well.bottom()));
@@ -1461,7 +1476,62 @@ pub fn show(
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.on_hover_text(tip).clicked() {
                 picked = Some((m.at_ms, m.pick.clone()));
+                picked_apply_lead_in = m.pick.is_some();
             }
+        }
+    }
+
+    // Secondary live video playhead indicator (cyan/teal, distinct from orange inspection head)
+    // plus optional round auto-follow strictly on observed covered-round transitions (F5).
+    let live_connected = app
+        .replays
+        .live_video_state()
+        .is_some_and(|live| live.connected);
+    if !live_connected {
+        app.last_observed_video_round = None;
+    }
+    let live_video_info = app.replays.live_video_state().and_then(|live| {
+        if !live.connected {
+            return None;
+        }
+        let (mapped_ri, mapped_at_ms) = live.mapped_round?;
+        Some((
+            live.video_path.clone(),
+            mapped_ri,
+            mapped_at_ms,
+            live.pos_ms,
+            live.paused,
+        ))
+    });
+    if let Some((ref video_path, mapped_ri, mapped_at_ms, video_pos_ms, paused)) = live_video_info {
+        let prev_observed = app.last_observed_video_round.clone();
+        // F5: Always record the observed covered (video, round) on every live update.
+        app.last_observed_video_round = Some((video_path.clone(), mapped_ri));
+        let transitioned_round = prev_observed
+            .as_ref()
+            .is_some_and(|(prev_path, prev_ri)| prev_path == video_path && *prev_ri != mapped_ri);
+
+        if mapped_ri == ri && mapped_at_ms >= pan_start_ms && mapped_at_ms <= pan_end_ms {
+            let vx = x(mapped_at_ms);
+            cp.vline(vx, line_y..=well.bottom() - 4.0, Stroke::new(1.75, INFO));
+            let cap = pos2(vx, line_y + 4.0);
+            diamond(&p, cap, 4.5, INFO, Stroke::new(1.0, WELL));
+            let v_rect =
+                Rect::from_min_max(pos2(vx - 5.0, line_y), pos2(vx + 5.0, well.bottom() - 4.0));
+            ui.interact(v_rect, ui.scope_id().with("tl_video_head"), Sense::hover())
+                .on_hover_text(format!(
+                    "Video {}",
+                    crate::replay_bridge::format_mm_ss(video_pos_ms)
+                ));
+        } else if app.replay_follow_video
+            && !paused
+            && !ruler_resp.dragged()
+            && !lanes_resp.dragged()
+            && picked.is_none()
+            && transitioned_round
+            && app.current().is_some_and(|m| mapped_ri < m.rounds.len())
+        {
+            app.set_round(mapped_ri);
         }
     }
 
@@ -1484,6 +1554,17 @@ pub fn show(
                 f.pick = pick;
             }
         }
+        if app.replays.is_mpv_connected() {
+            app.launch_or_seek_replay_at(at, picked_apply_lead_in, picked_from_ruler_drag, now);
+        }
+    } else if ruler_drag_stopped && app.replays.is_mpv_connected() {
+        let flush_at = app
+            .focus
+            .as_ref()
+            .filter(|f| f.round == ri)
+            .map(|f| f.at_ms)
+            .unwrap_or(moment);
+        app.launch_or_seek_replay_at(flush_at, false, false, now);
     }
 
     // Clickable Key Moment chip strip beneath the 4-track well (MT-N4, MT-N5, MT-F11).
@@ -1594,6 +1675,7 @@ mod tests {
             at_ms,
             spell: "Counter Shot".into(),
             target: Default::default(),
+            target_participant: None,
             landed,
             reason: "Interrupted Fear.".into(),
             precognition: false,
@@ -1768,6 +1850,7 @@ mod tests {
             tag: "TAG".into(),
             spell: None,
             who: None,
+            target: None,
             rule: Some("test".into()),
             confidence: "High".into(),
             dismissed: false,
@@ -1955,6 +2038,7 @@ mod tests {
             example: "Missed kick.".into(),
             spell: Some("Pummel".into()),
             actor: None,
+            target: None,
             confidence: "Medium".into(),
             dismissed: false,
             triple_count: 1,
@@ -2663,6 +2747,127 @@ mod tests {
             app.focus.as_ref().unwrap().at_ms,
             focus_before,
             "lane drag must pan without scrubbing playhead"
+        );
+
+        app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f5_auto_follow_respects_manual_switch_and_follows_repeat_crossings() {
+        let dir = std::env::temp_dir().join(format!("mc-tl-f5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+        app.replay_follow_video = true;
+
+        let mk_round = |id: &str| Round {
+            id: id.into(),
+            bracket: Bracket::Shuffle,
+            duration_ms: 90_000,
+            replay: engine::Replay {
+                build: engine::VERIFIED_BUILDS[0].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let m = engine::Match {
+            id: "m-f5".into(),
+            bracket: Bracket::Shuffle,
+            rounds: vec![mk_round("r1"), mk_round("r2")],
+            ..Default::default()
+        };
+        app.report.matches = vec![std::sync::Arc::new(m)];
+        app.caches.bump_report();
+        app.sel = Some(0);
+        app.round = 0;
+
+        let video = std::path::PathBuf::from("shuffle.mp4");
+        let render_tl = |app: &mut App, now: f64| {
+            let cur = app.current().cloned().unwrap();
+            let ri = app.round;
+            let r = cur.rounds[ri].clone();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 240.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    show(app, ui, &r, ri, &[], &[], None, 10_000, now, None, &[]);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        let set_live = |app: &mut App, mapped_round: Option<(usize, u32)>, pos_ms: u64| {
+            app.set_live_video_state_for_test(Some(crate::replay_bridge::LiveVideoState {
+                video_path: video.clone(),
+                pos_ms,
+                paused: false,
+                connected: true,
+                mapped_round,
+            }));
+        };
+
+        // (a) Video playing in Round 1 (ri=0). User manually clicks Round 2 (ri=1).
+        // Next live update still in Round 1 must NOT revert the manual switch!
+        set_live(&mut app, Some((0, 10_000)), 10_000);
+        render_tl(&mut app, 0.1);
+        assert_eq!(app.round, 0);
+
+        app.set_round(1);
+        set_live(&mut app, Some((0, 12_000)), 12_000);
+        render_tl(&mut app, 0.2);
+        assert_eq!(
+            app.round, 1,
+            "F5(a): manual switch to Round 2 must NOT revert while video stays in Round 1"
+        );
+
+        // (b) Video crosses R1 -> R2 (follows R2), user switches back to R1 (stays R1),
+        // video crosses back R2 -> R1 (observed updates to R1!), then crosses R1 -> R2 again
+        // -> repeat crossing MUST follow into R2!
+        app.set_round(0);
+        set_live(&mut app, Some((0, 50_000)), 50_000);
+        render_tl(&mut app, 0.3);
+        assert_eq!(app.round, 0);
+
+        // Transition R1 -> gap -> R2 follows cleanly.
+        set_live(&mut app, None, 120_000);
+        render_tl(&mut app, 0.4);
+        set_live(&mut app, Some((1, 5_000)), 175_000);
+        render_tl(&mut app, 0.5);
+        assert_eq!(app.round, 1, "first R1 -> R2 transition must follow to R2");
+
+        // User manually clicks back to R1 while video stays in R2 -> does NOT revert.
+        app.set_round(0);
+        set_live(&mut app, Some((1, 8_000)), 178_000);
+        render_tl(&mut app, 0.6);
+        assert_eq!(
+            app.round, 0,
+            "stay on manually selected R1 while video stays in R2"
+        );
+
+        // Video rewinds back into R1 (last_observed updates to R1!).
+        set_live(&mut app, Some((0, 60_000)), 60_000);
+        render_tl(&mut app, 0.7);
+        assert_eq!(app.round, 0);
+
+        // Video crosses into R2 a second time -> repeat crossing MUST follow!
+        set_live(&mut app, Some((1, 10_000)), 180_000);
+        render_tl(&mut app, 0.8);
+        assert_eq!(
+            app.round, 1,
+            "F5(b): repeat crossing R1 -> R2 must follow cleanly"
+        );
+        assert!(
+            app.recorded_ipc_commands_for_test().is_empty(),
+            "auto-follow must never fire seek-back IPC commands"
         );
 
         app.release_background_workers();

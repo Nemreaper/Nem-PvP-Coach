@@ -109,12 +109,23 @@ impl App {
                         && let Some(r) = m.rounds.get(self.round)
                     {
                         let filter = self.mistake_filter();
-                        let engine_mistakes =
-                            engine::round_mistakes_filtered(r, self.lobby, &filter);
+                        let engine_mistakes: Vec<engine::RoundMistake> =
+                            engine::round_mistakes_filtered(r, self.lobby, &filter)
+                                .into_iter()
+                                .filter(|m| {
+                                    self.review_impact_filter == crate::paths::ImpactFilter::All
+                                        || m.impact != engine::MistakeImpact::Opportunity
+                                })
+                                .collect();
                         let ui_mistakes = self.cached_mistakes_with_dismissed(r);
                         let active_ui: Vec<crate::model::Mistake> = ui_mistakes
                             .iter()
-                            .filter(|x| !x.dismissed)
+                            .filter(|x| {
+                                !x.dismissed
+                                    && (self.review_impact_filter
+                                        == crate::paths::ImpactFilter::All
+                                        || x.impact != crate::model::Impact::Opportunity)
+                            })
                             .cloned()
                             .collect();
                         let delta = if next_moment { 1 } else { -1 };
@@ -129,6 +140,13 @@ impl App {
                             now,
                         );
                     }
+                }
+                if !any_focus && key(Key::V) {
+                    let now = ctx.input(|i| i.time);
+                    self.launch_or_seek_replay(true, false, now);
+                }
+                if !any_focus && key(Key::Space) && self.replays.is_mpv_connected() {
+                    self.toggle_replay_pause();
                 }
                 if key(Key::Escape) {
                     self.page = Page::Matches;
@@ -1151,6 +1169,7 @@ impl eframe::App for App {
                 && self.worker_seen
                 && self.importing.is_none()
                 && self.timelines.is_idle()
+                && self.replays.is_scan_idle()
                 && (self.pending_args.is_none() || self.frames > 400)
                 && self.frames > 15;
             if ready && !s.requested {

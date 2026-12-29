@@ -3,6 +3,8 @@ use crate::{
     app::{App, Folder},
     draw::*,
     logger_addon::AddonStatus,
+    paths::{self, ReplayPlayerKind},
+    replay_bridge,
     theme::*,
     updater::{self, UpdateStatus},
     util::date_parts,
@@ -50,6 +52,8 @@ pub fn show(app: &mut App, ui: &mut Ui, now: f64) {
                         data(app, ui);
                         ui.add_space(8.0);
                         coaching_rules(app, ui);
+                        ui.add_space(8.0);
+                        local_replays(app, ui, now);
                         ui.add_space(20.0);
                     },
                 );
@@ -222,13 +226,21 @@ fn rule_tile(
     label: &str,
     summary: &str,
     slug: &str,
+    live_verified: bool,
     enabled: bool,
     width: f32,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    let hover = if live_verified {
+        format!("{summary} ({slug})")
+    } else {
+        format!(
+            "{summary} ({slug})\nValidation: synthetic-only (awaiting live 12.1.7 owner-POV positive detection)."
+        )
+    };
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{summary} ({slug})"));
+        .on_hover_text(hover);
     let p = ui.painter();
     let (fill, border, fg) = if enabled {
         (
@@ -270,6 +282,28 @@ fn rule_tile(
         );
     }
 
+    let mut label_right = rect.right() - 8.0;
+    if !live_verified {
+        let tag_g = p.layout_no_wrap("SYNTHETIC".into(), mono(9.5), MUTED);
+        let tag_w = tag_g.size().x + 10.0;
+        let tag_h = (tag_g.size().y + 4.0).max(16.0);
+        let tag_rect = egui::Rect::from_min_size(
+            pos2(rect.right() - 8.0 - tag_w, rect.center().y - tag_h / 2.0),
+            vec2(tag_w, tag_h),
+        );
+        p.rect_filled(tag_rect, 3.0, WELL);
+        p.rect_stroke(tag_rect, 3.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        p.galley(
+            pos2(
+                tag_rect.center().x - tag_g.size().x / 2.0,
+                tag_rect.center().y - tag_g.size().y / 2.0,
+            ),
+            tag_g,
+            MUTED,
+        );
+        label_right = tag_rect.left() - 6.0;
+    }
+
     text_fit(
         p,
         pos2(rect.left() + 30.0, rect.center().y),
@@ -277,7 +311,7 @@ fn rule_tile(
         label,
         semi(12.5),
         fg,
-        (rect.width() - 38.0).max(20.0),
+        (label_right - (rect.left() + 30.0)).max(20.0),
     );
     resp.clicked()
 }
@@ -536,7 +570,15 @@ fn coaching_rules(app: &mut App, ui: &mut Ui) {
                 .show(ui, |ui| {
                     for (idx, rule) in group_rules.iter().enumerate() {
                         let enabled = !app.muted_rules.iter().any(|s| s == rule.slug);
-                        if rule_tile(ui, rule.label, rule.summary, rule.slug, enabled, col_w) {
+                        if rule_tile(
+                            ui,
+                            rule.label,
+                            rule.summary,
+                            rule.slug,
+                            rule.live_verified,
+                            enabled,
+                            col_w,
+                        ) {
                             toggled = Some(rule.slug);
                         }
                         if idx % 2 == 1 {
@@ -553,6 +595,307 @@ fn coaching_rules(app: &mut App, ui: &mut Ui) {
         app.reset_muted_rules();
     } else if let Some(slug) = toggled {
         app.toggle_muted_rule(slug);
+    }
+}
+
+fn replay_backend_pill(
+    ui: &mut Ui,
+    resolved: Option<&Result<replay_bridge::ResolvedBackend, replay_bridge::ReplayLaunchError>>,
+) {
+    let (label, dot, fg, bg, border) = match resolved {
+        Some(Ok(b)) => (b.status_label(), WIN, WIN, WIN_BG, WIN_BORDER),
+        Some(Err(_)) => ("Player unavailable", GOLD, GOLD, NEUTRAL_BG, BORDER_HI),
+        None => ("Checking player…", MUTED, INK2, NEUTRAL_BG, BORDER),
+    };
+    let g = ui.painter().layout_no_wrap(label.into(), semi(12.0), fg);
+    let pill_w = 10.0 + 7.0 + 6.0 + g.size().x + 10.0;
+    let pill_h = (g.size().y + 8.0).max(22.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 11.0, bg);
+    p.rect_stroke(rect, 11.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    p.circle_filled(pos2(rect.left() + 13.5, rect.center().y), 3.5, dot);
+    p.galley(
+        pos2(rect.left() + 23.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+}
+
+fn format_offset_secs(ms: i32) -> String {
+    let secs = f64::from(ms) / 1_000.0;
+    if ms > 0 {
+        format!("+{secs:.1} s")
+    } else if ms < 0 {
+        format!("{secs:.1} s")
+    } else {
+        "0.0 s".to_string()
+    }
+}
+
+fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
+    let resolved = app.replays.cached_backend().cloned();
+    let diag = app.replays.diagnostics().clone();
+    let scan_err = app.replays.last_error().map(ToOwned::to_owned);
+
+    let mut browse_clicked = false;
+    let mut autodetect_clicked = false;
+    let mut clear_clicked = false;
+    let mut rescan_clicked = false;
+    let mut next_player = app.replay_player;
+    let mut next_lead_in = app.replay_lead_in_secs;
+    let mut next_default_offset = app.replay_default_offset_ms;
+    let mut next_follow = app.replay_follow_video;
+    let mut custom_exe_buf = app.replay_custom_exe_draft.clone();
+    let mut custom_args_buf = app.replay_custom_args.clone();
+    let mut custom_exe_changed = false;
+    let mut custom_exe_lost_focus = false;
+    let mut custom_args_changed = false;
+
+    let card_resp = ui.scope(|ui| {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Local Replays (WarcraftRecorder)")
+                        .font(display(16.0))
+                        .color(INK),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    replay_backend_pill(ui, resolved.as_ref());
+                });
+            });
+            ui.add_space(2.0);
+            wrapped(
+                ui,
+                "100% local. Reads WarcraftRecorder .mp4 + .json files read-only. Never uploads, edits, or deletes recordings.",
+                body(12.5),
+                INK2,
+            );
+            ui.add_space(4.0);
+
+            let path_display = match &app.replays_dir {
+                Some(p) if app.replays_dir_cli_override => {
+                    format!("{} (CLI --replays override)", p.display())
+                }
+                Some(p) => p.display().to_string(),
+                None => "Not configured".into(),
+            };
+            path_box(ui, &path_display);
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if chip(ui, "Browse…", false) {
+                    browse_clicked = true;
+                }
+                if chip(ui, "Auto-detect", false) {
+                    autodetect_clicked = true;
+                }
+                if app.replays_dir.is_some() && chip(ui, "Clear", false) {
+                    clear_clicked = true;
+                }
+                if app.replays_dir.is_some() && chip(ui, "Rescan", false) {
+                    rescan_clicked = true;
+                }
+            });
+
+            if let Some(err) = &scan_err {
+                state(ui, Some(false), &format!("Replay scan error: {err}"));
+            } else if app.replays_dir.is_some() || diag.indexed > 0 {
+                let diag_line = format!(
+                    "{} indexed · {} matched · {} skipped",
+                    diag.indexed,
+                    diag.matched,
+                    diag.total_skipped()
+                );
+                let tip = format!(
+                    "Missing .mp4: {} · Non-PvP/clips: {} · Deleted: {} · Missing start: {} · Invalid: {}",
+                    diag.skipped_missing_mp4,
+                    diag.skipped_non_pvp_or_clip,
+                    diag.skipped_deleted,
+                    diag.skipped_missing_start,
+                    diag.skipped_invalid
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(r.center(), 4.0, if diag.indexed > 0 { WIN } else { GOLD });
+                    ui.label(RichText::new(diag_line).font(body(13.5)).color(INK))
+                        .on_hover_text(tip);
+                });
+            } else {
+                state(
+                    ui,
+                    None,
+                    "No replay folder configured. Click Auto-detect or Browse… to link local recordings.",
+                );
+            }
+
+            divider(ui);
+
+            ui.label(RichText::new("External video player").font(semi(12.5)).color(INK2));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for kind in ReplayPlayerKind::ALL {
+                    if chip(ui, kind.label(), next_player == kind) {
+                        next_player = kind;
+                    }
+                }
+            });
+            match resolved.as_ref() {
+                Some(Ok(backend)) => {
+                    let detail = match backend {
+                        replay_bridge::ResolvedBackend::Mpv(p)
+                        | replay_bridge::ResolvedBackend::Ffplay(p)
+                        | replay_bridge::ResolvedBackend::Vlc(p)
+                        | replay_bridge::ResolvedBackend::Custom(p) => {
+                            format!("{} — {}", backend.status_label(), p.display())
+                        }
+                        replay_bridge::ResolvedBackend::OsDefault => {
+                            "Active: OS Default (opens video and copies target timestamp)".into()
+                        }
+                    };
+                    wrapped(ui, &detail, mono(11.5), MUTED);
+                }
+                Some(Err(err)) => {
+                    wrapped(ui, &err.to_string(), body(12.5), LOSS_TXT);
+                }
+                None => {
+                    wrapped(ui, "Checking installed video players…", body(12.0), MUTED);
+                }
+            }
+
+            if next_player == ReplayPlayerKind::Custom {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Custom player executable (.exe)")
+                        .font(semi(12.0))
+                        .color(INK2),
+                );
+                let exe_resp = ui.add(
+                    egui::TextEdit::singleline(&mut custom_exe_buf)
+                        .id_salt("custom_replay_exe")
+                        .desired_width(ui.available_width())
+                        .hint_text(r"C:\Program Files\mpv\mpv.exe")
+                        .font(mono(12.5)),
+                );
+                if exe_resp.changed() {
+                    custom_exe_changed = true;
+                }
+                if exe_resp.lost_focus() {
+                    custom_exe_lost_focus = true;
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Custom player arguments")
+                        .font(semi(12.0))
+                        .color(INK2),
+                );
+                let args_resp = ui.add(
+                    egui::TextEdit::singleline(&mut custom_args_buf)
+                        .desired_width(ui.available_width())
+                        .hint_text(paths::DEFAULT_REPLAY_CUSTOM_ARGS)
+                        .font(mono(12.5)),
+                );
+                if args_resp.changed() {
+                    custom_args_changed = true;
+                }
+                wrapped(
+                    ui,
+                    "Placeholders: {file}, {seconds}, {seconds_int}, {ms}, {hms} — executed directly as argv with zero shell expansion.",
+                    body(11.5),
+                    MUTED,
+                );
+                if let Err(err) = replay_bridge::tokenize_custom_args(&custom_args_buf) {
+                    wrapped(ui, &err.to_string(), body(12.0), LOSS_TXT);
+                }
+            }
+
+            divider(ui);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("Mistake lead-in").font(semi(13.0)).color(INK));
+                if chip(ui, "−1 s", false) {
+                    next_lead_in = next_lead_in.saturating_sub(1);
+                }
+                ui.label(
+                    RichText::new(format!("{next_lead_in} s"))
+                        .font(monob(13.0))
+                        .color(INK),
+                );
+                if chip(ui, "+1 s", false) {
+                    next_lead_in = paths::clamp_replay_lead_in(next_lead_in.saturating_add(1));
+                }
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new("Default sync offset")
+                        .font(semi(13.0))
+                        .color(INK),
+                );
+                if chip(ui, "−0.5 s", false) {
+                    next_default_offset =
+                        paths::clamp_replay_offset_ms(next_default_offset.saturating_sub(500));
+                }
+                ui.label(
+                    RichText::new(format_offset_secs(next_default_offset))
+                        .font(monob(13.0))
+                        .color(INK),
+                );
+                if chip(ui, "+0.5 s", false) {
+                    next_default_offset =
+                        paths::clamp_replay_offset_ms(next_default_offset.saturating_add(500));
+                }
+            });
+
+            ui.add_space(4.0);
+            let tile_w = ui.available_width().min(480.0);
+            mode_tile(
+                ui,
+                "Follow video playhead on timeline",
+                Some("When mpv live sync is connected, switch rounds as playback progresses"),
+                &mut next_follow,
+                tile_w,
+            );
+        });
+    })
+    .response;
+
+    if app.scroll_settings_to_replays > 0 {
+        card_resp.scroll_to_me(Some(egui::Align::TOP));
+        app.scroll_settings_to_replays -= 1;
+    }
+
+    if browse_clicked {
+        app.choose_replays_folder();
+    } else if autodetect_clicked {
+        app.auto_detect_replays_folder(now);
+    } else if clear_clicked {
+        app.clear_replays_folder();
+    } else if rescan_clicked {
+        app.rescan_replays();
+    }
+    if next_player != app.replay_player {
+        app.set_replay_player(next_player);
+    }
+    if custom_exe_changed {
+        app.set_replay_custom_exe_draft(custom_exe_buf);
+    }
+    if custom_exe_lost_focus {
+        app.commit_replay_custom_exe();
+    }
+    if custom_args_changed {
+        app.set_replay_custom_args(custom_args_buf);
+    }
+    if next_lead_in != app.replay_lead_in_secs {
+        app.set_replay_lead_in(next_lead_in);
+    }
+    if next_default_offset != app.replay_default_offset_ms {
+        app.set_replay_default_offset_ms(next_default_offset);
+    }
+    if next_follow != app.replay_follow_video {
+        app.set_replay_follow_video(next_follow);
     }
 }
 
@@ -923,7 +1266,7 @@ mod tests {
         let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
         app.page = Page::Settings;
 
-        let size = egui::vec2(1440.0, 2200.0);
+        let size = egui::vec2(1440.0, 2400.0);
         render_settings(&mut app, &ctx, size, 0.0);
         let txt = render_settings(&mut app, &ctx, size, 0.1);
 
@@ -933,9 +1276,36 @@ mod tests {
         assert!(txt.contains("Unrated Battlegrounds"));
         assert!(txt.contains("Auto-log only (no coaching)"));
 
-        // Coaching rules card renders all 6 groups and all 21 rule labels, with cd.unused & cd.shelf under Cooldowns.
+        // Coaching rules card renders all 7 groups (incl. DISPEL) and all 29 rule labels.
+        assert_eq!(engine::RuleGroup::ALL.len(), 7);
+        assert_eq!(engine::COACH_RULES.len(), 29);
+        assert_eq!(
+            engine::COACH_RULES
+                .iter()
+                .filter(|r| r.live_verified)
+                .count(),
+            17
+        );
+        assert_eq!(
+            engine::COACH_RULES
+                .iter()
+                .filter(|r| !r.live_verified)
+                .count(),
+            12
+        );
         assert!(txt.contains("Coaching rules"));
         assert!(txt.contains("0 muted"));
+        assert!(txt.contains("DISPEL"), "missing DISPEL group header");
+        assert!(
+            txt.contains("Kick locked nobody out"),
+            "P3: Settings must show renamed kick.miss label"
+        );
+        assert!(txt.contains("Slow decurse"), "P3: Slow decurse label");
+        assert!(txt.contains("Slow Sanctuary"), "P3: Slow Sanctuary label");
+        assert!(
+            txt.contains("SYNTHETIC"),
+            "C4: Settings must show muted SYNTHETIC badge on !live_verified tiles"
+        );
         for group in engine::RuleGroup::ALL {
             assert!(
                 txt.contains(&group.label().to_uppercase()),
@@ -982,6 +1352,158 @@ mod tests {
         assert!(app.muted_rules.is_empty());
         let persisted_after = crate::paths::Settings::load(&dir).unwrap();
         assert!(persisted_after.muted_rules.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t04_settings_local_replays_card_states_and_custom_validation() {
+        let (mut app, ctx, dir) = make_test_app("local-replays");
+        app.set_resolved_backend_for_test(Some(Ok(replay_bridge::ResolvedBackend::Ffplay(
+            std::path::PathBuf::from(r"C:\WinGet\ffplay.exe"),
+        ))));
+
+        let size = egui::vec2(1180.0, 2800.0);
+        render_settings(&mut app, &ctx, size, 0.0);
+        let txt_empty = render_settings(&mut app, &ctx, size, 0.1);
+        for expected in [
+            "Local Replays (WarcraftRecorder)",
+            "100% local. Reads WarcraftRecorder .mp4 + .json files read-only. Never uploads, edits, or deletes recordings.",
+            "Not configured",
+            "Active: ffplay",
+            "Mistake lead-in",
+            "3 s",
+            "Default sync offset",
+            "0.0 s",
+            "Follow video playhead on timeline",
+        ] {
+            assert!(
+                txt_empty.contains(expected),
+                "missing {expected:?} in empty state:\n{txt_empty}"
+            );
+        }
+
+        // Configured folder with 1 indexed + 1 skipped + 1 matched.
+        let rdir = dir.join("replays");
+        std::fs::create_dir_all(&rdir).unwrap();
+        std::fs::write(rdir.join("m1.mp4"), b"mp4").unwrap();
+        std::fs::write(
+            rdir.join("m1.json"),
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0}"#,
+        )
+        .unwrap();
+        std::fs::write(rdir.join("orphan.json"), r#"{"category":"3v3"}"#).unwrap();
+
+        app.report.matches = vec![
+            Match {
+                id: "m1".into(),
+                date: "12/14/2026 15:13:20.450-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map: "Nagrand Arena".into(),
+                duration_ms: 120_000,
+                complete: true,
+                rounds: vec![Round {
+                    id: "r1".into(),
+                    date: "12/14/2026 15:13:20.450-8".into(),
+                    bracket: engine::Bracket::Arena3v3,
+                    map_id: 1505,
+                    duration_ms: 120_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .into(),
+        ];
+        app.caches.bump_report();
+        app.set_replays_folder(Some(rdir.clone()));
+
+        let start = std::time::Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+
+        let txt_cfg = render_settings(&mut app, &ctx, size, 1.0);
+        assert!(
+            txt_cfg.contains("1 indexed · 1 matched · 1 skipped"),
+            "expected diagnostic line in:\n{txt_cfg}"
+        );
+
+        // Custom player .bat rejection + missing-exe inline validation.
+        app.set_resolved_backend_for_test(None);
+        app.set_replay_player(ReplayPlayerKind::Custom);
+        app.set_replay_custom_exe(Some(r"C:\bad\launch.bat".into()));
+        let start_bat = std::time::Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.1);
+            assert!(start_bat.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.1);
+        let txt_bat = render_settings(&mut app, &ctx, size, 1.1);
+        assert!(
+            txt_bat.contains("cannot be a .bat or .cmd script"),
+            "expected .bat rejection message in:\n{txt_bat}"
+        );
+        assert!(
+            txt_bat.contains("{file}, {seconds}, {seconds_int}, {ms}, {hms}"),
+            "expected placeholder hint in:\n{txt_bat}"
+        );
+
+        app.set_replay_custom_exe(Some(dir.join("missing_player.exe").display().to_string()));
+        let start_missing = std::time::Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.2);
+            assert!(start_missing.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.2);
+        let txt_missing = render_settings(&mut app, &ctx, size, 1.2);
+        assert!(
+            txt_missing.contains("Custom player executable not found"),
+            "expected missing exe validation in:\n{txt_missing}"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f4_custom_player_path_preserves_spaces_across_frames_while_typing() {
+        let (mut app, ctx, dir) = make_test_app("f4-spaces");
+        app.set_replay_player(ReplayPlayerKind::Custom);
+        let size = egui::vec2(1180.0, 2800.0);
+
+        // Frame 1: user types "C:\Program " (trailing space before "Files\mpv.exe").
+        app.set_replay_custom_exe_draft(r"C:\Program ".to_string());
+        let _ = render_settings(&mut app, &ctx, size, 0.1);
+        assert_eq!(
+            app.replay_custom_exe_draft, r"C:\Program ",
+            "F4: trailing space must NOT be stripped between frames while editing"
+        );
+
+        // Frame 2: user continues typing "Files\mpv.exe" across another frame.
+        let continued = format!("{}{}", app.replay_custom_exe_draft, r"Files\mpv.exe");
+        app.set_replay_custom_exe_draft(continued);
+        let _ = render_settings(&mut app, &ctx, size, 0.2);
+        assert_eq!(app.replay_custom_exe_draft, r"C:\Program Files\mpv.exe");
+
+        // On focus loss: trims outer whitespace and persists exact path with inner space.
+        app.set_replay_custom_exe_draft(r"  C:\Program Files\mpv.exe  ".to_string());
+        app.commit_replay_custom_exe();
+        assert_eq!(
+            app.replay_custom_exe.as_deref(),
+            Some(r"C:\Program Files\mpv.exe")
+        );
+        assert_eq!(app.replay_custom_exe_draft, r"C:\Program Files\mpv.exe");
+        let persisted = crate::paths::Settings::load(&dir).unwrap();
+        assert_eq!(
+            persisted.replay_custom_exe.as_deref(),
+            Some(r"C:\Program Files\mpv.exe")
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

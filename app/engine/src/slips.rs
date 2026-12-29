@@ -39,11 +39,98 @@ const DOUBLE_SAVE_MIN_CD_MS: u32 = 90_000;
 const SHELF_MIN_ACTIVE_MS: u32 = 75_000;
 const SHELF_MIN_IDLE_MS: u32 = 60_000;
 
+/// Static spell-name lookup fallback for legacy v6–v9 slips persisted without `Slip.spell_name`.
+pub(crate) fn known_spell_name(spell_id: u32) -> Option<&'static str> {
+    match spell_id {
+        // Common CC / targeted controls / dispels / physicals / nukes not always in SpellDef
+        118 | 61305 | 28271 | 161354 | 161353 | 126819 | 277787 | 61721 | 28272 | 277792
+        | 391622 | 460392 | 383121 | 61780 | 161355 | 161372 => Some("Polymorph"),
+        51514 | 210873 | 211004 | 211010 | 211015 | 269352 | 277778 | 277784 | 309328 => {
+            Some("Hex")
+        }
+        1833 => Some("Cheap Shot"),
+        408 => Some("Kidney Shot"),
+        6770 => Some("Sap"),
+        1776 => Some("Gouge"),
+        2094 => Some("Blind"),
+        853 => Some("Hammer of Justice"),
+        20066 => Some("Repentance"),
+        115750 | 105421 => Some("Blinding Light"),
+        210256 => Some("Blessing of Sanctuary"),
+        5782 | 118699 => Some("Fear"),
+        6789 => Some("Mortal Coil"),
+        5484 => Some("Howl of Terror"),
+        33786 => Some("Cyclone"),
+        5211 => Some("Mighty Bash"),
+        22570 | 203123 => Some("Maim"),
+        99 => Some("Incapacitating Roar"),
+        339 => Some("Entangling Roots"),
+        8122 => Some("Psychic Scream"),
+        88625 | 200196 | 200200 => Some("Holy Word: Chastise"),
+        15487 => Some("Silence"),
+        605 => Some("Mind Control"),
+        119381 => Some("Leg Sweep"),
+        115078 => Some("Paralysis"),
+        179057 => Some("Chaos Nova"),
+        217832 | 221527 => Some("Imprison"),
+        213691 => Some("Scatter Shot"),
+        19577 | 474421 | 24394 => Some("Intimidation"),
+        107570 | 132169 => Some("Storm Bolt"),
+        5246 => Some("Intimidating Shout"),
+        46968 | 132168 => Some("Shockwave"),
+        221562 => Some("Asphyxiate"),
+        47476 => Some("Strangulate"),
+        360806 => Some("Sleep Walk"),
+        31661 => Some("Dragon's Breath"),
+        305483 | 305485 => Some("Lightning Lasso"),
+        336126 => Some("Gladiator's Medallion"),
+        // Common dispels
+        4987 => Some("Cleanse"),
+        213644 => Some("Cleanse Toxins"),
+        527 => Some("Purify"),
+        213634 => Some("Purify Disease"),
+        88423 => Some("Nature's Cure"),
+        2782 => Some("Remove Corruption"),
+        77130 => Some("Purify Spirit"),
+        51886 => Some("Cleanse Spirit"),
+        115450 => Some("Detox"),
+        218164 => Some("Detox"),
+        360823 => Some("Naturalize"),
+        365585 => Some("Expunge"),
+        475 => Some("Remove Curse"),
+        // Common hardcasts / nukes / physicals
+        116858 => Some("Chaos Bolt"),
+        199786 | 228600 => Some("Glacial Spike"),
+        11366 => Some("Pyroblast"),
+        19434 => Some("Aimed Shot"),
+        257044 | 257045 => Some("Rapid Fire"),
+        466930 | 468572 => Some("Black Arrow"),
+        212431 | 212680 => Some("Explosive Shot"),
+        280719 | 280720 | 282449 => Some("Secret Technique"),
+        196819 | 328082 => Some("Eviscerate"),
+        12294 => Some("Mortal Strike"),
+        167105 | 208086 => Some("Colossus Smash"),
+        255937 | 403695 | 246807 => Some("Wake of Ashes"),
+        357208 | 357209 => Some("Fire Breath"),
+        473728 | 1213649 | 1214595 => Some("Void Ray"),
+        1247227 => Some("Crimson Tempest"),
+        1257052 | 1257065 => Some("Dark Harvest"),
+        1246167 | 1246168 | 1246169 | 370970 => Some("The Hunt"),
+        360194 => Some("Deathmark"),
+        274837 | 274838 => Some("Feral Frenzy"),
+        316099 | 1259790 => Some("Unstable Affliction"),
+        _ => None,
+    }
+}
+
 /// Canonical human-readable title for each structured Nem slip slug.
 pub fn slip_title(rule: &str) -> Option<&'static str> {
     match rule {
         "ctl.walled" => Some("Control on a walled target"),
         "ctl.wakeup" => Some("Woke a partner's target"),
+        "ctl.blocked" => Some("Control stopped or hit nobody"),
+        "brst.whiff" => Some("Offensive cast hit nobody"),
+        "brst.mitigated" => Some("Burst into major reduction"),
         "brst.sealed" => Some("Big button on a sealed target"),
         "brst.bounce" => Some("Your cast came back"),
         "ctl.stacked" => Some("Control on top of control"),
@@ -51,10 +138,15 @@ pub fn slip_title(rule: &str) -> Option<&'static str> {
         "trk.held" => Some("Held Medallion through fatal CC"),
         "clr.linger" => Some("Partner left in removable control"),
         "clr.slow" => Some("Slow cleanse"),
-        "brst.evade" => Some("Melee hits into avoidance"),
+        "clr.curse" => Some("Partner left in a curse"),
+        "clr.curse_slow" => Some("Slow decurse"),
+        "brst.evade" => Some("Attacks into Evasion"),
+        "brst.parry" => Some("Melee hits into parry"),
         "sav.redline" => Some("Stayed low with a save in hand"),
+        "sav.avoid_cc" => Some("Avoidable CC while ally low"),
         "ctl.empty" => Some("Control found nobody"),
         "clr.haven" => Some("Partner stunned with Sanctuary up"),
+        "clr.haven_slow" => Some("Slow Blessing of Sanctuary"),
         "sav.double" => Some("Two big saves at once"),
         "cd.shelf" => Some("Button left on the shelf"),
         "brst.solo" => Some("Burst without setup or partner"),
@@ -63,19 +155,285 @@ pub fn slip_title(rule: &str) -> Option<&'static str> {
     }
 }
 
-/// Curated physical melee abilities eligible for `brst.evade` (excludes pure magic & bare auto-attacks alone).
+/// Curated physical melee abilities eligible for `brst.evade` and `brst.parry`
+/// (excludes pure magic & bare auto-attacks alone; includes verified 12.1.7 melee IDs).
 const PHYSICAL_MELEE_WHITELIST: &[u32] = &[
     // Warrior
     12294, 163201, 5308, 281000, 167105, 7384, 23881, 85288, 184367, 23922, 107570, 436358,
-    // Rogue
-    196819, 32645, 185438, 280719, 2098, 315341, 1329, 408, 1833, // Paladin
+    // Rogue (incl. 12.1.7 IDs: 328082, 1269209, 53, 282449, 441144)
+    196819, 328082, 32645, 185438, 280719, 282449, 2098, 315341, 1329, 53, 1269209, 441144, 408,
+    1833, // Paladin
     85256, 383328, 184575, 24275, 255937, 35395, // Death Knight
-    49020, 55090, 49998, 49143, 85948, // Monk
-    107428, 113656, 392983, 100784, // Feral Druid
+    49020, 55090, 49998, 49143, 85948, // Monk (incl. 12.1.7 Fists of Fury hit 117418)
+    107428, 113656, 117418, 392983, 100784, // Feral Druid
     22568, 5221, 1822, 22570, // Demon Hunter
     162794, 201427, 188499, 210152, 258860, 370965, // Survival Hunter
     259387, 186270, 259489, 1250646, // Enhancement Shaman
     17364, 115356, 60103,
+];
+
+/// Physical ranged abilities dodged into Evasion (`brst.evade` only, excluded from `brst.parry`).
+const PHYSICAL_RANGED_EVADE_WHITELIST: &[u32] = &[19434, 257045];
+
+/// Curated 24 high-impact offensive nukes/finishers evaluated by `brst.mitigated` and `brst.sealed`.
+const HIGH_IMPACT_NUKES: &[u32] = &[
+    116858, 199786, 11366, 19434, 257044, 466930, 212431, 280719, 196819, 328082, 185438, 32645,
+    12294, 163201, 167105, 383328, 255937, 49020, 22568, 107428, 113656, 117014, 51505, 282449,
+];
+
+/// Targeted Magic projectiles conservatively suppressed during enemy Grounding Totem windows (B3).
+const WHIFF_GROUNDING_MAGIC_PROJECTILES: &[u32] = &[116858, 199786, 375901, 205021, 263165];
+
+const WHIFF_CONTACT_DAMAGE: u8 = 1 << 0;
+const WHIFF_CONTACT_PERIODIC: u8 = 1 << 1;
+const WHIFF_CONTACT_ABSORBED: u8 = 1 << 2;
+const WHIFF_CONTACT_MISSED: u8 = 1 << 3;
+const WHIFF_CONTACT_AURA_APPLIED: u8 = 1 << 4;
+const WHIFF_CONTACT_AURA_REFRESH: u8 = 1 << 5;
+
+#[derive(Clone, Copy)]
+struct WhiffOffensiveDef {
+    cast_id: u32,
+    name: &'static str,
+    contact_ids: &'static [u32],
+    contact_mask: u8,
+    window_ms: u32,
+    allow_nil_dst: bool,
+}
+
+/// Replay-verified 21-row `WHIFF_OFFENSIVES` table (15 targeted + 6 nil-target cones/PB-AoEs;
+/// 0 false flags across 716 pre-ARENA_MATCH_END / 715 <= duration_ms real 12.1.7 casts).
+/// Omitted intentionally (B2): Sundering (197214, Totemic self-buff/summon value), plus
+/// 0-local-cast rows Execution Sentence (343527), Eye Beam (198013), Warbreaker (262161),
+/// and legacy The Hunt (370965).
+const WHIFF_OFFENSIVES: &[WhiffOffensiveDef] = &[
+    // 15 Targeted rows (allow_nil_dst = false)
+    WhiffOffensiveDef {
+        cast_id: 280719,
+        name: "Secret Technique",
+        contact_ids: &[280719, 280720, 282449],
+        contact_mask: WHIFF_CONTACT_DAMAGE | WHIFF_CONTACT_ABSORBED | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 19434,
+        name: "Aimed Shot",
+        contact_ids: &[19434],
+        contact_mask: WHIFF_CONTACT_DAMAGE | WHIFF_CONTACT_ABSORBED | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 466930,
+        name: "Black Arrow",
+        contact_ids: &[466930, 468572],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 257044,
+        name: "Rapid Fire",
+        contact_ids: &[257044, 257045],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 199786,
+        name: "Glacial Spike",
+        contact_ids: &[199786, 228600],
+        contact_mask: WHIFF_CONTACT_DAMAGE | WHIFF_CONTACT_ABSORBED | WHIFF_CONTACT_MISSED,
+        window_ms: 2_000,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 116858,
+        name: "Chaos Bolt",
+        contact_ids: &[116858],
+        contact_mask: WHIFF_CONTACT_DAMAGE | WHIFF_CONTACT_ABSORBED | WHIFF_CONTACT_MISSED,
+        window_ms: 2_200,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 322109,
+        name: "Touch of Death",
+        contact_ids: &[322109],
+        contact_mask: WHIFF_CONTACT_DAMAGE | WHIFF_CONTACT_ABSORBED | WHIFF_CONTACT_MISSED,
+        window_ms: 1_200,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 392983,
+        name: "Strike of the Windlord",
+        contact_ids: &[392983],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_200,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 375901,
+        name: "Mindgames",
+        contact_ids: &[375901],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 274837,
+        name: "Feral Frenzy",
+        contact_ids: &[274837, 274838],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 263165,
+        name: "Void Torrent",
+        contact_ids: &[263165],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 205021,
+        name: "Ray of Frost",
+        contact_ids: &[205021],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 1_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 1246167,
+        name: "The Hunt",
+        contact_ids: &[1246167, 1246168, 1246169, 370970],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 2_000,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 360194,
+        name: "Deathmark",
+        contact_ids: &[360194],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_AURA_REFRESH
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 2_500,
+        allow_nil_dst: false,
+    },
+    WhiffOffensiveDef {
+        cast_id: 212431,
+        name: "Explosive Shot",
+        contact_ids: &[212431, 212680],
+        contact_mask: WHIFF_CONTACT_AURA_APPLIED
+            | WHIFF_CONTACT_AURA_REFRESH
+            | WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED,
+        window_ms: 3_500,
+        allow_nil_dst: false,
+    },
+    // 6 Nil-target cone / PB-AoE rows (allow_nil_dst = true, target = None)
+    WhiffOffensiveDef {
+        cast_id: 255937,
+        name: "Wake of Ashes",
+        contact_ids: &[255937, 403695, 246807],
+        contact_mask: WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED
+            | WHIFF_CONTACT_AURA_APPLIED,
+        window_ms: 1_200,
+        allow_nil_dst: true,
+    },
+    WhiffOffensiveDef {
+        cast_id: 167105,
+        name: "Colossus Smash",
+        contact_ids: &[167105, 208086],
+        contact_mask: WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED
+            | WHIFF_CONTACT_AURA_APPLIED,
+        window_ms: 1_200,
+        allow_nil_dst: true,
+    },
+    WhiffOffensiveDef {
+        cast_id: 357208,
+        name: "Fire Breath",
+        contact_ids: &[357208, 357209],
+        contact_mask: WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED
+            | WHIFF_CONTACT_AURA_APPLIED,
+        window_ms: 1_500,
+        allow_nil_dst: true,
+    },
+    WhiffOffensiveDef {
+        cast_id: 473728,
+        name: "Void Ray",
+        contact_ids: &[473728, 1213649, 1214595],
+        contact_mask: WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED
+            | WHIFF_CONTACT_AURA_APPLIED,
+        window_ms: 1_500,
+        allow_nil_dst: true,
+    },
+    WhiffOffensiveDef {
+        cast_id: 1247227,
+        name: "Crimson Tempest",
+        contact_ids: &[1247227],
+        contact_mask: WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_PERIODIC
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED
+            | WHIFF_CONTACT_AURA_APPLIED,
+        window_ms: 1_200,
+        allow_nil_dst: true,
+    },
+    WhiffOffensiveDef {
+        cast_id: 1257052,
+        name: "Dark Harvest",
+        contact_ids: &[1257052, 1257065],
+        contact_mask: WHIFF_CONTACT_DAMAGE
+            | WHIFF_CONTACT_ABSORBED
+            | WHIFF_CONTACT_MISSED
+            | WHIFF_CONTACT_AURA_APPLIED,
+        window_ms: 1_200,
+        allow_nil_dst: true,
+    },
 ];
 
 /// Curated targeted single-target control casts mapped to expected aura IDs and outcome window (ms).
@@ -137,16 +495,27 @@ const TARGETED_CONTROLS: &[(u32, &[u32], u32)] = &[
     (47476, &[47476], 1_200), // Strangulate
 ];
 
+/// True when `id` is a curated single-target control cast or aura spell ID.
+pub(crate) fn is_targeted_control_id(id: u32) -> bool {
+    id != 0
+        && TARGETED_CONTROLS
+            .iter()
+            .any(|&(cid, aids, _)| cid == id || aids.contains(&id))
+}
+
+const BLOCKED_PROACTIVE_UP_MS: u32 = 500;
+
 /// Curated whitelist of intentional hard-cast spells eligible for `brst.bounce`.
 /// Automatic procs, passive cleaves, DoT ticks, and pet auto-casts are excluded.
 const REFLECT_HARDCASTS: &[u32] = &[
     // Warlock
-    116858, // Chaos Bolt
-    6353,   // Soul Fire
-    5782,   // Fear
-    118699, // Fear (aura/cast variant)
-    48181,  // Haunt
-    316099, // Unstable Affliction
+    116858,  // Chaos Bolt
+    6353,    // Soul Fire
+    5782,    // Fear
+    118699,  // Fear (aura/cast variant)
+    48181,   // Haunt
+    316099,  // Unstable Affliction
+    1259790, // Unstable Affliction (12.1.7)
     // Mage (Polymorph + variants, hard-cast nukes)
     118, 61305, 28271, 161354, 161353, 126819, 277787, 61721, 28272, 277792, 391622, 460392, 383121,
     61780, 161355, 161372, 199786, // Glacial Spike
@@ -207,7 +576,10 @@ pub(crate) fn detect(
 
     // Wave 1 (Tier 1)
     detect_walled(s, ledger, owner_team, &mut slips);
+    detect_blocked_control(s, ledger, owner_team, &mut slips);
     detect_wakeup(s, ledger, owner_team, &mut slips);
+    detect_whiff(s, ledger, owner_team, &mut slips);
+    detect_mitigated(s, ledger, owner_team, &mut slips);
     detect_sealed(s, ledger, owner_team, &mut slips);
     detect_bounce(s, ledger, owner_team, &mut slips);
 
@@ -216,8 +588,10 @@ pub(crate) fn detect(
     detect_calm_trinket(s, ledger, owner_team, &mut slips);
     detect_held_trinket(s, ledger, me, owner_team, &mut slips);
     detect_dispels(s, ledger, me, owner_team, &mut slips);
+    detect_curse_dispels(s, ledger, me, owner_team, &mut slips);
     detect_avoided_melee(s, ledger, owner_team, &mut slips);
     detect_low_hp_save_held(s, ledger, me, owner_team, death_findings, &mut slips);
+    detect_avoid_cc(s, ledger, me, owner_team, &mut slips);
     detect_empty_control(s, ledger, owner_team, &mut slips);
     detect_sanctuary(s, ledger, me, owner_team, &mut slips);
     detect_double_saves(s, ledger, owner_team, &mut slips);
@@ -306,6 +680,7 @@ fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
             impact: MistakeImpact::High,
             confidence: "High".into(),
             spell_id: e.id,
+            spell_name: e.name.clone(),
             target: Some(target),
             fact: format!(
                 "{} did nothing. {target_label} had already taken two {}.",
@@ -322,18 +697,202 @@ fn detect_walled(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
     }
 }
 
-/// R5 (`ctl.wakeup`): owner broke a teammate's breakable non-root control with >= 2 s left,
-/// using a spell cast after the control landed, on a non-focus target that did not die within 3 s.
-fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
-    for b in &ledger.breaks {
-        if b.breaker_owner != s.me
-            || b.cc_caster == s.me
-            || !is_enemy_player(s, b.target, owner_team)
+/// `ctl.blocked` (`cc-002`, Director D1, B3):
+/// 1. Verified targeted CC hitting observed `SPELL_MISSED IMMUNE` against a non-DR protection aura
+///    (`>= 500 ms` proactive `High`/`High`, `< 500 ms` reactive D1 non-blaming `Opportunity`/`Low`).
+/// 2. Magic targeted CC hitting an exact opposing `GroundingTotem` summoned creature GUID (NPC `5925`)
+///    with a uniquely tied same-caster/same-spell `SPELL_MISSED` failure and zero enemy player aura
+///    (`>= 500 ms` proactive `High`/`High`, `< 500 ms` reactive D1 `Opportunity`/`Low`).
+///
+/// All PB-AoE `ctl.blocked` coaching (full immunity, partial immunity, and zero-contact spacing)
+/// is deferred for this delivery; raw AoE events, Replay, Arena State, and cooldowns remain intact.
+fn detect_blocked_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
+    let enemy_team = 1 - owner_team;
+    let mut seen_imm: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
+
+    // Arm 1: Observed SPELL_MISSED IMMUNE for targeted CC against non-DR protection aura.
+    for e in &s.events {
+        if e.kind != EventKind::SpellMissed || e.extra != "IMMUNE" {
+            continue;
+        }
+        if resolve_owner(s, e.src) != s.me
+            || !is_enemy_player(s, e.dst, owner_team)
+            || in_tail(e.at, s.r.duration_ms)
         {
             continue;
         }
-        // Require the original control caster to be a friendly player (teammate).
+        if !is_targeted_control_id(e.id) {
+            continue;
+        }
+        let is_silence = dr_meta(e.id).is_some_and(|m| m.dr == DrCategory::Silence);
+        let Some(prot) = ledger.active_control_immunity(e.dst, e.at, e.school, is_silence) else {
+            continue;
+        };
+        let target = death::who(s, e.dst);
+        let target_label = target.spec.label();
+        let spell_name = if !e.name.is_empty() {
+            e.name.clone()
+        } else {
+            known_spell_name(e.id).unwrap_or("Control").to_string()
+        };
+
+        if !seen_imm.insert((e.at / 250, e.id, e.dst)) {
+            continue;
+        }
+        let up_ms = e.at.saturating_sub(prot.start_ms);
+        if up_ms >= BLOCKED_PROACTIVE_UP_MS {
+            out.push(Slip {
+                rule: "ctl.blocked".into(),
+                at_ms: e.at,
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: e.id,
+                spell_name: spell_name.clone(),
+                target: Some(target),
+                fact: format!(
+                    "{spell_name} hit {} on {target_label} ({} was active for {:.1} s).",
+                    prot.name,
+                    prot.name,
+                    f64::from(up_ms) / 1000.0
+                ),
+                tip: format!(
+                    "{} was active on {target_label} -> hold {spell_name} until {} ends or swap targets.",
+                    prot.name, prot.name
+                ),
+            });
+        } else {
+            out.push(Slip {
+                rule: "ctl.blocked".into(),
+                at_ms: e.at,
+                impact: MistakeImpact::Opportunity,
+                confidence: "Low".into(),
+                spell_id: e.id,
+                spell_name: spell_name.clone(),
+                target: Some(target),
+                fact: format!("{spell_name} on {target_label} was countered by {}.", prot.name),
+                tip: format!(
+                    "{target_label} countered {spell_name} with {} (low confidence) -> bait {} first or track its cooldown.",
+                    prot.name, prot.name
+                ),
+            });
+        }
+    }
+
+    // Arm 2: Grounding Totem tied failure (B3 + Guardrail D2).
+    // Bind each Grounding miss uniquely (1-to-1) to its cast and active exact opposing summon.
+    let mut consumed_grounding_misses: BTreeSet<usize> = BTreeSet::new();
+    for cast in &s.events {
+        if !cast.cast() || resolve_owner(s, cast.src) != s.me || in_tail(cast.at, s.r.duration_ms) {
+            continue;
+        }
+        let Some(&(_, aura_ids, _)) = TARGETED_CONTROLS.iter().find(|(id, _, _)| *id == cast.id)
+        else {
+            continue;
+        };
+        // Magic CC only (physical CCs cannot be grounded).
+        let is_magic = cast.school == 0 || (cast.school & ledger::SCHOOL_MAGIC) != 0;
+        if !is_magic {
+            continue;
+        }
+        // Proof 3: zero SPELL_AURA_APPLIED / REFRESH for this cast's CC on any opposing player.
+        let landed_on_player = s.events.iter().any(|ev| {
+            ev.apply()
+                && resolve_owner(s, ev.src) == s.me
+                && is_enemy_player(s, ev.dst, owner_team)
+                && (ev.id == cast.id || aura_ids.contains(&ev.id))
+                && ev.at >= cast.at.saturating_sub(50)
+                && ev.at <= cast.at.saturating_add(1_500)
+        });
+        if landed_on_player {
+            continue;
+        }
+        // Proofs 1 & 2: exact active opposing summoned NPC 5925 totem + uniquely tied failure miss.
+        let mut matched: Option<(usize, &ledger::GroundingTotem, u32)> = None;
+        for (ev_idx, miss) in s.events.iter().enumerate() {
+            if consumed_grounding_misses.contains(&ev_idx)
+                || miss.kind != EventKind::SpellMissed
+                || miss.src != cast.src
+                || miss.id != cast.id
+                || miss.at < cast.at.saturating_sub(50)
+                || miss.at > cast.at.saturating_add(1_500)
+            {
+                continue;
+            }
+            if let Some(gt) = ledger.grounding_totems.iter().find(|gt| {
+                gt.team == enemy_team
+                    && gt.totem_uid == miss.dst
+                    && miss.at >= gt.summon_ms
+                    && miss.at <= gt.end_ms
+            }) {
+                let dt = miss.at.abs_diff(cast.at);
+                if matched.is_none_or(|(_, _, best_dt)| dt < best_dt) {
+                    matched = Some((ev_idx, gt, dt));
+                }
+            }
+        }
+        let Some((miss_idx, gt, _)) = matched else {
+            continue;
+        };
+        consumed_grounding_misses.insert(miss_idx);
+        let shaman = death::who_opt(s, gt.owner_uid);
+        let shaman_label = shaman
+            .as_ref()
+            .map_or_else(|| "Enemy Shaman".to_string(), |p| p.spec.label());
+        let summon_age = cast.at.saturating_sub(gt.summon_ms);
+        let spell_name = if !cast.name.is_empty() {
+            cast.name.clone()
+        } else {
+            known_spell_name(cast.id).unwrap_or("Control").to_string()
+        };
+        if summon_age >= BLOCKED_PROACTIVE_UP_MS {
+            out.push(Slip {
+                rule: "ctl.blocked".into(),
+                at_ms: cast.at,
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: cast.id,
+                spell_name: spell_name.clone(),
+                target: shaman,
+                fact: format!(
+                    "{spell_name} was grounded by {shaman_label}'s Grounding Totem (active {:.1} s; intended target not logged).",
+                    f64::from(summon_age) / 1000.0
+                ),
+                tip: format!(
+                    "Grounding Totem was active on {shaman_label} -> hold {spell_name} until Grounding Totem ends or swap targets."
+                ),
+            });
+        } else {
+            out.push(Slip {
+                rule: "ctl.blocked".into(),
+                at_ms: cast.at,
+                impact: MistakeImpact::Opportunity,
+                confidence: "Low".into(),
+                spell_id: cast.id,
+                spell_name: spell_name.clone(),
+                target: shaman,
+                fact: format!(
+                    "{spell_name} on {shaman_label} was countered by Grounding Totem (intended target not logged)."
+                ),
+                tip: format!(
+                    "{shaman_label} countered {spell_name} with Grounding Totem (low confidence) -> bait Grounding Totem first or track its cooldown."
+                ),
+            });
+        }
+    }
+}
+
+/// R5 (`ctl.wakeup`): owner broke a friendly (teammate or self) breakable non-root control with >= 2 s left,
+/// on a non-focus target that did not die within 3 s.
+/// - Direct active cast/swing >= 250 ms after CC start -> `High`/`High` (live-verified).
+/// - Active cleave/splash `SPELL_AURA_BROKEN_SPELL` (non-DoT, owner cast in `[cc_start + 250, at]`)
+///   -> `Opportunity`/`Low` (synthetic-only sub-branch).
+fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
+    for b in &ledger.breaks {
+        if b.breaker_owner != s.me || !is_enemy_player(s, b.target, owner_team) {
+            continue;
+        }
+        // Allow both teammate breaks and owner self-breaks (friendly CC caster).
         if s.players
             .get(&b.cc_caster)
             .is_none_or(|p| p.team != owner_team)
@@ -364,7 +923,7 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         if killed_soon {
             continue;
         }
-        // Suppress periodic damage ticks (DoTs) or casts/auras started before the control landed.
+        // Suppress periodic damage ticks (DoTs) or pre-existing DoTs applied before the control landed.
         let is_periodic_tick = s.events.iter().any(|e| {
             e.kind == EventKind::SpellPeriodicDamage
                 && resolve_owner(s, e.src) == s.me
@@ -375,10 +934,22 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         if is_periodic_tick {
             continue;
         }
+        let pre_cc_dot = b.breaker_spell_id != 0
+            && s.events.iter().any(|e| {
+                e.apply()
+                    && resolve_owner(s, e.src) == s.me
+                    && e.dst == b.target
+                    && e.id == b.breaker_spell_id
+                    && e.at < b.cc_start_ms
+            });
+        if pre_cc_dot {
+            continue;
+        }
         // Require the breaking spell itself (or melee swing) to have been actively cast/swung
-        // after the reaction grace window, excluding earlier casts, in-flight hits, and passive procs.
+        // after the reaction grace window for the Direct branch, or an active owner cast inside
+        // `[cc_start + 250 ms, at_ms]` for the Cleave/Splash branch.
         let actionable_after = b.cc_start_ms.saturating_add(BREAK_REACTION_GRACE_MS);
-        let cast_after = if b.breaker_spell_id == 0 {
+        let direct_cast_after = if b.breaker_spell_id == 0 {
             s.events.iter().any(|e| {
                 e.kind == EventKind::SwingDamage
                     && resolve_owner(s, e.src) == s.me
@@ -396,7 +967,15 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
                     && e.at <= b.at_ms
             })
         };
-        if !cast_after {
+        let active_cleave_break = !direct_cast_after
+            && b.breaker_spell_id != 0
+            && s.events.iter().any(|e| {
+                e.cast()
+                    && resolve_owner(s, e.src) == s.me
+                    && e.at >= actionable_after
+                    && e.at <= b.at_ms
+            });
+        if !direct_cast_after && !active_cleave_break {
             continue;
         }
         // Suppress if the target was already the team's main damage focus in the prior 3 s.
@@ -433,30 +1012,433 @@ fn detect_wakeup(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         } else {
             b.breaker_spell_name.as_str()
         };
+        let owner_phrase = if b.cc_caster == s.me {
+            "your"
+        } else {
+            "teammate's"
+        };
+        if direct_cast_after {
+            out.push(Slip {
+                rule: "ctl.wakeup".into(),
+                at_ms: b.at_ms,
+                impact: MistakeImpact::High,
+                confidence: "High".into(),
+                spell_id: b.breaker_spell_id,
+                spell_name: if b.breaker_spell_name.is_empty() {
+                    "Melee".into()
+                } else {
+                    b.breaker_spell_name.clone()
+                },
+                target: Some(target),
+                fact: format!(
+                    "Your {breaker} ended {} on {target_label} with {:.1} s left.",
+                    b.cc_spell_name,
+                    f64::from(remaining_ms) / 1000.0
+                ),
+                tip: format!(
+                    "Direct hit broke {owner_phrase} {} on {target_label} -> swap off controlled targets until {} ends.",
+                    b.cc_spell_name, b.cc_spell_name
+                ),
+            });
+        } else {
+            out.push(Slip {
+                rule: "ctl.wakeup".into(),
+                at_ms: b.at_ms,
+                impact: MistakeImpact::Opportunity,
+                confidence: "Low".into(),
+                spell_id: b.breaker_spell_id,
+                spell_name: b.breaker_spell_name.clone(),
+                target: Some(target),
+                fact: format!(
+                    "Your splash/cleave hit ({breaker}) ended {} on {target_label} with {:.1} s left.",
+                    b.cc_spell_name,
+                    f64::from(remaining_ms) / 1000.0
+                ),
+                tip: format!(
+                    "Splash/cleave hit ({breaker}) broke {owner_phrase} {} on {target_label} -> reposition or hold AoE spells until {} ends.",
+                    b.cc_spell_name, b.cc_spell_name
+                ),
+            });
+        }
+    }
+}
+
+/// `brst.whiff` (`offensive-001`, B2, B3): curated 21-row offensive whiff detector with
+/// fail-closed overlapping same-key suppression, hostile-only contact across all 21 rows,
+/// non-overlapping 1-to-1 matching + prior-active-DoT periodic guard, and conservative
+/// consumption of `Ledger.grounding_totems` for targeted Magic projectiles.
+fn detect_whiff(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
+    let enemy_team = 1 - owner_team;
+
+    struct WhiffCast<'a> {
+        ev: &'a parse::Event,
+        def: &'static WhiffOffensiveDef,
+        key: (UnitId, u32, UnitId),
+        suppressed_overlap: bool,
+    }
+
+    // Collect eligible owner casts (direct owner `src == s.me`, never pet casts).
+    let mut casts: Vec<WhiffCast<'_>> = Vec::new();
+    for e in &s.events {
+        if !e.cast() || e.src != s.me {
+            continue;
+        }
+        let Some(def) = WHIFF_OFFENSIVES.iter().find(|d| d.cast_id == e.id) else {
+            continue;
+        };
+        if !def.allow_nil_dst && !is_enemy_player(s, e.dst, owner_team) {
+            continue;
+        }
+        let key_dst = if def.allow_nil_dst {
+            parse::NO_UNIT
+        } else {
+            e.dst
+        };
+        casts.push(WhiffCast {
+            ev: e,
+            def,
+            key: (e.src, e.id, key_dst),
+            suppressed_overlap: false,
+        });
+    }
+    if casts.is_empty() {
+        return;
+    }
+
+    // B2: Fail-closed suppression for EVERY cast in an overlapping same-key cluster
+    // (`cast_b.at.saturating_sub(50) <= cast_a.at.saturating_add(window_ms)`).
+    let mut by_key: BTreeMap<(UnitId, u32, UnitId), Vec<usize>> = BTreeMap::new();
+    for (idx, c) in casts.iter().enumerate() {
+        by_key.entry(c.key).or_default().push(idx);
+    }
+    for indices in by_key.values() {
+        for pair in indices.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            let a_end = casts[a].ev.at.saturating_add(casts[a].def.window_ms);
+            let b_start = casts[b].ev.at.saturating_sub(50);
+            if b_start <= a_end {
+                casts[a].suppressed_overlap = true;
+                casts[b].suppressed_overlap = true;
+            }
+        }
+    }
+
+    // Helper: check whether owner already had an open hostile aura `(dst, spell_id)` strictly
+    // before `before_ms` so bare `SPELL_PERIODIC_DAMAGE` ticks from an older DoT cannot mask a whiff.
+    let prior_aura_active = |dst: UnitId, spell_id: u32, before_ms: u32| -> bool {
+        let mut active = false;
+        for ev in &s.events {
+            if ev.at >= before_ms {
+                break;
+            }
+            if resolve_owner(s, ev.src) == s.me && ev.dst == dst && ev.id == spell_id {
+                if ev.apply() {
+                    active = true;
+                } else if ev.kind == EventKind::SpellAuraRemoved {
+                    active = false;
+                }
+            }
+        }
+        active
+    };
+
+    let contact_bit = |kind: EventKind| -> u8 {
+        match kind {
+            EventKind::SpellDamage | EventKind::RangeDamage => WHIFF_CONTACT_DAMAGE,
+            EventKind::SpellPeriodicDamage => WHIFF_CONTACT_PERIODIC,
+            EventKind::SpellAbsorbed => WHIFF_CONTACT_ABSORBED,
+            EventKind::SpellMissed | EventKind::RangeMissed | EventKind::SpellPeriodicMissed => {
+                WHIFF_CONTACT_MISSED
+            }
+            EventKind::SpellAuraApplied => WHIFF_CONTACT_AURA_APPLIED,
+            EventKind::SpellAuraRefresh => WHIFF_CONTACT_AURA_REFRESH,
+            _ => 0,
+        }
+    };
+
+    let mut consumed_contacts: BTreeSet<usize> = BTreeSet::new();
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
+
+    for c in &casts {
+        if c.suppressed_overlap {
+            continue;
+        }
+        let e = c.ev;
+        let def = c.def;
+        let end_win = e.at.saturating_add(def.window_ms);
+        // Tail guard: full contact window must finish before round end.
+        if end_win >= s.r.duration_ms {
+            continue;
+        }
+        let pre_start = e.at.saturating_sub(50);
+        let guard_start = e.at.saturating_sub(250);
+        let avoid_end = e.at.saturating_add(500);
+
+        // Suppress if matching SPELL_CAST_FAILED occurred just prior.
+        if ledger.has_failed_cast_matching(|id| id == e.id, guard_start, e.at) {
+            continue;
+        }
+
+        if def.allow_nil_dst {
+            // Suppress if any enemy died or used an avoid/phase cast in the window.
+            let any_enemy_died = s.players.iter().any(|(&uid, p)| {
+                p.team == enemy_team
+                    && ledger
+                        .player_deaths
+                        .get(&uid)
+                        .is_some_and(|&d| d >= e.at && d <= end_win)
+            });
+            let any_enemy_avoid = s.players.iter().any(|(&uid, p)| {
+                p.team == enemy_team && ledger.has_avoid_cast(uid, guard_start, avoid_end)
+            });
+            if any_enemy_died || any_enemy_avoid {
+                continue;
+            }
+        } else {
+            // Targeted row suppressions: target death, avoid/phase cast, immunity/reflect, Grounding Totem.
+            if ledger
+                .player_deaths
+                .get(&e.dst)
+                .is_some_and(|&d| d >= e.at && d <= end_win)
+                || ledger.has_avoid_cast(e.dst, guard_start, avoid_end)
+                || ledger
+                    .active_damage_immunity(e.dst, e.at, e.school)
+                    .is_some()
+                || ledger
+                    .active_damage_immunity(e.dst, end_win, e.school)
+                    .is_some()
+                || ledger.active_or_recent_reflect(e.dst, e.at).is_some()
+            {
+                continue;
+            }
+            if WHIFF_GROUNDING_MAGIC_PROJECTILES.contains(&e.id)
+                && ledger.grounding_totems.iter().any(|gt| {
+                    gt.team == enemy_team && gt.summon_ms <= end_win && gt.end_ms >= guard_start
+                })
+            {
+                continue;
+            }
+        }
+
+        // B2: Non-overlapping 1-to-1 hostile-only contact matching inside [ts - 50, ts + window_ms].
+        let mut matched_idx: Option<usize> = None;
+        for (ev_idx, ev) in s.events.iter().enumerate() {
+            if ev.at < pre_start {
+                continue;
+            }
+            if ev.at > end_win {
+                break;
+            }
+            if consumed_contacts.contains(&ev_idx) {
+                continue;
+            }
+            let bit = contact_bit(ev.kind);
+            if bit == 0 || (def.contact_mask & bit) == 0 {
+                continue;
+            }
+            if !def.contact_ids.contains(&ev.id) || resolve_owner(s, ev.src) != s.me {
+                continue;
+            }
+            // Hostile-only contact across ALL 21 rows (never self, never ally).
+            if !is_enemy_player(s, ev.dst, owner_team) {
+                continue;
+            }
+            if !def.allow_nil_dst && ev.dst != e.dst {
+                continue;
+            }
+            // Prior-DoT periodic guard: ignore bare SPELL_PERIODIC_DAMAGE ticks from a hostile DoT
+            // that was already active before `ts - 50 ms`.
+            if ev.kind == EventKind::SpellPeriodicDamage
+                && prior_aura_active(ev.dst, ev.id, pre_start)
+            {
+                continue;
+            }
+            matched_idx = Some(ev_idx);
+            break;
+        }
+        if let Some(ev_idx) = matched_idx {
+            consumed_contacts.insert(ev_idx);
+            continue;
+        }
+
+        let key_dst = if def.allow_nil_dst {
+            parse::NO_UNIT
+        } else {
+            e.dst
+        };
+        if !seen.insert((e.at / 250, e.id, key_dst)) {
+            continue;
+        }
+        let spell_name = if !e.name.is_empty() {
+            e.name.clone()
+        } else {
+            def.name.to_string()
+        };
+        let (target, fact) = if def.allow_nil_dst {
+            (
+                None,
+                format!("{spell_name} logged no hit, absorb, or miss on any enemy."),
+            )
+        } else {
+            let t = death::who(s, e.dst);
+            let tl = t.spec.label();
+            (
+                Some(t),
+                format!("{spell_name} on {tl} logged no hit, absorb, or miss inside its window."),
+            )
+        };
         out.push(Slip {
-            rule: "ctl.wakeup".into(),
-            at_ms: b.at_ms,
-            impact: MistakeImpact::High,
-            confidence: "High".into(),
-            spell_id: b.breaker_spell_id,
-            target: Some(target),
-            fact: format!(
-                "Your {breaker} ended {} on {target_label} with {:.1} s left.",
-                b.cc_spell_name,
-                f64::from(remaining_ms) / 1000.0
-            ),
+            rule: "brst.whiff".into(),
+            at_ms: e.at,
+            impact: MistakeImpact::Opportunity,
+            confidence: "Medium".into(),
+            spell_id: e.id,
+            spell_name: spell_name.clone(),
+            target,
+            fact,
             tip: format!(
-                "Direct hit broke teammate's {} on {target_label} -> swap off controlled targets until {} ends.",
-                b.cc_spell_name, b.cc_spell_name
+                "{spell_name} logged no contact inside its window -> confirm range, facing, and active escapes before committing {spell_name}."
             ),
         });
     }
 }
 
-/// R9 (`brst.sealed`): owner cast a targeted offensive cooldown (>= 30 s) into a target
-/// protected by a school-matching damage immunity that had been up for >= 750 ms.
+/// Canonical parent cast ID for offensive burst deduplication so multi-hit / child-spell
+/// events from a single cast (e.g. Secret Technique `280719`/`280720`/`282449`, Rapid Fire
+/// `257044`/`257045`, Eviscerate `196819`/`328082`) never produce duplicate cards (F6).
+fn canonical_burst_spell_id(spell_id: u32) -> u32 {
+    match spell_id {
+        280719 | 280720 | 282449 => 280719,
+        257044 | 257045 => 257044,
+        199786 | 228600 => 199786,
+        466930 | 468572 => 466930,
+        212431 | 212680 => 212431,
+        196819 | 328082 => 196819,
+        1246167 | 1246168 | 1246169 | 370970 => 1246167,
+        274837 | 274838 => 274837,
+        316099 | 1259790 => 316099,
+        other => classes::find_spell_by_cast(other).map_or(other, |sp| sp.id),
+    }
+}
+
+/// Sliding same-cast deduplication (`<= 400 ms` or identical recorded `SPELL_CAST_START`)
+/// ensuring one cast never emits duplicate cards across 250 ms boundaries or child hits (F6).
+fn is_same_cast_dup(
+    seen: &mut BTreeMap<(u32, UnitId), (u32, u32)>,
+    canonical_id: u32,
+    dst: UnitId,
+    at_ms: u32,
+    cast_at: u32,
+) -> bool {
+    const SAME_CAST_DEDUP_MS: u32 = 400;
+    if let Some(&(prev_at, prev_cast_at)) = seen.get(&(canonical_id, dst))
+        && (at_ms.saturating_sub(prev_at) <= SAME_CAST_DEDUP_MS
+            || (cast_at < at_ms && cast_at == prev_cast_at))
+    {
+        return true;
+    }
+    seen.insert((canonical_id, dst), (at_ms, cast_at));
+    false
+}
+
+/// `brst.mitigated` (`offensive-002`): high-impact offensive cast started >= 750 ms into a
+/// Major Damage Reduction aura (>= 40% reduction) with fresh-HP (< 20% within 2 s) execute
+/// suppression, kill-in-3s suppression, and lone-survivor suppression.
+fn detect_mitigated(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
+    let enemy_team = 1 - owner_team;
+    let mut seen: BTreeMap<(u32, UnitId), (u32, u32)> = BTreeMap::new();
+    for e in &s.events {
+        if !e.cast() || resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
+            continue;
+        }
+        if in_tail(e.at, s.r.duration_ms) {
+            continue;
+        }
+        let is_high_nuke = HIGH_IMPACT_NUKES.contains(&e.id);
+        let is_major_offense = classes::find_spell_by_cast(e.id).is_some_and(|sp| {
+            sp.category == SpellCategory::Offense
+                && sp.cd_ms >= OFFENSE_MIN_CD_MS
+                && !sp.situational
+        });
+        if !is_high_nuke && !is_major_offense {
+            continue;
+        }
+        let cast_at = ledger.cast_start_for(e.src, e.id, e.at);
+        let Some(dr) = ledger.active_major_dr(e.dst, cast_at) else {
+            continue;
+        };
+        let up_ms = cast_at.saturating_sub(dr.start_ms);
+        if up_ms < IMMUNITY_MIN_UP_MS {
+            continue;
+        }
+        // Suppress if target died within 3 s (securing kill).
+        let killed_soon = s.events.iter().any(|ev| {
+            ev.player_death
+                && ev.dst == e.dst
+                && ev.at >= e.at
+                && ev.at.saturating_sub(e.at) <= BREAK_KILL_GRACE_MS
+        });
+        if killed_soon {
+            continue;
+        }
+        // Suppress in 1v1 / lone-survivor state (<= 1 living enemy).
+        let living_enemies = s
+            .players
+            .iter()
+            .filter(|&(&uid, p)| p.team == enemy_team && ledger.alive_at(uid, e.at))
+            .count();
+        if living_enemies <= 1 {
+            continue;
+        }
+        // Freshness guard: suppress execute-range finishes ONLY when fresh HP (<= 2 s) is < 20%.
+        let execute_range = ledger
+            .health_at(e.dst, e.at, HEALTH_FRESH_MS)
+            .is_some_and(|(_, cur, max)| max > 0 && u64::from(cur) * 100 < u64::from(max) * 20);
+        if execute_range {
+            continue;
+        }
+        let canonical_id = canonical_burst_spell_id(e.id);
+        if is_same_cast_dup(&mut seen, canonical_id, e.dst, e.at, cast_at) {
+            continue;
+        }
+        let target = death::who(s, e.dst);
+        let target_label = target.spec.label();
+        let spell_name = if !e.name.is_empty() {
+            e.name.clone()
+        } else {
+            classes::find_spell_by_cast(e.id)
+                .map(|sp| sp.name.to_string())
+                .or_else(|| known_spell_name(e.id).map(str::to_string))
+                .unwrap_or_else(|| "Offensive cast".into())
+        };
+        out.push(Slip {
+            rule: "brst.mitigated".into(),
+            at_ms: e.at,
+            impact: MistakeImpact::High,
+            confidence: "Medium".into(),
+            spell_id: e.id,
+            spell_name: spell_name.clone(),
+            target: Some(target),
+            fact: format!(
+                "{spell_name} hit {} on {target_label} ({} was active for {:.1} s).",
+                dr.name,
+                dr.name,
+                f64::from(up_ms) / 1000.0
+            ),
+            tip: format!(
+                "{} was already active on {target_label} -> hold {spell_name} until {} ends or swap pressure.",
+                dr.name, dr.name
+            ),
+        });
+    }
+}
+
+/// R9 (`brst.sealed`): owner cast a targeted offensive cooldown (>= 30 s) or high-impact nuke
+/// into a target protected by a school-matching damage immunity that had been up for >= 750 ms
+/// at cast start.
 fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
+    let mut seen: BTreeMap<(u32, UnitId), (u32, u32)> = BTreeMap::new();
     for e in &s.events {
         if !e.cast() || resolve_owner(s, e.src) != s.me {
             continue;
@@ -464,20 +1446,28 @@ fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         if !is_enemy_player(s, e.dst, owner_team) {
             continue;
         }
-        let Some(spell) = classes::find_spell_by_cast(e.id) else {
-            continue;
-        };
-        if spell.category != SpellCategory::Offense || spell.cd_ms < OFFENSE_MIN_CD_MS {
+        let spell_opt = classes::find_spell_by_cast(e.id)
+            .filter(|sp| sp.category == SpellCategory::Offense && sp.cd_ms >= OFFENSE_MIN_CD_MS);
+        let is_high_nuke = HIGH_IMPACT_NUKES.contains(&e.id);
+        if spell_opt.is_none() && !is_high_nuke {
             continue;
         }
         let Some(imm) = ledger.active_damage_immunity(e.dst, e.at, e.school) else {
             continue;
         };
-        let up_ms = e.at.saturating_sub(imm.start_ms);
-        if up_ms < IMMUNITY_MIN_UP_MS {
+        let cast_at = ledger.cast_start_for(e.src, e.id, e.at);
+        if cast_at < imm.start_ms.saturating_add(IMMUNITY_MIN_UP_MS) {
             continue;
         }
-        if !seen.insert((e.at / 250, spell.id, e.dst)) {
+        let up_ms = cast_at.saturating_sub(imm.start_ms);
+        let spell_id = spell_opt.map_or(e.id, |sp| sp.id);
+        let spell_name = spell_opt
+            .map(|sp| sp.name.to_string())
+            .or_else(|| (!e.name.is_empty()).then(|| e.name.clone()))
+            .or_else(|| known_spell_name(e.id).map(str::to_string))
+            .unwrap_or_else(|| "Attack".into());
+        let canonical_id = canonical_burst_spell_id(spell_id);
+        if is_same_cast_dup(&mut seen, canonical_id, e.dst, e.at, cast_at) {
             continue;
         }
         let target = death::who(s, e.dst);
@@ -487,27 +1477,27 @@ fn detect_sealed(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
             at_ms: e.at,
             impact: MistakeImpact::High,
             confidence: "High".into(),
-            spell_id: spell.id,
+            spell_id,
+            spell_name: spell_name.clone(),
             target: Some(target),
             fact: format!(
-                "{} hit {} on {target_label}. The target had been in {} for {:.1} s.",
-                spell.name,
+                "{spell_name} hit {} on {target_label}. The target had been in {} for {:.1} s.",
                 imm.name,
                 imm.name,
                 f64::from(up_ms) / 1000.0
             ),
             tip: format!(
-                "{} was already active on {target_label} -> hold {} until {} ends or swap targets.",
-                imm.name, spell.name, imm.name
+                "{} was already active on {target_label} -> hold {spell_name} until {} ends or swap targets.",
+                imm.name, imm.name
             ),
         });
     }
 }
 
 /// R10 (`brst.bounce`): owner's whitelisted hard-cast spell was reflected by a reflection aura
-/// that had already been active for >= 500 ms.
+/// that had already been active for >= 500 ms at cast start.
 fn detect_bounce(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
+    let mut seen: BTreeMap<(u32, UnitId), (u32, u32)> = BTreeMap::new();
     for e in &s.events {
         if !matches!(e.kind, EventKind::SpellMissed | EventKind::RangeMissed)
             || e.extra != "REFLECT"
@@ -523,11 +1513,13 @@ fn detect_bounce(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
         let Some(refl) = ledger.active_or_recent_reflect(e.dst, e.at) else {
             continue;
         };
-        let up_ms = e.at.saturating_sub(refl.start_ms);
-        if up_ms < REFLECT_MIN_UP_MS {
+        let cast_at = ledger.cast_start_for(e.src, e.id, e.at);
+        if cast_at < refl.start_ms.saturating_add(REFLECT_MIN_UP_MS) {
             continue;
         }
-        if !seen.insert((e.at / 250, e.id, e.dst)) {
+        let up_ms = cast_at.saturating_sub(refl.start_ms);
+        let canonical_id = canonical_burst_spell_id(e.id);
+        if is_same_cast_dup(&mut seen, canonical_id, e.dst, e.at, cast_at) {
             continue;
         }
         let target = death::who(s, e.dst);
@@ -538,6 +1530,7 @@ fn detect_bounce(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Sl
             impact: MistakeImpact::High,
             confidence: "High".into(),
             spell_id: e.id,
+            spell_name: e.name.clone(),
             target: Some(target),
             fact: format!(
                 "{} was up {:.1} s before {} landed on {target_label}.",
@@ -598,14 +1591,14 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
 
         let remaining_ms = if let Some(natural_end) = actual_natural_end {
             let rem = natural_end.saturating_sub(ov.at_ms);
-            if rem < 1_500 {
+            if rem <= 1_500 {
                 continue;
             }
             rem
         } else {
             // Unconfirmed prior aura: suppress variable combo-point stuns (Kidney Shot 408,
             // Maim aura 203123) once >= 2,000 ms have elapsed, and apply an 0.80 CC-reduction
-            // safety margin before testing remaining >= 1,500 ms.
+            // safety margin before testing remaining > 1,500 ms.
             if matches!(ov.existing_spell_id, 408 | 203123)
                 && ov.at_ms.saturating_sub(ov.existing_start_ms) >= 2_000
             {
@@ -620,7 +1613,7 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
             let effective_max = (max_ms / dr_div) * 4 / 5;
             let effective_end = ov.existing_start_ms.saturating_add(effective_max);
             let rem = effective_end.saturating_sub(ov.at_ms);
-            if rem < 1_500 {
+            if rem <= 1_500 {
                 continue;
             }
             rem
@@ -642,6 +1635,7 @@ fn detect_stacked(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<S
             impact,
             confidence: "High".into(),
             spell_id: ov.new_spell_id,
+            spell_name: ov.new_spell_name.clone(),
             target: Some(target),
             fact: format!(
                 "{} overlapped {} on {target_label} with {:.1} s left.",
@@ -734,8 +1728,15 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
             continue;
         }
 
-        // Suppress if enemy major burst is active or own team is bursting (offensive trinket).
-        if ledger.team_burst_active(enemy_team, e.at, OFFENSE_MIN_CD_MS) {
+        // Suppress if enemy major burst is active or starts within +1.5 s, or own team is bursting.
+        let enemy_burst = ledger.team_burst_active(enemy_team, e.at, OFFENSE_MIN_CD_MS)
+            || ledger.offense_windows.iter().any(|w| {
+                w.team == enemy_team
+                    && w.cd_ms >= OFFENSE_MIN_CD_MS
+                    && w.start_ms >= e.at
+                    && w.start_ms <= e.at.saturating_add(1_500)
+            });
+        if enemy_burst {
             continue;
         }
         let own_burst = ledger.team_burst_active(owner_team, e.at, OFFENSE_MIN_CD_MS)
@@ -765,6 +1766,7 @@ fn detect_calm_trinket(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
             impact: MistakeImpact::High,
             confidence: "Medium".into(),
             spell_id: 336126,
+            spell_name: "Gladiator's Medallion".into(),
             target: None,
             fact: format!(
                 "Medallion cleared {} while the team was healthy (lowest ally {min_hp_pct}% HP, no enemy burst active, and nobody dropped below 50% in the next 4 s).",
@@ -1050,6 +2052,7 @@ fn detect_held_trinket(
                 impact: MistakeImpact::Critical,
                 confidence: confidence.into(),
                 spell_id: 336126,
+                spell_name: "Gladiator's Medallion".into(),
                 target: None,
                 fact: format!(
                     "You died in {cc_label} with Gladiator's Medallion and {saves_label} ready."
@@ -1210,6 +2213,7 @@ fn detect_held_trinket(
                 impact: MistakeImpact::Critical,
                 confidence: confidence.into(),
                 spell_id: 336126,
+                spell_name: "Gladiator's Medallion".into(),
                 target: Some(victim_p),
                 fact: format!(
                     "Ally {victim_label} died while you sat {cc_secs:.1} s of CC ({cc_label}) with Gladiator's Medallion and {saves_label} ready."
@@ -1292,7 +2296,7 @@ fn detect_dispels(
         };
         if !meta.seen_1217
             || matches!(meta.dr, DrCategory::Root | DrCategory::Disarm)
-            || meta.dispel == DispelType::None
+            || !matches!(meta.dispel, DispelType::Magic | DispelType::Poison)
         {
             continue;
         }
@@ -1367,6 +2371,7 @@ fn detect_dispels(
                 impact,
                 confidence: "Medium".into(),
                 spell_id: disp.dispel_spell_id,
+                spell_name: disp.dispel_spell_name.clone(),
                 target: Some(target),
                 fact: format!(
                     "{} cleared {} on {target_label} after {:.1} s while you were free.",
@@ -1427,6 +2432,7 @@ fn detect_dispels(
                 impact: linger_impact,
                 confidence: linger_conf.into(),
                 spell_id: spell.id,
+                spell_name: spell.name.into(),
                 target: Some(target),
                 fact: format!(
                     "{target_label} sat in {} for {:.1} s while you were free with {} ready.",
@@ -1443,34 +2449,322 @@ fn detect_dispels(
     }
 }
 
-/// R11 (`brst.evade`): two or more whitelisted physical melee abilities avoided (`DODGE` or `PARRY`)
-/// into Evasion or Die by the Sword after the avoidance aura had been active for >= 750 ms.
-fn detect_avoided_melee(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
-    // Group avoided whitelisted physical hits by (target, avoidance window start_ms).
-    let mut hits: BTreeMap<(UnitId, u32), (u32, u32, usize, &str)> = BTreeMap::new();
-    for e in &s.events {
-        if !matches!(e.kind, EventKind::SpellMissed | EventKind::RangeMissed) {
-            continue;
-        }
-        if !matches!(e.extra.as_str(), "DODGE" | "PARRY") {
-            continue;
-        }
-        if resolve_owner(s, e.src) != s.me || !is_enemy_player(s, e.dst, owner_team) {
-            continue;
-        }
-        if !PHYSICAL_MELEE_WHITELIST.contains(&e.id) || in_tail(e.at, s.r.duration_ms) {
-            continue;
-        }
-        let Some(av) = ledger.active_avoidance(e.dst, e.at) else {
+fn is_caster_or_healer_spec(spec_id: u32) -> bool {
+    classes::spec_def(spec_id).is_some_and(|sd| {
+        matches!(sd.role, classes::SpecRole::Healer)
+            || (sd.role == classes::SpecRole::RangedDps && sd.class != classes::ClassId::Hunter)
+    })
+}
+
+fn is_physical_spec(spec_id: u32) -> bool {
+    classes::spec_def(spec_id).is_some_and(|sd| {
+        matches!(
+            sd.role,
+            classes::SpecRole::MeleeDps | classes::SpecRole::Tank
+        ) || sd.class == classes::ClassId::Hunter
+    })
+}
+
+fn curse_relevant_for_spec(spell_id: u32, is_hex: bool, spec_id: u32) -> bool {
+    if is_hex {
+        return true;
+    }
+    match spell_id {
+        1714 => is_caster_or_healer_spec(spec_id), // Curse of Tongues: casters/healers only
+        702 => is_physical_spec(spec_id),          // Curse of Weakness: physical specs only
+        334275 => true,                            // Curse of Exhaustion: all specs
+        _ => false,
+    }
+}
+
+/// R8 split (`clr.curse`, `clr.curse_slow`): skipped or slow decurse of `Hex` or role-relevant
+/// non-CC curses (`1714`, `702`, `334275`) on a teammate. Curse-only dispels (`475`, `2782`,
+/// `51886`) are never blocked by Unstable Affliction / Vampiric Touch.
+fn detect_curse_dispels(
+    s: &Segment,
+    ledger: &Ledger,
+    me: &parse::Player,
+    owner_team: u32,
+    out: &mut Vec<Slip>,
+) {
+    struct OwnerDecurse {
+        spell: &'static classes::SpellDef,
+        ddef: ledger::DispelSpellDef,
+        cast_times: Vec<u32>,
+        busy: Vec<(u32, u32)>,
+    }
+    let same_build = is_verified_build(&s.r.replay.build);
+    let mut owner_dispels: Vec<OwnerDecurse> = Vec::new();
+    for spell in classes::spells_for_spec(me.spec) {
+        let Some(ddef) = find_dispel_spell(spell.id) else {
             continue;
         };
-        if e.at.saturating_sub(av.start_ms) < IMMUNITY_MIN_UP_MS {
+        if !ddef.proactive || !ddef.removes_curse {
             continue;
         }
-        let entry = hits
-            .entry((e.dst, av.start_ms))
-            .or_insert((e.at, e.id, 0, av.name.as_str()));
-        entry.2 += 1;
+        let times: Vec<u32> = s
+            .events
+            .iter()
+            .filter(|e| e.cast() && e.src == s.me && spell.matches_cast(e.id))
+            .map(|e| e.at)
+            .collect();
+        if !classes::spell_eligible(spell, me, same_build, times.len()) {
+            continue;
+        }
+        let (cd_ms, charges) = classes::resolve_cooldown(spell, me, same_build);
+        let busy = cooldown_busy_windows(&times, cd_ms, charges);
+        owner_dispels.push(OwnerDecurse {
+            spell,
+            ddef,
+            cast_times: times,
+            busy,
+        });
+    }
+    if owner_dispels.is_empty() {
+        return;
+    }
+    // Prefer a curse-only dispel if multiple exist so UA/VT never unnecessarily suppresses.
+    owner_dispels.sort_by_key(|od| od.ddef.removes_magic);
+
+    let is_healer = classes::is_healer_spec(me.spec);
+    let hex_impact = if is_healer {
+        MistakeImpact::High
+    } else {
+        MistakeImpact::Opportunity
+    };
+    let mut seen: BTreeSet<(u32, u32, UnitId)> = BTreeSet::new();
+
+    for ci in &ledger.curse_intervals {
+        if ci.target == s.me || in_tail(ci.start_ms, s.r.duration_ms) {
+            continue;
+        }
+        let Some(target_player) = s.players.get(&ci.target) else {
+            continue;
+        };
+        if target_player.team != owner_team {
+            continue;
+        }
+        if !curse_relevant_for_spec(ci.spell_id, ci.is_hex, target_player.spec) {
+            continue;
+        }
+        // Healers prioritize active Magic CC on allies over non-CC curses.
+        if is_healer && !ci.is_hex {
+            let ally_in_magic_cc = ledger.control_intervals.iter().any(|iv| {
+                iv.target != s.me
+                    && s.players
+                        .get(&iv.target)
+                        .is_some_and(|p| p.team == owner_team)
+                    && iv.start_ms < ci.end_ms
+                    && iv.end_ms > ci.start_ms
+                    && dr_meta(iv.spell_id).is_some_and(|m| {
+                        m.seen_1217
+                            && m.dispel == DispelType::Magic
+                            && !matches!(m.dr, DrCategory::Root | DrCategory::Disarm)
+                    })
+            });
+            if ally_in_magic_cc {
+                continue;
+            }
+        }
+        let Some(OwnerDecurse {
+            spell,
+            ddef,
+            cast_times,
+            busy,
+        }) = owner_dispels.first()
+        else {
+            continue;
+        };
+        // Curse-only dispels (475, 2782, 51886) are never blocked by UA/VT;
+        // magic+curse dispels (88423, 77130) apply the UA/VT guard.
+        if ddef.removes_magic && ledger.has_dispel_punish(ci.target, ci.start_ms, ci.end_ms) {
+            continue;
+        }
+        if ledger.has_los_failure(ci.start_ms, ci.end_ms)
+            || ledger.has_failed_cast_matching(|id| spell.matches_cast(id), ci.start_ms, ci.end_ms)
+        {
+            continue;
+        }
+        let mid = ci.start_ms + (ci.end_ms.saturating_sub(ci.start_ms)) / 2;
+        if ledger
+            .distance_at(s.me, ci.target, mid, POSITION_FRESH_MS)
+            .or_else(|| ledger.distance_at(s.me, ci.target, ci.start_ms, POSITION_FRESH_MS))
+            .is_some_and(|d| d > RANGE_40_YD)
+        {
+            continue;
+        }
+
+        let matched_dispel = ledger.dispels.iter().find(|d| {
+            d.target == ci.target
+                && d.removed_spell_id == ci.spell_id
+                && d.at_ms >= ci.start_ms
+                && d.at_ms <= ci.end_ms.saturating_add(200)
+        });
+
+        if let Some(disp) = matched_dispel {
+            if disp.caster != s.me {
+                continue;
+            }
+            if ledger
+                .distance_at(s.me, ci.target, disp.at_ms, POSITION_FRESH_MS)
+                .is_some_and(|d| d > RANGE_40_YD)
+            {
+                continue;
+            }
+            let (cd_ms, charges) = classes::resolve_cooldown(spell, me, same_build);
+            let prior_times: Vec<u32> = cast_times
+                .iter()
+                .copied()
+                .filter(|&t| t.saturating_add(150) < disp.at_ms)
+                .collect();
+            let prior_busy = cooldown_busy_windows(&prior_times, cd_ms, charges);
+            let (actionable, _) =
+                ledger.actionable_ms_in(s.me, ci.start_ms, disp.at_ms, &prior_busy);
+            let slow_threshold_ms = if ci.is_hex { 2_500 } else { 4_000 };
+            if actionable < slow_threshold_ms {
+                continue;
+            }
+            if !seen.insert((ci.start_ms / 250, ci.spell_id, ci.target)) {
+                continue;
+            }
+            let target = death::who(s, ci.target);
+            let target_label = target.spec.label();
+            let slip_impact = if ci.is_hex {
+                hex_impact
+            } else {
+                MistakeImpact::Opportunity
+            };
+            out.push(Slip {
+                rule: "clr.curse_slow".into(),
+                at_ms: disp.at_ms,
+                impact: slip_impact,
+                confidence: "Medium".into(),
+                spell_id: disp.dispel_spell_id,
+                spell_name: disp.dispel_spell_name.clone(),
+                target: Some(target),
+                fact: format!(
+                    "{} cleared {} on {target_label} after {:.1} s while you were free.",
+                    disp.dispel_spell_name,
+                    ci.spell_name,
+                    f64::from(actionable) / 1000.0
+                ),
+                tip: format!(
+                    "{} sat on {target_label} while you were free -> press {} sooner once safe and in range.",
+                    ci.spell_name, disp.dispel_spell_name
+                ),
+            });
+        } else {
+            let dur_ms = ci.end_ms.saturating_sub(ci.start_ms);
+            let min_dur_ms = if ci.is_hex { 3_000 } else { 4_000 };
+            if dur_ms < min_dur_ms {
+                continue;
+            }
+            let dispelled_other = ledger.dispels.iter().any(|d| {
+                d.caster == s.me
+                    && d.target != ci.target
+                    && d.at_ms >= ci.start_ms
+                    && d.at_ms <= ci.end_ms
+            });
+            if dispelled_other {
+                continue;
+            }
+            let (actionable_ms, max_contig) =
+                ledger.actionable_ms_in(s.me, ci.start_ms, ci.end_ms, busy);
+            if max_contig < 1_500 {
+                continue;
+            }
+            if !seen.insert((ci.start_ms / 250, ci.spell_id, ci.target)) {
+                continue;
+            }
+            let (slip_impact, slip_conf) = if ci.is_hex {
+                let enemy_team = 1 - owner_team;
+                let enemy_burst =
+                    ledger.team_burst_active(enemy_team, ci.start_ms, OFFENSE_MIN_CD_MS)
+                        || ledger.team_burst_active(enemy_team, mid, OFFENSE_MIN_CD_MS)
+                        || ledger.team_burst_active(enemy_team, ci.end_ms, OFFENSE_MIN_CD_MS);
+                let ally_under_75 = s.players.iter().any(|(&uid, p)| {
+                    p.team == owner_team
+                        && ledger.alive_at(uid, ci.start_ms)
+                        && ledger
+                            .min_health_pct_in(uid, ci.start_ms, ci.end_ms)
+                            .is_some_and(|pct| pct < 75)
+                });
+                if enemy_burst || ally_under_75 {
+                    (hex_impact, "Medium")
+                } else {
+                    (MistakeImpact::Opportunity, "Low")
+                }
+            } else {
+                (MistakeImpact::Opportunity, "Medium")
+            };
+            let target = death::who(s, ci.target);
+            let target_label = target.spec.label();
+            out.push(Slip {
+                rule: "clr.curse".into(),
+                at_ms: ci.start_ms,
+                impact: slip_impact,
+                confidence: slip_conf.into(),
+                spell_id: spell.id,
+                spell_name: spell.name.into(),
+                target: Some(target),
+                fact: format!(
+                    "{target_label} kept {} for {:.1} s while you were free with {} ready.",
+                    ci.spell_name,
+                    f64::from(actionable_ms) / 1000.0,
+                    spell.name
+                ),
+                tip: format!(
+                    "{} was estimated ready while {target_label} had {} -> decurse sooner when safe and in range.",
+                    spell.name, ci.spell_name
+                ),
+            });
+        }
+    }
+}
+
+/// R11 split (`brst.evade` + `brst.parry`):
+/// - `brst.evade`: `DODGE` into `Evasion` (5277) active >= 750 ms (>= 2 hits or >= 1 hit >= 30 s CD),
+///   accepting `PHYSICAL_MELEE_WHITELIST` plus physical ranged `19434`/`257045`.
+/// - `brst.parry`: `PARRY` into `Die by the Sword` (118038) active >= 750 ms (>= 2 hits or >= 1 hit
+///   >= 30 s CD), accepting `PHYSICAL_MELEE_WHITELIST` only (no ranged shots, zero ambient passive parries).
+fn detect_avoided_melee(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Vec<Slip>) {
+    // Group by (target, aura_start_ms, is_parry) -> (first_at_ms, first_spell_id, first_name, count, has_major_cd, aura_name)
+    type AvoidHitEntry<'a> = (u32, u32, String, usize, bool, &'a str);
+    let mut hits: BTreeMap<(UnitId, u32, bool), AvoidHitEntry<'_>> = BTreeMap::new();
+    for e in &s.events {
+        if resolve_owner(s, e.src) != s.me
+            || !is_enemy_player(s, e.dst, owner_team)
+            || in_tail(e.at, s.r.duration_ms)
+        {
+            continue;
+        }
+        let is_major_cd =
+            classes::find_spell_by_cast(e.id).is_some_and(|sp| sp.cd_ms >= OFFENSE_MIN_CD_MS);
+
+        if matches!(e.kind, EventKind::SpellMissed | EventKind::RangeMissed)
+            && e.extra == "DODGE"
+            && (PHYSICAL_MELEE_WHITELIST.contains(&e.id)
+                || PHYSICAL_RANGED_EVADE_WHITELIST.contains(&e.id))
+            && let Some(av) = ledger.active_avoidance_by_id(e.dst, e.at, 5277)
+            && e.at.saturating_sub(av.start_ms) >= IMMUNITY_MIN_UP_MS
+        {
+            let entry = hits
+                .entry((e.dst, av.start_ms, false))
+                .or_insert_with(|| (e.at, e.id, e.name.clone(), 0, false, av.name.as_str()));
+            entry.3 += 1;
+            entry.4 |= is_major_cd;
+        } else if e.kind == EventKind::SpellMissed
+            && e.extra == "PARRY"
+            && PHYSICAL_MELEE_WHITELIST.contains(&e.id)
+            && let Some(av) = ledger.active_avoidance_by_id(e.dst, e.at, 118038)
+            && e.at.saturating_sub(av.start_ms) >= IMMUNITY_MIN_UP_MS
+        {
+            let entry = hits
+                .entry((e.dst, av.start_ms, true))
+                .or_insert_with(|| (e.at, e.id, e.name.clone(), 0, false, av.name.as_str()));
+            entry.3 += 1;
+            entry.4 |= is_major_cd;
+        }
     }
 
     let impact = if s.r.bracket == Bracket::Arena2v2 {
@@ -1478,26 +2772,52 @@ fn detect_avoided_melee(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
     } else {
         MistakeImpact::Opportunity
     };
-    for ((dst, _), (at_ms, spell_id, count, av_name)) in hits {
-        if count < 2 {
+    for ((dst, _, is_parry), (at_ms, spell_id, spell_name, count, has_major_cd, av_name)) in hits {
+        if count < 2 && !has_major_cd {
             continue;
         }
         let target = death::who(s, dst);
         let target_label = target.spec.label();
-        out.push(Slip {
-            rule: "brst.evade".into(),
-            at_ms,
-            impact,
-            confidence: "Medium".into(),
-            spell_id,
-            target: Some(target),
-            fact: format!(
-                "{count} physical attacks were avoided into {av_name} on {target_label}."
-            ),
-            tip: format!(
-                "{av_name} was active on {target_label} -> swap targets or wait out {av_name} before spending melee pressure."
-            ),
-        });
+        let display_spell = if !spell_name.is_empty() {
+            spell_name.clone()
+        } else {
+            known_spell_name(spell_id).unwrap_or("pressure").to_string()
+        };
+        if is_parry {
+            out.push(Slip {
+                rule: "brst.parry".into(),
+                at_ms,
+                impact,
+                confidence: "Medium".into(),
+                spell_id,
+                spell_name: display_spell,
+                target: Some(target),
+                fact: format!(
+                    "{count} melee attack{} parried into {av_name} on {target_label}.",
+                    if count == 1 { " was" } else { "s were" }
+                ),
+                tip: format!(
+                    "{av_name} was active on {target_label} -> reposition behind {target_label}, swap targets, or wait out {av_name}."
+                ),
+            });
+        } else {
+            out.push(Slip {
+                rule: "brst.evade".into(),
+                at_ms,
+                impact,
+                confidence: "Medium".into(),
+                spell_id,
+                spell_name: display_spell.clone(),
+                target: Some(target),
+                fact: format!(
+                    "{count} physical attack{} dodged into {av_name} on {target_label}.",
+                    if count == 1 { " was" } else { "s were" }
+                ),
+                tip: format!(
+                    "Evasion was active on {target_label} -> swap targets or wait out Evasion before spending {display_spell}."
+                ),
+            });
+        }
     }
 }
 
@@ -1595,9 +2915,20 @@ fn longest_unblocked_stretch(start_ms: u32, end_ms: u32, blocked: &[(u32, u32)])
     (best_len, best_start)
 }
 
+/// Explicit verified minor defensive barriers evaluated by `sav.redline` via `SpellDef`
+/// eligibility/cooldown + `owner_auras` + CC-block gates (Exhilaration 109304 and Rallying Cry
+/// 97462 are already D2 `DeathSave`s; Alter Time 342245, Holy Word: Serenity 2050, and
+/// resource-gated saves like Impending Victory/Feint/Mending Bandage are intentionally excluded).
+const REDLINE_MINOR_SAVES: &[(u32, u32)] = &[
+    (11426, 11426),   // Ice Barrier (Frost Mage)
+    (235313, 235313), // Blazing Barrier (Fire Mage)
+    (235450, 235450), // Prismatic Barrier (Arcane Mage)
+];
+
 /// R12 (`sav.redline`): owner stayed under 35% health while continuously free AND with a D2
-/// personal save ready for >= 1.5 s across >= 2 samples under enemy damage, reusing all D2 gates.
-/// Max 1 per round; suppressed if owner dies shortly after or already has an owner D1/D2 death finding.
+/// personal save or verified `REDLINE_MINOR_SAVES` Mage Barrier ready for >= 1.5 s across >= 2
+/// samples under enemy damage. Max 1 per round; suppressed if owner dies shortly after or already
+/// has an owner D1/D2 death finding.
 fn detect_low_hp_save_held(
     s: &Segment,
     ledger: &Ledger,
@@ -1684,15 +3015,15 @@ fn detect_low_hp_save_held(
         if (total_dmg as f64) < f64::from(max_hp) * 0.05 * span_s {
             continue;
         }
-        // Suppress if owner pressed any personal D1/D2 save during the episode or within 2 s after.
+        // Suppress if owner pressed any personal D1/D2 save or minor barrier during the episode or within 2 s after.
         let save_pressed = s.events.iter().any(|e| {
             e.cast()
                 && e.src == s.me
                 && e.at >= ep_start
                 && e.at <= ep_end.saturating_add(2_000)
-                && classes::all_death_saves().iter().any(|sv| {
+                && (classes::all_death_saves().iter().any(|sv| {
                     matches!(sv.rule, DeathRule::D1 | DeathRule::D2) && sv.matches_cast(e.id)
-                })
+                }) || REDLINE_MINOR_SAVES.iter().any(|&(sid, _)| sid == e.id))
         });
         if save_pressed {
             continue;
@@ -1704,7 +3035,7 @@ fn detect_low_hp_save_held(
         let prior_events = &s.events[..prior_events_len];
         let owner_auras = unit_aura_intervals(prior_events, s.me, ep_end);
 
-        let ready_save = classes::all_death_saves()
+        let ready_d2 = classes::all_death_saves()
             .iter()
             .filter(|save| {
                 save.rule == DeathRule::D2 && save.known(me) && save.relevant(latest_hit)
@@ -1722,17 +3053,71 @@ fn detect_low_hp_save_held(
                 }
                 let (free_ready_ms, free_start_ms) =
                     longest_unblocked_stretch(ep_start, ep_end, &blocked);
-                (free_ready_ms >= REDLINE_MIN_MS).then_some((save, free_ready_ms, free_start_ms))
-            })
-            .min_by_key(|(save, free_ready_ms, _)| {
-                (
-                    save.uncertain,
-                    std::cmp::Reverse(*free_ready_ms),
-                    std::cmp::Reverse(save.reduction),
+                (free_ready_ms >= REDLINE_MIN_MS).then_some((
                     save.id,
+                    save.name,
+                    if save.uncertain { "Low" } else { "Medium" },
+                    free_ready_ms,
+                    free_start_ms,
+                    save.uncertain,
+                    save.reduction,
+                ))
+            })
+            .min_by_key(|&(id, _, _, free_ready_ms, _, uncertain, reduction)| {
+                (
+                    uncertain,
+                    std::cmp::Reverse(free_ready_ms),
+                    std::cmp::Reverse(reduction),
+                    id,
                 )
-            });
-        let Some((save, free_ready_ms, free_start_ms)) = ready_save else {
+            })
+            .map(|(id, name, conf, free_ms, start_ms, _, _)| (id, name, conf, free_ms, start_ms));
+
+        let ready_candidate = ready_d2.or_else(|| {
+            let same_build = is_verified_build(&s.r.replay.build);
+            let mut best_minor: Option<(u32, &'static str, &'static str, u32, u32)> = None;
+            for &(spell_id, aura_id) in REDLINE_MINOR_SAVES {
+                let Some(spell) = classes::spells_for_spec(me.spec).find(|sp| sp.id == spell_id)
+                else {
+                    continue;
+                };
+                let times: Vec<u32> = prior_events
+                    .iter()
+                    .filter(|e| e.cast() && e.src == s.me && spell.matches_cast(e.id))
+                    .map(|e| e.at)
+                    .collect();
+                if !classes::spell_eligible(spell, me, same_build, times.len()) {
+                    continue;
+                }
+                let (cd_ms, charges) = classes::resolve_cooldown(spell, me, same_build);
+                let mut blocked = cooldown_busy_windows(&times, cd_ms, charges);
+                for &(aid, a_start, a_end) in &owner_auras {
+                    if classes::is_untargetable(aid) || aid == aura_id {
+                        blocked.push((a_start, a_end));
+                    }
+                }
+                for iv in &ledger.control_intervals {
+                    if iv.target == s.me
+                        && !matches!(iv.category, DrCategory::Root | DrCategory::Disarm)
+                        && iv.start_ms < ep_end
+                        && iv.end_ms > ep_start
+                    {
+                        blocked.push((iv.start_ms, iv.end_ms));
+                    }
+                }
+                let (free_ready_ms, free_start_ms) =
+                    longest_unblocked_stretch(ep_start, ep_end, &blocked);
+                if free_ready_ms >= REDLINE_MIN_MS && best_minor.is_none_or(|b| free_ready_ms > b.3)
+                {
+                    best_minor =
+                        Some((spell.id, spell.name, "Medium", free_ready_ms, free_start_ms));
+                }
+            }
+            best_minor
+        });
+
+        let Some((save_id, save_name, save_conf, free_ready_ms, free_start_ms)) = ready_candidate
+        else {
             continue;
         };
 
@@ -1740,21 +3125,244 @@ fn detect_low_hp_save_held(
             rule: "sav.redline".into(),
             at_ms: free_start_ms,
             impact: MistakeImpact::Opportunity,
-            confidence: if save.uncertain { "Low" } else { "Medium" }.into(),
-            spell_id: save.id,
+            confidence: save_conf.into(),
+            spell_id: save_id,
+            spell_name: save_name.into(),
             target: None,
             fact: format!(
-                "You stayed under 35% health for {:.1} s while free with {} ready.",
+                "You stayed under 35% health for {:.1} s while free with {save_name} ready.",
                 f64::from(free_ready_ms) / 1000.0,
-                save.name
             ),
             tip: format!(
-                "{} was estimated ready while you stayed under 35% health -> trade {} earlier before dropping into lethal range.",
-                save.name, save.name
+                "{save_name} was estimated ready while you stayed under 35% health -> trade {save_name} earlier before dropping into lethal range.",
             ),
         });
         // Guard: at most one low-health slip per round.
         break;
+    }
+}
+
+/// `sav.avoid_cc` (`defensive-001`, synthetic-only, `Opportunity` / `"Low"`):
+/// Healer-owner only. Fires when full-duration (`dr_step == 0`, `>= 3.0 s`, unbroken, untrinketed)
+/// enemy hard-cast CC lands while healer was free throughout the cast window, at least one living
+/// ally has fresh (`<= 2.0 s`) health strictly `< 75%` HP (zero `"or enemy burst"` clause), and a
+/// ready self-cast counterplay matches the 4-row table (`Phase Shift`, `Grounding Totem`,
+/// `Holy Ward`, `Nullifying Shroud`). Zero LOS/pillar/facing blame.
+fn detect_avoid_cc(
+    s: &Segment,
+    ledger: &Ledger,
+    me: &parse::Player,
+    owner_team: u32,
+    out: &mut Vec<Slip>,
+) {
+    if !classes::is_healer_spec(me.spec) {
+        return;
+    }
+    let same_build = is_verified_build(&s.r.replay.build);
+    let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+    for iv in &ledger.control_intervals {
+        if iv.target != s.me
+            || in_tail(iv.start_ms, s.r.duration_ms)
+            || iv.dr_step_applied != 0
+            || iv.broken_at.is_some()
+            || matches!(iv.category, DrCategory::Root | DrCategory::Disarm)
+            || iv.end_ms.saturating_sub(iv.start_ms) < 3_000
+        {
+            continue;
+        }
+        // Skip if healer trinketed this CC.
+        let trinketed = s.events.iter().any(|e| {
+            e.cast()
+                && e.src == s.me
+                && e.id == 336126
+                && e.at >= iv.start_ms
+                && e.at <= iv.end_ms.saturating_add(100)
+        });
+        if trinketed {
+            continue;
+        }
+        // Match an actual enemy SPELL_CAST_START before landing.
+        let Some(cast_start_ms) = ledger
+            .cast_starts
+            .iter()
+            .rev()
+            .find(|&&(src, sid, at)| {
+                (src == iv.caster || src == iv.raw_src)
+                    && sid == iv.spell_id
+                    && at < iv.start_ms
+                    && iv.start_ms.saturating_sub(at) <= 4_500
+            })
+            .map(|&(_, _, at)| at)
+        else {
+            continue;
+        };
+        if cast_start_ms >= iv.start_ms {
+            continue;
+        }
+        let cast_window_ms = iv.start_ms - cast_start_ms;
+        // Healer must be free throughout [cast_start_ms, iv.start_ms - 1].
+        if !ledger.is_free_for_range(s.me, cast_start_ms, iv.start_ms.saturating_sub(1)) {
+            continue;
+        }
+        // Require fresh (<= 2 s) ally HP strictly < 75% (zero "or enemy burst" clause).
+        let low_ally = s
+            .players
+            .iter()
+            .filter(|&(&uid, p)| {
+                uid != s.me && p.team == owner_team && ledger.alive_at(uid, iv.start_ms)
+            })
+            .filter_map(|(&uid, _)| {
+                let (_, cur, max) = ledger.health_at(uid, iv.start_ms, HEALTH_FRESH_MS)?;
+                if max == 0 || u64::from(cur) * 100 >= u64::from(max) * 75 {
+                    return None;
+                }
+                let pct = ((u64::from(cur) * 100) / u64::from(max)) as u32;
+                Some((pct, uid))
+            })
+            .min_by_key(|&(pct, uid)| (pct, uid));
+        let Some((_, ally_uid)) = low_ally else {
+            continue;
+        };
+
+        let is_magic_cc = s
+            .events
+            .iter()
+            .find(|e| {
+                e.id == iv.spell_id
+                    && (e.at == cast_start_ms || e.at == iv.start_ms)
+                    && e.school != 0
+            })
+            .map_or_else(
+                || dr_meta(iv.spell_id).is_some_and(|m| m.dispel == DispelType::Magic),
+                |e| ledger::school_matches(ledger::SCHOOL_MAGIC, e.school),
+            );
+
+        let prior_events_len = s.events.partition_point(|e| e.at <= iv.start_ms);
+        let prior_events = &s.events[..prior_events_len];
+        let owner_auras = unit_aura_intervals(prior_events, s.me, iv.start_ms);
+        let has_aura_at = |aura_id: u32, at: u32| {
+            owner_auras
+                .iter()
+                .any(|&(aid, a_start, a_end)| aid == aura_id && a_start <= at && at <= a_end)
+        };
+
+        // Evaluate the exact 4-row healer self-cast counterplay table:
+        // 1. Phase Shift (Fade): PvP 408557 + cast 586, CD 30 s, cast >= 1.0 s (any school)
+        // 2. Grounding Totem: spell 204336, CD 30 s, cast >= 1.0 s (Magic only)
+        // 3. Holy Ward: PvP 213610, CD 45 s, cast >= 1.0 s (any school), aura 213610 not active
+        // 4. Nullifying Shroud: PvP 378464, CD 90 s, cast >= 1.5 s (any school), aura 378464 not
+        //    active and ready >= 2.0 s prior.
+        let mut ready_counter: Option<(u32, &'static str)> = None;
+
+        // Row 1: Phase Shift (Fade)
+        if me.pvp.contains(&408557) && cast_window_ms >= 1_000 {
+            let times: Vec<u32> = prior_events
+                .iter()
+                .filter(|e| e.cast() && e.src == s.me && e.id == 586)
+                .map(|e| e.at)
+                .collect();
+            let (cd_ms, charges) = classes::find_spell_by_cast(586).map_or((30_000, 1), |sp| {
+                classes::resolve_cooldown(sp, me, same_build)
+            });
+            let busy = cooldown_busy_windows(&times, cd_ms, charges);
+            let is_busy = busy
+                .iter()
+                .any(|&(b_start, b_end)| b_start <= iv.start_ms && iv.start_ms < b_end);
+            if !is_busy {
+                ready_counter = Some((586, "Phase Shift"));
+            }
+        }
+
+        // Row 2: Grounding Totem (Magic CC only)
+        if ready_counter.is_none() && is_magic_cc && cast_window_ms >= 1_000 {
+            let times: Vec<u32> = prior_events
+                .iter()
+                .filter(|e| e.cast() && e.src == s.me && e.id == 204336)
+                .map(|e| e.at)
+                .collect();
+            let eligible = me.pvp.contains(&204336) || !times.is_empty();
+            if eligible {
+                let (cd_ms, charges) = classes::find_spell_by_cast(204336)
+                    .map_or((30_000, 1), |sp| {
+                        classes::resolve_cooldown(sp, me, same_build)
+                    });
+                let busy = cooldown_busy_windows(&times, cd_ms, charges);
+                let is_busy = busy
+                    .iter()
+                    .any(|&(b_start, b_end)| b_start <= iv.start_ms && iv.start_ms < b_end);
+                if !is_busy {
+                    ready_counter = Some((204336, "Grounding Totem"));
+                }
+            }
+        }
+
+        // Row 3: Holy Ward
+        if ready_counter.is_none()
+            && me.pvp.contains(&213610)
+            && cast_window_ms >= 1_000
+            && !has_aura_at(213610, iv.start_ms)
+        {
+            let times: Vec<u32> = prior_events
+                .iter()
+                .filter(|e| e.cast() && e.src == s.me && e.id == 213610)
+                .map(|e| e.at)
+                .collect();
+            let busy = cooldown_busy_windows(&times, 45_000, 1);
+            let is_busy = busy
+                .iter()
+                .any(|&(b_start, b_end)| b_start <= iv.start_ms && iv.start_ms < b_end);
+            if !is_busy {
+                ready_counter = Some((213610, "Holy Ward"));
+            }
+        }
+
+        // Row 4: Nullifying Shroud (min cast >= 1.5 s, ready >= 2.0 s prior, aura not active)
+        if ready_counter.is_none()
+            && me.pvp.contains(&378464)
+            && cast_window_ms >= 1_500
+            && iv.start_ms >= 2_000
+            && !has_aura_at(378464, iv.start_ms)
+        {
+            let times: Vec<u32> = prior_events
+                .iter()
+                .filter(|e| e.cast() && e.src == s.me && e.id == 378464)
+                .map(|e| e.at)
+                .collect();
+            let busy = cooldown_busy_windows(&times, 90_000, 1);
+            let ready_from = iv.start_ms.saturating_sub(2_000);
+            let is_busy = busy
+                .iter()
+                .any(|&(b_start, b_end)| b_start <= iv.start_ms && b_end > ready_from);
+            if !is_busy {
+                ready_counter = Some((378464, "Nullifying Shroud"));
+            }
+        }
+
+        let Some((counter_id, counter_name)) = ready_counter else {
+            continue;
+        };
+        if !seen.insert((iv.start_ms / 250, iv.spell_id)) {
+            continue;
+        }
+        let ally_label = death::who(s, ally_uid).spec.label();
+        out.push(Slip {
+            rule: "sav.avoid_cc".into(),
+            at_ms: iv.start_ms,
+            impact: MistakeImpact::Opportunity,
+            confidence: "Low".into(),
+            spell_id: counter_id,
+            spell_name: counter_name.into(),
+            target: None,
+            fact: format!(
+                "{} finished on you while {ally_label} was below 75% HP with {counter_name} ready.",
+                iv.spell_name
+            ),
+            tip: format!(
+                "{} finished on you while {ally_label} was below 75% HP -> press {counter_name} late in the cast window before {} lands.",
+                iv.spell_name, iv.spell_name
+            ),
+        });
     }
 }
 
@@ -1844,6 +3452,7 @@ fn detect_empty_control(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut
             impact: MistakeImpact::Opportunity,
             confidence: "Low".into(),
             spell_id: e.id,
+            spell_name: e.name.clone(),
             target: Some(target),
             fact: format!(
                 "{} on {target_label} logged no control aura or miss event.",
@@ -1943,11 +3552,12 @@ fn detect_sanctuary(
                 continue;
             }
             out.push(Slip {
-                rule: "clr.haven".into(),
+                rule: "clr.haven_slow".into(),
                 at_ms: cast_ms,
                 impact,
                 confidence: "Medium".into(),
                 spell_id: 210256,
+                spell_name: "Blessing of Sanctuary".into(),
                 target: Some(target),
                 fact: format!(
                     "Blessing of Sanctuary cleared {} on {target_label} after {:.1} s while you were free.",
@@ -1955,7 +3565,7 @@ fn detect_sanctuary(
                     f64::from(actionable) / 1000.0
                 ),
                 tip: format!(
-                    "Blessing of Sanctuary was estimated ready while {target_label} sat in {} -> press Blessing of Sanctuary immediately on teammate stuns in range.",
+                    "Blessing of Sanctuary cleared {} on {target_label} late -> press it earlier on teammate stuns in range.",
                     iv.spell_name
                 ),
             });
@@ -1978,6 +3588,7 @@ fn detect_sanctuary(
                 impact,
                 confidence: "Medium".into(),
                 spell_id: 210256,
+                spell_name: "Blessing of Sanctuary".into(),
                 target: Some(target),
                 fact: format!(
                     "{target_label} sat in {} for {:.1} s while you were free with Blessing of Sanctuary ready.",
@@ -1985,7 +3596,7 @@ fn detect_sanctuary(
                     f64::from(actionable_ms) / 1000.0
                 ),
                 tip: format!(
-                    "Blessing of Sanctuary was estimated ready while {target_label} sat in {} -> press Blessing of Sanctuary immediately on teammate stuns in range.",
+                    "Blessing of Sanctuary was estimated ready while {target_label} sat in {} -> press it immediately on teammate stuns in range.",
                     iv.spell_name
                 ),
             });
@@ -2088,6 +3699,7 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
                 impact,
                 confidence: "Medium".into(),
                 spell_id: second.save_id,
+                spell_name: second.name.clone(),
                 target: (second.target != s.me).then_some(target),
                 fact: format!(
                     "{} overlapped {} on {target_label} for {:.1} s above 40% health.",
@@ -2104,8 +3716,12 @@ fn detect_double_saves(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut 
     }
 }
 
-/// R20 (`cd.shelf`): worst priority offense/control cooldown that was used at least once and
-/// then sat continuously ready for >= 60 s net of owner control (round >= 75 s active, complete).
+/// R20 (`cd.shelf`, Director D2): worst priority Offense and Control cooldowns that sat
+/// continuously ready for >= 60 s net of owner control (round >= 75 s active, complete).
+/// Control pins to `net_ms >= 60_000 ms` from usable availability (no `net_ms < cd_ms` barrier),
+/// evaluates independently of Offense (up to 1 Control + 1 Offense per round), and surfaces
+/// zero-use Control spells only when not already emitted as `cd.unused`. Healer owners suppress
+/// holds when an ally dropped below 50% HP during the idle gap.
 fn detect_shelved_cd(
     s: &Segment,
     ledger: &Ledger,
@@ -2117,7 +3733,31 @@ fn detect_shelved_cd(
     if !s.r.complete || s.r.active_ms < SHELF_MIN_ACTIVE_MS {
         return;
     }
-    let mut best: Option<(u32, u32, u32, &'static classes::SpellDef, u32, usize, u32)> = None; // (net_ms, rev_prio, cd_ms, spell, at_ms, uses, first_use)
+    let owner_team = me.team;
+    let owner_is_healer = classes::is_healer_spec(me.spec);
+
+    // Mirror `analyze::findings_untruncated`'s exact `cd.unused` selection so a zero-use Control
+    // spell never duplicates `cd.unused`.
+    let unused_spell_id: Option<u32> = if s.r.active_ms >= 60_000 {
+        s.r.cooldowns
+            .iter()
+            .filter(|c| c.uses == 0 && c.cd_ms > 0 && c.longest_unused_ms >= c.cd_ms)
+            .filter_map(|c| {
+                classes::all_spells()
+                    .iter()
+                    .find(|d| d.id == c.id && d.priority > 0 && !d.situational)
+                    .map(|d| (d.priority, c.cd_ms, c.id))
+            })
+            .min_by_key(|&(priority, cd_ms, _)| (priority, cd_ms))
+            .map(|(_, _, id)| id)
+    } else {
+        None
+    };
+
+    type ShelfCand = (u32, u32, u32, &'static classes::SpellDef, u32, usize, u32);
+    let mut best_control: Option<ShelfCand> = None;
+    let mut best_offense: Option<ShelfCand> = None;
+
     for spell in classes::spells_for_spec(me.spec) {
         if !matches!(
             spell.category,
@@ -2155,8 +3795,11 @@ fn detect_shelved_cd(
             }
             times.push(t);
         }
-        // Zero-use spells are already handled by the existing unused-ability finding.
-        if times.is_empty() {
+        if !classes::spell_eligible(spell, me, true, times.len()) {
+            continue;
+        }
+        let is_control = spell.category == SpellCategory::Control;
+        if times.is_empty() && (!is_control || unused_spell_id == Some(spell.id)) {
             continue;
         }
         let (cd_ms, charges) = classes::resolve_cooldown(spell, me, true);
@@ -2168,9 +3811,24 @@ fn detect_shelved_cd(
         else {
             continue;
         };
-        if net_ms < SHELF_MIN_IDLE_MS || net_ms < cd_ms {
+        if net_ms < SHELF_MIN_IDLE_MS || (!is_control && net_ms < cd_ms) {
             continue;
         }
+        if owner_is_healer {
+            let gap_start = at_ms.saturating_sub(net_ms);
+            let ally_under_50 = s.players.iter().any(|(&uid, p)| {
+                uid != s.me
+                    && p.team == owner_team
+                    && ledger.alive_at(uid, gap_start)
+                    && ledger
+                        .min_health_pct_in(uid, gap_start, at_ms)
+                        .is_some_and(|pct| pct < 50)
+            });
+            if ally_under_50 {
+                continue;
+            }
+        }
+        let first_use = times.first().copied().unwrap_or(u32::MAX);
         let cand = (
             net_ms,
             u32::MAX - spell.priority,
@@ -2178,19 +3836,27 @@ fn detect_shelved_cd(
             spell,
             at_ms,
             times.len(),
-            times[0],
+            first_use,
         );
-        if best
+        let slot = if is_control {
+            &mut best_control
+        } else {
+            &mut best_offense
+        };
+        if slot
             .as_ref()
             .is_none_or(|b| (cand.0, cand.1, cand.2) > (b.0, b.1, b.2))
         {
-            best = Some(cand);
+            *slot = Some(cand);
         }
     }
 
-    if let Some((net_ms, _, _, spell, at_ms, uses, first_use)) = best {
+    for best in [best_control, best_offense].into_iter().flatten() {
+        let (net_ms, _, _, spell, at_ms, uses, first_use) = best;
         let secs = (net_ms + 500) / 1000;
-        let gap_phrase = if uses == 1 {
+        let gap_phrase = if uses == 0 {
+            "without being cast"
+        } else if uses == 1 {
             if at_ms == first_use {
                 "before first use"
             } else {
@@ -2201,7 +3867,7 @@ fn detect_shelved_cd(
         } else {
             "between uses"
         };
-        let press_phrase = if at_ms == first_use {
+        let press_phrase = if uses == 0 || at_ms == first_use {
             "press it"
         } else {
             "press it again"
@@ -2212,6 +3878,7 @@ fn detect_shelved_cd(
             impact: MistakeImpact::Opportunity,
             confidence: "Medium".into(),
             spell_id: spell.id,
+            spell_name: spell.name.into(),
             target: None,
             fact: format!(
                 "{} sat ready for {secs} s {gap_phrase} (excluding time controlled).",
@@ -2327,6 +3994,7 @@ fn detect_solo_burst(s: &Segment, ledger: &Ledger, owner_team: u32, out: &mut Ve
             impact: MistakeImpact::Opportunity,
             confidence: "Low".into(),
             spell_id: spell.id,
+            spell_name: spell.name.into(),
             target: None,
             fact: format!(
                 "{} ran into a free enemy healer with no partner offensive or forced defensive.",
@@ -2435,7 +4103,10 @@ mod tests {
                 + &missed(12000, 0, 1, 1833, "Cheap Shot", 1, "IMMUNE")
                 + &end_match(20, 0);
             assert!(
-                run_round(&log).slips.is_empty(),
+                run_round(&log)
+                    .slips
+                    .iter()
+                    .all(|sl| sl.rule != "ctl.walled"),
                 "immunity {imm_id} must suppress ctl.walled"
             );
         }
@@ -2501,7 +4172,7 @@ mod tests {
         assert!(r.slips[0].fact.contains("Eviscerate ended Polymorph"));
         assert!(r.slips[0].fact.contains("3.2 s left"));
 
-        // Silent for owner's own control.
+        // RV=10: owner breaking their own breakable control fires ctl.wakeup (cc-001).
         let own_cc = base.clone()
             + &at_ms(
                 4000,
@@ -2517,7 +4188,14 @@ mod tests {
                 "SPELL_AURA_REMOVED,Player-0,nil,0,0,Player-1,nil,0,0,2094,\"Blind\",1,DEBUFF",
             )
             + &end_match(20, 0);
-        assert!(run_round(&own_cc).slips.is_empty());
+        assert_eq!(
+            run_round(&own_cc)
+                .slips
+                .iter()
+                .filter(|sl| sl.rule == "ctl.wakeup")
+                .count(),
+            1
+        );
 
         // Silent for earlier DoT tick (cast before CC landed + periodic damage).
         let dot = base.clone()
@@ -2698,7 +4376,12 @@ mod tests {
                 "SPELL_AURA_REMOVED,Player-3,nil,0,0,Player-3,nil,0,0,31224,\"Cloak of Shadows\",32,BUFF",
             )
             + &end_match(20, 0);
-        assert!(run_round(&phys_into_cloak).slips.is_empty());
+        assert!(
+            run_round(&phys_into_cloak)
+                .slips
+                .iter()
+                .all(|sl| sl.rule != "brst.sealed")
+        );
     }
 
     #[test]

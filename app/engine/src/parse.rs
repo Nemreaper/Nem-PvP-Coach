@@ -26,6 +26,7 @@ pub(super) enum EventKind {
     SpellInterrupt,
     SpellDispel,
     SpellStolen,
+    SpellAbsorbed,
     SpellMissed,
     SwingMissed,
     RangeMissed,
@@ -36,6 +37,7 @@ pub(super) enum EventKind {
     SpellAuraBroken,
     SpellAuraBrokenSpell,
     SpellHeal,
+    SpellSummon,
     UnitDied,
 }
 
@@ -55,6 +57,7 @@ impl EventKind {
             "SPELL_INTERRUPT" => Self::SpellInterrupt,
             "SPELL_DISPEL" => Self::SpellDispel,
             "SPELL_STOLEN" => Self::SpellStolen,
+            "SPELL_ABSORBED" => Self::SpellAbsorbed,
             "SPELL_MISSED" => Self::SpellMissed,
             "SWING_MISSED" => Self::SwingMissed,
             "RANGE_MISSED" => Self::RangeMissed,
@@ -65,6 +68,7 @@ impl EventKind {
             "SPELL_AURA_BROKEN" => Self::SpellAuraBroken,
             "SPELL_AURA_BROKEN_SPELL" => Self::SpellAuraBrokenSpell,
             "SPELL_HEAL" => Self::SpellHeal,
+            "SPELL_SUMMON" => Self::SpellSummon,
             "UNIT_DIED" => Self::UnitDied,
             _ => Self::None,
         }
@@ -150,6 +154,10 @@ pub(super) struct Player {
     pub entries: Vec<u32>,
     pub pvp: Vec<u32>,
     pub gear: Vec<u32>,
+    /// Sorted equipped trinket item IDs from `COMBATANT_INFO` slots 12 and 13 (`0` if empty).
+    pub trinkets: [u32; 2],
+    /// Forward-only same-match Solo Shuffle cast proof for `336126` (Gladiator's Medallion).
+    pub medallion_proven_in_match: bool,
 }
 #[derive(Default)]
 pub(super) struct Event {
@@ -185,11 +193,190 @@ pub(super) struct Segment {
     prep: bool,
     skip_events: bool,
 }
+/// Compact privacy-safe per-round Medallion cast-proof metadata persisted on `Stored`
+/// so resumed incremental imports reproduce full batch forward-only Shuffle propagation (`C1`, `G2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct MedallionRoundProof {
+    /// Deterministic FNV-1a hash of the recording owner's GUID (no raw GUID persisted).
+    pub owner_guid_hash: u64,
+    /// Sorted equipped trinket item IDs from slots 12 and 13 (`0` when absent/empty).
+    pub trinkets: [u32; 2],
+    /// True when the recording owner cast `336126` (`Gladiator's Medallion`) in this round.
+    pub cast_336126: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Stored {
     pub start: i64,
     pub roster: u64,
     pub round: Round,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medallion_proof: Option<MedallionRoundProof>,
+}
+
+/// Summary of a previously imported round used to seed forward-only Shuffle Medallion proof.
+#[derive(Clone, Debug)]
+pub(super) struct LobbyRoundSeed {
+    pub round_id: String,
+    pub start: i64,
+    pub duration_ms: u32,
+    pub roster: u64,
+    pub bracket: Bracket,
+    pub map_id: u32,
+    pub has_end: bool,
+    pub medallion_proof: Option<MedallionRoundProof>,
+}
+
+impl LobbyRoundSeed {
+    pub(super) fn from_stored(s: &Stored) -> Self {
+        Self {
+            round_id: s.round.id.clone(),
+            start: s.start,
+            duration_ms: s.round.duration_ms,
+            roster: s.roster,
+            bracket: s.round.bracket.clone(),
+            map_id: s.round.map_id,
+            has_end: s.round.has_end,
+            medallion_proof: s.medallion_proof.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveShuffleLobby {
+    roster: u64,
+    bracket: Bracket,
+    map_id: u32,
+    prev_start_ms: i64,
+    prev_end_ms: i64,
+    rounds_in_lobby: usize,
+    prev_has_end: bool,
+    /// Proven `(owner_guid_hash, sorted_complete_trinkets)` pairs in this active lobby.
+    proven: BTreeSet<(u64, [u32; 2])>,
+}
+
+/// Forward-only (`R_i -> R_j`, `j >= i`) same-match Solo Shuffle Medallion cast-proof tracker
+/// reusing the exact `history.rs:321-337` lobby join predicate (`C1`, `G2`).
+#[derive(Default)]
+pub(super) struct LobbyProofTracker {
+    prior_seeds: Vec<LobbyRoundSeed>,
+    seeded: bool,
+    active: Option<ActiveShuffleLobby>,
+}
+
+impl LobbyProofTracker {
+    pub(super) fn from_seeds(mut prior_seeds: Vec<LobbyRoundSeed>) -> Self {
+        prior_seeds.sort_by_key(|r| r.start);
+        Self {
+            prior_seeds,
+            seeded: false,
+            active: None,
+        }
+    }
+
+    fn ensure_seeded_before(&mut self, first_start: i64, first_round_id: &str) {
+        if self.seeded {
+            return;
+        }
+        self.seeded = true;
+        let seeds = std::mem::take(&mut self.prior_seeds);
+        for seed in seeds {
+            if seed.round_id == first_round_id || seed.start >= first_start {
+                continue;
+            }
+            let _ = self.advance(
+                &seed.bracket,
+                seed.roster,
+                seed.start,
+                seed.duration_ms,
+                seed.map_id,
+                seed.has_end,
+                seed.medallion_proof.as_ref(),
+            );
+        }
+    }
+
+    /// Evaluate and advance forward-only lobby state for a round, returning whether the
+    /// owner's Medallion ownership is proven in this round (directly or via earlier round in
+    /// the same Shuffle lobby).
+    #[allow(clippy::too_many_arguments)]
+    fn advance(
+        &mut self,
+        bracket: &Bracket,
+        roster: u64,
+        start: i64,
+        duration_ms: u32,
+        map_id: u32,
+        has_end: bool,
+        proof: Option<&MedallionRoundProof>,
+    ) -> bool {
+        let joins = bracket.is_shuffle()
+            && roster != 0
+            && self.active.as_ref().is_some_and(|prev| {
+                roster == prev.roster
+                    && start >= prev.prev_start_ms
+                    && start.saturating_sub(prev.prev_end_ms) < 300_000
+                    && *bracket == prev.bracket
+                    && prev.rounds_in_lobby < 6
+                    && map_id == prev.map_id
+                    && !prev.prev_has_end
+            });
+
+        let complete_loadout = proof
+            .filter(|p| p.owner_guid_hash != 0 && p.trinkets[0] != 0 && p.trinkets[1] != 0)
+            .map(|p| (p.owner_guid_hash, p.trinkets, p.cast_336126));
+
+        let direct_cast = proof.is_some_and(|p| p.cast_336126);
+
+        if joins {
+            let lobby = self.active.as_mut().unwrap();
+            let inherited =
+                complete_loadout.is_some_and(|(gh, tr, _)| lobby.proven.contains(&(gh, tr)));
+            if let Some((gh, tr, true)) = complete_loadout {
+                lobby.proven.insert((gh, tr));
+            }
+            lobby.prev_start_ms = start;
+            lobby.prev_end_ms = start.saturating_add(i64::from(duration_ms));
+            lobby.rounds_in_lobby += 1;
+            lobby.prev_has_end = has_end;
+            if has_end {
+                lobby.proven.clear();
+            }
+            direct_cast || inherited
+        } else {
+            if bracket.is_shuffle() && roster != 0 {
+                let mut proven = BTreeSet::new();
+                if !has_end && let Some((gh, tr, true)) = complete_loadout {
+                    proven.insert((gh, tr));
+                }
+                self.active = Some(ActiveShuffleLobby {
+                    roster,
+                    bracket: bracket.clone(),
+                    map_id,
+                    prev_start_ms: start,
+                    prev_end_ms: start.saturating_add(i64::from(duration_ms)),
+                    rounds_in_lobby: 1,
+                    prev_has_end: has_end,
+                    proven,
+                });
+            } else {
+                self.active = None;
+            }
+            direct_cast
+        }
+    }
+}
+
+fn hash_guid_fnv1a(guid: &str) -> u64 {
+    if guid.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in guid.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 pub(super) struct ParsedFile {
     pub rows: Vec<Stored>,
@@ -428,7 +615,7 @@ impl Segment {
         }
     }
 
-    fn finish(mut self) -> Stored {
+    fn finish(mut self, lobby_proof: &mut LobbyProofTracker) -> Stored {
         #[cfg(test)]
         if TEST_PANIC_MAP_ID.with(std::cell::Cell::get) == Some(self.r.map_id) {
             panic!("injected round finish panic for map {}", self.r.map_id);
@@ -458,6 +645,32 @@ impl Segment {
             self.events.retain(|e| e.at <= *at);
         }
         self.resolve_metadata();
+        lobby_proof.ensure_seeded_before(self.start, &self.r.id);
+        let medallion_proof = self.players.get(&self.me).map(|me| {
+            let owner_guid_hash = hash_guid_fnv1a(self.guids.resolve(self.me));
+            // Spell ID 336126 (Gladiator's Medallion) is the sole cast proof signal.
+            let cast_336126 = self
+                .events
+                .iter()
+                .any(|e| e.cast() && e.src == self.me && e.id == 336126);
+            MedallionRoundProof {
+                owner_guid_hash,
+                trinkets: me.trinkets,
+                cast_336126,
+            }
+        });
+        let proven = lobby_proof.advance(
+            &self.r.bracket,
+            roster,
+            self.start,
+            self.r.duration_ms,
+            self.r.map_id,
+            self.r.has_end,
+            medallion_proof.as_ref(),
+        );
+        if let Some(me) = self.players.get_mut(&self.me) {
+            me.medallion_proven_in_match = proven;
+        }
         if let Some(me) = self.players.get(&self.me) {
             let my_team = me.team;
             for &pid in &sorted_player_ids {
@@ -477,6 +690,7 @@ impl Segment {
             round: self.r,
             start: self.start,
             roster,
+            medallion_proof,
         }
     }
     #[cfg(test)]
@@ -529,7 +743,9 @@ impl Segment {
                 } else {
                     10
                 }
-            } else if is_absorbed || shuffle_post_death {
+            } else if is_absorbed {
+                12
+            } else if shuffle_post_death {
                 10
             } else {
                 usize::MAX
@@ -605,7 +821,7 @@ impl Segment {
                 })
                 .collect();
             // Item rows start with (item ID, item level, (enchants...)).
-            let gear = pvp
+            let gear: Vec<u32> = pvp
                 .split_once("[(")
                 .map(|(_, items)| {
                     items
@@ -619,10 +835,18 @@ impl Segment {
                         .collect()
                 })
                 .unwrap_or_default();
+            // Equipped trinket slots are indices 12 and 13 in COMBATANT_INFO gear arrays.
+            let mut trinkets = [
+                gear.get(12).copied().unwrap_or(0),
+                gear.get(13).copied().unwrap_or(0),
+            ];
+            trinkets.sort_unstable();
             self.players.insert(
                 pid,
                 Player {
                     gear,
+                    trinkets,
+                    medallion_proven_in_match: false,
                     team,
                     spec,
                     entries,
@@ -642,10 +866,47 @@ impl Segment {
                 self.me = uid;
             }
         }
-        if kind_str == "SPELL_ABSORBED" {
+        let kind = EventKind::parse(kind_str);
+        if kind == EventKind::SpellAbsorbed {
+            // Retain spell-sourced SPELL_ABSORBED (numeric u32 spell ID at field 9) with
+            // damage: None so death-recap math is unaffected. Swing absorbs carry a `Player-`
+            // GUID at field 9 and stay ignored.
+            let Ok(spell_id) = get(9).parse::<u32>() else {
+                return;
+            };
+            if self.skip_events {
+                return;
+            }
+            let src = self.guids.intern(src_s);
+            let dst = self.guids.intern(dst_s);
+            let raw_school = get(11);
+            let school = if let Some(hex) = raw_school
+                .strip_prefix("0x")
+                .or_else(|| raw_school.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).unwrap_or(0)
+            } else {
+                raw_school.parse().unwrap_or(0)
+            };
+            self.events.push(Event {
+                at,
+                kind,
+                src,
+                dst,
+                adv_unit: NO_UNIT,
+                id: spell_id,
+                name: get(10).trim_matches('"').into(),
+                extra_id: 0,
+                extra: String::new(),
+                position: None,
+                health: None,
+                damage: None,
+                player_death: false,
+                school,
+                overkill: 0,
+            });
             return;
         }
-        let kind = EventKind::parse(kind_str);
         let swing = kind == EventKind::SwingDamage;
         let swing_missed = kind == EventKind::SwingMissed;
         let id = if swing || swing_missed {
@@ -737,7 +998,15 @@ impl Segment {
             NO_UNIT
         };
         let retained_heal = kind == EventKind::SpellHeal && id == 48153;
-        if damage.is_none() && !kind.is_core() && !retained_heal {
+        // Retain roster-source Grounding Totem (204336) summons targeting exact NPC 5925 (B3).
+        let retained_summon = kind == EventKind::SpellSummon
+            && id == 204336
+            && self
+                .guids
+                .get(src_s)
+                .is_some_and(|uid| self.players.contains_key(&uid))
+            && is_grounding_totem_guid(dst_s);
+        if damage.is_none() && !kind.is_core() && !retained_heal && !retained_summon {
             if adv_unit != NO_UNIT {
                 self.events.push(Event {
                     at,
@@ -844,6 +1113,12 @@ impl Segment {
     }
 }
 
+/// True when `guid` is a Grounding Totem creature GUID (`Creature-...-5925-...`, NPC ID `5925`).
+#[inline]
+pub(crate) fn is_grounding_totem_guid(guid: &str) -> bool {
+    guid.starts_with("Creature-") && guid.split('-').nth(5) == Some("5925")
+}
+
 fn panic_payload_text(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -854,14 +1129,18 @@ fn panic_payload_text(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-pub(super) fn parse(file: &Path) -> Result<ParsedFile> {
-    parse_from_offset(file, 0, "")
+pub(super) fn parse_with_tracker(
+    file: &Path,
+    lobby_proof: &mut LobbyProofTracker,
+) -> Result<ParsedFile> {
+    parse_from_offset_with_tracker(file, 0, "", lobby_proof)
 }
 
-pub(super) fn parse_from_offset(
+pub(super) fn parse_from_offset_with_tracker(
     file: &Path,
     start_offset: u64,
     initial_build: &str,
+    lobby_proof: &mut LobbyProofTracker,
 ) -> Result<ParsedFile> {
     let mut f = File::open(file)?;
     let (effective_offset, effective_build) = if start_offset > 0 {
@@ -886,16 +1165,18 @@ pub(super) fn parse_from_offset(
         (0, initial_build.to_string())
     };
     let reader = BufReader::with_capacity(256 * 1024, f);
-    parse_reader_from(reader, file, effective_offset, effective_build)
+    parse_reader_from(reader, file, effective_offset, effective_build, lobby_proof)
 }
 
 #[cfg(test)]
 pub(crate) fn parse_str(log: &str) -> Vec<Stored> {
+    let mut tracker = LobbyProofTracker::default();
     parse_reader_from(
         std::io::Cursor::new(log.as_bytes()),
         Path::new("test.txt"),
         0,
         String::new(),
+        &mut tracker,
     )
     .unwrap()
     .rows
@@ -942,13 +1223,14 @@ fn parse_reader_from<R: BufRead>(
     file: &Path,
     start_offset: u64,
     initial_build: String,
+    lobby_proof: &mut LobbyProofTracker,
 ) -> Result<ParsedFile> {
     let mut rows = vec![];
     let mut warnings = vec![];
     let (resume_offset, resume_build) =
         parse_reader_each_from(reader, file, start_offset, initial_build, |s| {
             let round_id = s.r.id.clone();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || s.finish())) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.finish(lobby_proof))) {
                 Ok(stored) => rows.push(stored),
                 Err(payload) => warnings.push(format!(
                     "{}: skipped round {round_id} after unexpected error ({})",
@@ -1192,12 +1474,16 @@ mod tests {
         assert_eq!(casts[1].health, None, "max == 0 must be rejected");
         assert_eq!(casts[1].school, 32);
 
-        // SPELL_ABSORBED stays excluded in Wave 1.
-        assert!(
-            seg.events
-                .iter()
-                .all(|e| e.id != 146739 || e.kind == EventKind::SpellPeriodicMissed)
-        );
+        // Spell-sourced SPELL_ABSORBED (numeric u32 spell ID at field 9) is retained with damage: None
+        // for `brst.whiff` contact tracking while keeping death-recap math unchanged.
+        let abs = seg
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::SpellAbsorbed)
+            .expect("spell-sourced SPELL_ABSORBED must be retained");
+        assert_eq!(abs.id, 146739);
+        assert_eq!(abs.name, "Corruption");
+        assert_eq!(abs.damage, None);
     }
 
     #[test]
@@ -1226,11 +1512,13 @@ mod tests {
 
         // End-to-end parse_reader_from check: reverting to unbounded read_until would parse the
         // oversized ARENA_MATCH_START and return 1 round, causing this assertion to fail.
+        let mut tracker = LobbyProofTracker::default();
         let parsed = parse_reader_from(
             std::io::Cursor::new(oversized.as_slice()),
             Path::new("oversized.txt"),
             0,
             String::new(),
+            &mut tracker,
         )
         .unwrap();
         assert!(
@@ -1343,11 +1631,13 @@ mod tests {
         let _guard = PanicGuard;
         TEST_PANIC_MAP_ID.with(|c| c.set(Some(1911)));
 
+        let mut tracker = LobbyProofTracker::default();
         let parsed = parse_reader_from(
             std::io::Cursor::new(log.as_bytes()),
             Path::new("panic-test.txt"),
             0,
             String::new(),
+            &mut tracker,
         )
         .unwrap();
         assert_eq!(
@@ -1411,14 +1701,15 @@ mod tests {
             segs[0].events.iter().all(|e| e.at <= 10_000),
             "post-death Shuffle events must not be stored"
         );
-        let r1 = segs.remove(0).finish().round;
+        let mut tracker = LobbyProofTracker::default();
+        let r1 = segs.remove(0).finish(&mut tracker).round;
         assert!(r1.complete);
         assert_eq!(r1.result, Outcome::Win);
         assert_eq!(r1.duration_ms, 10_000);
         assert!(r1.replay.end > r1.replay.start);
 
         // P1-9: Final Shuffle round ending with ARENA_MATCH_END and no death has complete == true, has_end == true, result == Unknown.
-        let r2 = segs.remove(0).finish().round;
+        let r2 = segs.remove(0).finish(&mut tracker).round;
         assert!(r2.has_end);
         assert!(
             r2.complete,
@@ -1465,8 +1756,9 @@ mod tests {
             for s in &warm_segs {
                 let _ = ledger::build(s);
             }
+            let mut warm_tracker = LobbyProofTracker::default();
             for s in warm_segs {
-                let _ = s.finish();
+                let _ = s.finish(&mut warm_tracker);
             }
             let db_dir = std::env::temp_dir().join(format!(
                 "stage2-pvp-benchdb-{}-{}",
@@ -1505,8 +1797,9 @@ mod tests {
 
                 let t2 = Instant::now();
                 let mut total_findings = 0usize;
+                let mut tracker = LobbyProofTracker::default();
                 for s in segs {
-                    let st = s.finish();
+                    let st = s.finish(&mut tracker);
                     total_findings += st.round.findings.len();
                 }
                 let dt_analyze = t2.elapsed().as_secs_f64() * 1000.0;
@@ -1514,7 +1807,8 @@ mod tests {
                 t_analyze.push(dt_analyze);
 
                 let t3 = Instant::now();
-                let parsed = parse(&path).unwrap();
+                let mut full_tracker = LobbyProofTracker::default();
+                let parsed = parse_with_tracker(&path, &mut full_tracker).unwrap();
                 let dt_full = t3.elapsed().as_secs_f64() * 1000.0;
                 std::hint::black_box(parsed.rows.len());
                 t_parse_full.push(dt_full);

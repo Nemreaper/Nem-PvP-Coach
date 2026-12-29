@@ -654,6 +654,7 @@ fn t01_bg_gate_emits_zero_mistakes_deaths_slips_possible_and_trends() {
             impact: MistakeImpact::High,
             confidence: "High".into(),
             spell_id: 1833,
+            spell_name: "Cheap Shot".into(),
             target: None,
             fact: "Stunned into DR.".into(),
             tip: "Wait.".into(),
@@ -1087,6 +1088,7 @@ fn t01_two_sibling_dismissal_and_mn_f5_fair_notfair_and_lobby_invariance() {
             impact: MistakeImpact::High,
             confidence: "Medium".into(),
             spell_id: 527,
+            spell_name: "Purify".into(),
             target: None,
             fact: fact_a.into(),
             tip: "Cleanse Fear.".into(),
@@ -1097,6 +1099,7 @@ fn t01_two_sibling_dismissal_and_mn_f5_fair_notfair_and_lobby_invariance() {
             impact: MistakeImpact::High,
             confidence: "Medium".into(),
             spell_id: 527,
+            spell_name: "Purify".into(),
             target: None,
             fact: fact_b.into(),
             tip: "Cleanse Fear.".into(),
@@ -1131,6 +1134,7 @@ fn t01_two_sibling_dismissal_and_mn_f5_fair_notfair_and_lobby_invariance() {
             "Slightly reworded fact",
             2,
             |c| (&c.round_id, c.at_ms, &c.rule, &c.fact),
+            |c| c.verdict,
         ),
         None
     );
@@ -1248,6 +1252,7 @@ fn t01_trk_calm_and_followup_post_filter_four_case_matrix_and_cd_categories() {
         impact: MistakeImpact::High,
         confidence: "Medium".into(),
         spell_id: 336126,
+        spell_name: "Gladiator's Medallion".into(),
         target: None,
         fact: calm_fact.into(),
         tip: "Hold Medallion when healthy.".into(),
@@ -1342,6 +1347,7 @@ fn t01_trk_calm_and_followup_post_filter_four_case_matrix_and_cd_categories() {
         impact: MistakeImpact::Opportunity,
         confidence: "Medium".into(),
         spell_id: 31884,
+        spell_name: "Avenging Wrath".into(),
         target: None,
         fact: "Avenging Wrath sat ready for 65 s.".into(),
         tip: "Press Avenging Wrath earlier.".into(),
@@ -1355,8 +1361,8 @@ fn t01_trk_calm_and_followup_post_filter_four_case_matrix_and_cd_categories() {
 
 #[test]
 fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
-    // 1. Canonical COACH_RULES catalog: 21 unique slugs across 6 explicit RuleGroups.
-    assert_eq!(COACH_RULES.len(), 21);
+    // 1. Canonical COACH_RULES catalog: 29 unique slugs across 7 explicit RuleGroups (RV=10).
+    assert_eq!(COACH_RULES.len(), 29);
     let mut slugs = std::collections::BTreeSet::new();
     let mut counts: std::collections::BTreeMap<RuleGroup, usize> =
         std::collections::BTreeMap::new();
@@ -1370,12 +1376,13 @@ fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
         assert!(!desc.summary.trim().is_empty());
         *counts.entry(desc.group).or_default() += 1;
     }
-    assert_eq!(counts[&RuleGroup::Survival], 5);
+    assert_eq!(counts[&RuleGroup::Survival], 6);
     assert_eq!(counts[&RuleGroup::Interrupt], 1);
-    assert_eq!(counts[&RuleGroup::Control], 7);
+    assert_eq!(counts[&RuleGroup::Control], 5);
+    assert_eq!(counts[&RuleGroup::Dispel], 6);
     assert_eq!(counts[&RuleGroup::Cooldowns], 2);
     assert_eq!(counts[&RuleGroup::Trinket], 2);
-    assert_eq!(counts[&RuleGroup::Pressure], 4);
+    assert_eq!(counts[&RuleGroup::Pressure], 7);
     assert!(
         COACH_RULES
             .iter()
@@ -1441,6 +1448,7 @@ fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
             at_ms: 10_000,
             spell: "Rebuke".into(),
             target: syn_spec(64, "Mage", "Frost"),
+            target_participant: None,
             landed: false,
             precognition: false,
             reason: "The kick was late by 50 ms after Polymorph completed.".into(),
@@ -1453,6 +1461,7 @@ fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
             at_ms: 20_000,
             spell: "Rebuke".into(),
             target: syn_spec(256, "Priest", "Discipline"),
+            target_participant: None,
             landed: false,
             precognition: true,
             reason: "No interrupt logged after Penance began. The target gained Precognition."
@@ -1463,6 +1472,7 @@ fn t02_coach_rules_catalog_trk_followup_prefix_stripping_and_zero_blank_tips() {
             at_ms: 30_000,
             spell: "Rebuke".into(),
             target: syn_spec(267, "Warlock", "Destruction"),
+            target_participant: None,
             landed: false,
             precognition: false,
             reason: "Kicked after a stopped Fear cast (300 ms after start).".into(),

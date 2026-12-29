@@ -2,6 +2,18 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.2.0] - 2026-12-29
+
+### Arena Mistake Coverage (`RULE_VERSION = 10`)
+- Expanded Arena and Solo Shuffle coaching coverage across crowd control, dispel, offensive burst, and tempo/survival rule slices with typed findings and consistent Review, CLI, and Trends counts.
+- Suppressed stored Penance and Precognition orphan alerts while preserving factual observed Precognition events in Review timelines and recaps.
+
+### Local WarcraftRecorder Replay Integration
+- Added 100% local, read-only WarcraftRecorder integration with automatic `config-v3.json` discovery and `.mp4` / `.json` sidecar matching (zero cloud keys or uploads, and zero video or sidecar files included in Match Export `.zip` archives).
+- Added a process-isolated external player bridge supporting `mpv` bidirectional JSON IPC (with a `file_ready` seek state machine for initial loads and match switches), `ffplay`, `VLC`, `OS Default` timestamp copy, and custom player templates with `.bat` / `.cmd` rejection.
+- Moved player backend detection onto the background replay worker cache so UI rendering performs zero filesystem or `PATH` probes.
+- Added the **Settings → Local Replays** card (with `--replays <PATH>` session override), **Matches** replay badges and **Has Replay** filter, and a **Review** replay sync strip with Timeline video playhead, auto-follow round transitions, `±0.5 s` per-replay sync offsets, and `V` / `Space` hotkeys.
+
 ## [1.1.0] - 2026-12-27
 
 ### Interactive Match Timeline

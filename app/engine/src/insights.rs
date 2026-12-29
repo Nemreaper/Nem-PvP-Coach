@@ -381,6 +381,7 @@ fn is_dismissed_by_matcher(
         text,
         triple_count,
         calibration_key,
+        |rec| rec.verdict,
     )
     .is_some_and(|idx| filter.calibration[idx].verdict == CalibrationVerdict::NotFair)
 }
@@ -425,10 +426,16 @@ fn missed_kick_round_mistake(k: &Kick, tip: String, confidence: &str) -> RoundMi
         ),
         _ => (
             format!("{}: {short}.", k.spell),
-            format!("{}: {}", k.spell, k.reason),
+            format!("{}: {}", k.spell, k.display_reason()),
         ),
     };
-    let tip = if tip.trim().is_empty() {
+    let tip = if tip.trim().is_empty()
+        || crate::analyze::has_deferred_channel_text(&tip)
+        || (k.precognition
+            && matches!(
+                outcome,
+                KickOutcome::Penance | KickOutcome::ChannelNoInterrupt { .. }
+            )) {
         crate::analyze::kick_tip(k)
     } else {
         tip
@@ -440,6 +447,7 @@ fn missed_kick_round_mistake(k: &Kick, tip: String, confidence: &str) -> RoundMi
         rule_slug: "kick.miss".into(),
         spell: Some(k.spell.clone()),
         actor: None,
+        target: k.target_participant.clone(),
         kind_title,
         text,
         tip,
@@ -474,6 +482,7 @@ fn death_round_mistake(d: &DeathFinding, include_actor: bool) -> RoundMistake {
         rule_slug: death_rule_slug(d.rule).into(),
         spell: Some(d.spell.clone()),
         actor: include_actor.then(|| d.actor.clone()),
+        target: Some(d.victim.clone()),
         kind_title,
         text: d.finding.fact.clone(),
         tip,
@@ -504,6 +513,31 @@ fn append_extra_ready_saves(m: &mut RoundMistake, primary: &DeathFinding, saves:
     }
 }
 
+fn resolve_slip_spell_name(r: &Round, sl: &Slip) -> Option<String> {
+    if !sl.spell_name.is_empty() {
+        return Some(sl.spell_name.clone());
+    }
+    if sl.spell_id == 0 {
+        return None;
+    }
+    if let Some(cd) = r.cooldowns.iter().find(|c| c.id == sl.spell_id) {
+        return Some(cd.spell.clone());
+    }
+    if let Some(d) = classes::find_spell_by_cast(sl.spell_id) {
+        return Some(d.name.to_string());
+    }
+    if let Some(d) = classes::all_death_saves()
+        .iter()
+        .find(|d| d.matches_cast(sl.spell_id) || d.matches_aura(sl.spell_id))
+    {
+        return Some(d.name.to_string());
+    }
+    if let Some(name) = slips::known_spell_name(sl.spell_id) {
+        return Some(name.to_string());
+    }
+    None
+}
+
 fn slip_round_mistake(r: &Round, sl: &Slip) -> RoundMistake {
     let category = if sl.rule == "cd.shelf" {
         resolve_cooldown_category(r, sl.spell_id, None)
@@ -520,18 +554,33 @@ fn slip_round_mistake(r: &Round, sl: &Slip) -> RoundMistake {
         "ctl.walled" => "WALLED",
         "ctl.wakeup" => "WOKE CC",
         "ctl.stacked" => "STACKED",
+        "ctl.blocked" => {
+            if sl.impact == MistakeImpact::Opportunity && sl.confidence.eq_ignore_ascii_case("low")
+            {
+                "CC COUNTERED"
+            } else {
+                "CC BLOCKED"
+            }
+        }
         "ctl.empty" => "EMPTY CC",
         "trk.calm" => "CALM TRINKET",
         "trk.held" => "HELD TRINKET",
         "clr.linger" => "NO CLEANSE",
         "clr.slow" => "SLOW CLEANSE",
+        "clr.curse" => "NO DECURSE",
+        "clr.curse_slow" => "SLOW DECURSE",
         "clr.haven" => "SANCTUARY",
+        "clr.haven_slow" => "LATE SANCTUARY",
         "sav.redline" => "LOW HP SAVE",
         "sav.double" => "DOUBLE SAVE",
+        "sav.avoid_cc" => "AVOID CC",
         "cd.shelf" => "SHELVED CD",
+        "brst.whiff" => "WHIFFED",
+        "brst.mitigated" => "INTO DR",
         "brst.sealed" => "SEALED",
         "brst.bounce" => "REFLECTED",
-        "brst.evade" => "AVOIDED",
+        "brst.evade" => "DODGED",
+        "brst.parry" => "PARRIED",
         "brst.solo" => "SOLO BURST",
         _ => "SLIP",
     };
@@ -548,8 +597,9 @@ fn slip_round_mistake(r: &Round, sl: &Slip) -> RoundMistake {
         category,
         impact: sl.impact,
         rule_slug: sl.rule.clone(),
-        spell: None,
+        spell: resolve_slip_spell_name(r, sl),
         actor: None,
+        target: sl.target.clone(),
         kind_title,
         text: sl.fact.clone(),
         tip,
@@ -626,6 +676,7 @@ fn project_owner_mistakes<'a>(
                     rule_slug: "cd.unused".into(),
                     spell: Some(spell.clone()),
                     actor: None,
+                    target: None,
                     kind_title: format!("{spell} unused"),
                     text: text.clone(),
                     tip,
@@ -646,17 +697,42 @@ fn project_owner_mistakes<'a>(
                     if filter.muted_rules.contains("kick.miss") {
                         continue;
                     }
+                    let outcome = k.resolved_outcome();
                     if matches!(
-                        k.resolved_outcome(),
-                        KickOutcome::Immune | KickOutcome::TeammateFirst
+                        outcome,
+                        KickOutcome::Immune | KickOutcome::TeammateFirst | KickOutcome::Unknown
                     ) {
                         continue;
                     }
-                    non_death.push(missed_kick_round_mistake(k, f.tip.clone(), &f.confidence));
+                    let deferred_channel = crate::analyze::is_deferred_channel_kick(k)
+                        || crate::analyze::has_deferred_channel_text(&f.tip)
+                        || crate::analyze::has_deferred_channel_text(&f.fact);
+                    if deferred_channel {
+                        if !k.precognition {
+                            continue;
+                        }
+                        let mut nk = k.clone();
+                        nk.outcome = Some(KickOutcome::NoInterrupt);
+                        nk.reason = "No interrupt logged. The target gained Precognition.".into();
+                        non_death.push(missed_kick_round_mistake(
+                            &nk,
+                            String::new(),
+                            &f.confidence,
+                        ));
+                        continue;
+                    }
+                    let conf = if matches!(outcome, KickOutcome::CastActiveNoInterrupt { .. }) {
+                        "Low"
+                    } else {
+                        &f.confidence
+                    };
+                    non_death.push(missed_kick_round_mistake(k, f.tip.clone(), conf));
                 }
             }
             FindingKind::Other => {
-                if filter.muted_rules.contains("other") {
+                if filter.muted_rules.contains("other")
+                    || crate::analyze::is_retired_untyped_finding(f)
+                {
                     continue;
                 }
                 let tip = if f.tip.trim().is_empty() {
@@ -672,6 +748,7 @@ fn project_owner_mistakes<'a>(
                     rule_slug: "other".into(),
                     spell: None,
                     actor: None,
+                    target: None,
                     kind_title: "Other".into(),
                     text: f.fact.clone(),
                     tip,
@@ -687,31 +764,49 @@ fn project_owner_mistakes<'a>(
         }
     }
     if !filter.muted_rules.contains("kick.miss") {
-        let total_kicks = r.kicks.len();
-        let landed_kicks = r.kicks.iter().filter(|k| k.landed).count();
-        let low_kick_accuracy = total_kicks > 0 && landed_kicks * 4 < total_kicks * 3;
+        // Director D3: promote every provable no-lockout kick regardless of overall kick accuracy.
+        // Keep Unknown, Immune, and TeammateFirst strictly excluded, and r.possible separate.
         for (ki, k) in r.kicks.iter().enumerate() {
             if k.landed || emitted_kicks[ki] {
                 continue;
             }
             let outcome = k.resolved_outcome();
-            if matches!(outcome, KickOutcome::Immune | KickOutcome::TeammateFirst) {
+            if matches!(
+                outcome,
+                KickOutcome::Immune | KickOutcome::TeammateFirst | KickOutcome::Unknown
+            ) {
                 continue;
             }
-            let promote = k.precognition
-                || matches!(outcome, KickOutcome::Late { .. })
-                || (low_kick_accuracy
-                    && matches!(
-                        outcome,
-                        KickOutcome::StoppedCast { .. } | KickOutcome::CastActiveNoInterrupt { .. }
-                    ));
+            if crate::analyze::is_deferred_channel_kick(k) {
+                if k.precognition {
+                    let mut nk = k.clone();
+                    nk.outcome = Some(KickOutcome::NoInterrupt);
+                    nk.reason = "No interrupt logged. The target gained Precognition.".into();
+                    non_death.push(missed_kick_round_mistake(&nk, String::new(), "Medium"));
+                }
+                continue;
+            }
+            let promote = matches!(
+                outcome,
+                KickOutcome::Late { .. }
+                    | KickOutcome::StoppedCast { .. }
+                    | KickOutcome::CastActiveNoInterrupt { .. }
+                    | KickOutcome::NoRecentCast
+            ) || (matches!(outcome, KickOutcome::NoInterrupt) && k.precognition);
             if promote {
-                non_death.push(missed_kick_round_mistake(k, String::new(), "Medium"));
+                let conf = if matches!(outcome, KickOutcome::CastActiveNoInterrupt { .. }) {
+                    "Low"
+                } else {
+                    "Medium"
+                };
+                non_death.push(missed_kick_round_mistake(k, String::new(), conf));
             }
         }
     }
     for sl in &r.slips {
-        if filter.muted_rules.contains(&sl.rule) {
+        if filter.muted_rules.contains(&sl.rule)
+            || !crate::analyze::is_supported_blocked_control_slip(sl)
+        {
             continue;
         }
         non_death.push(slip_round_mistake(r, sl));
@@ -2208,6 +2303,7 @@ mod tests {
                 impact: MistakeImpact::High,
                 confidence: "High".into(),
                 spell_id: 1833,
+                spell_name: "Cheap Shot".into(),
                 target: None,
                 fact: "Cheap Shot did nothing. Frost Mage had already taken two stuns.".into(),
                 tip: "Wait for stun reset.".into(),
@@ -2218,6 +2314,7 @@ mod tests {
                 impact: MistakeImpact::High,
                 confidence: "High".into(),
                 spell_id: 360194,
+                spell_name: "Deathmark".into(),
                 target: None,
                 fact: "Deathmark hit Ice Block on Frost Mage. The target had been in Ice Block for 1.2 s.".into(),
                 tip: "Hold Deathmark.".into(),
@@ -2351,6 +2448,7 @@ mod tests {
             impact: MistakeImpact::High,
             confidence: "High".into(),
             spell_id: 1833,
+            spell_name: "Cheap Shot".into(),
             target: None,
             fact: "Slip fact.".into(),
             tip: "Slip tip.".into(),

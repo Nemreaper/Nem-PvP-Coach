@@ -122,6 +122,7 @@ fn combo(ui: &mut Ui, id: &str, text: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn filters(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
+    let show_replay_filter = app.replays_dir.is_some() || app.replays.diagnostics().indexed > 0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.spacing_mut().interact_size.y = 32.0;
@@ -158,6 +159,9 @@ fn filters(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
         if chip(ui, "Has Mistakes", f.mistakes_only) {
             f.mistakes_only = !f.mistakes_only;
         }
+        if show_replay_filter && chip(ui, "Has Replay", f.has_replay) {
+            f.has_replay = !f.has_replay;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let label = if f.oldest_first {
                 "Oldest first"
@@ -185,6 +189,12 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
     let mut open: Option<(usize, Option<usize>)> = None;
     let mut star = None;
     let mut export_idx: Option<usize> = None;
+    let player_label: &'static str = app
+        .replays
+        .cached_backend()
+        .and_then(|res| res.as_ref().ok())
+        .map(|b| b.pill_label())
+        .unwrap_or_else(|| app.replay_player.label());
     egui::ScrollArea::vertical()
         .id_salt("matches")
         .auto_shrink([false, false])
@@ -289,12 +299,22 @@ fn list(app: &mut App, ui: &mut Ui, cache: &MatchesCache) {
                             );
                             let star_resp =
                                 ui.interact(star_rect, row_id.with("star"), Sense::click());
+                            let replay_file_name = app.replays.matched_for(&m.id).map(|mr| {
+                                mr.replay
+                                    .video_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| {
+                                        mr.replay.video_path.to_string_lossy().into_owned()
+                                    })
+                            });
                             let seg_click = row(
                                 ui,
                                 rect,
                                 m,
                                 row_id,
                                 *mistake_count,
+                                replay_file_name.as_deref().map(|f| (player_label, f)),
                                 selected,
                                 resp.hovered() || star_resp.hovered(),
                                 resp.has_focus(),
@@ -437,6 +457,7 @@ fn row(
     m: &Match,
     row_id: egui::Id,
     mistake_count: usize,
+    matched_replay: Option<(&str, &str)>,
     selected: bool,
     hovered: bool,
     focused: bool,
@@ -565,7 +586,11 @@ fn row(
 
     let coach_w = if narrow { 112.0 } else { 124.0 };
     let coach_x = rect.right() - if narrow { 222.0 } else { 268.0 };
-    let enemies_limit = coach_x - 10.0;
+    let enemies_limit = if matched_replay.is_some() {
+        coach_x - 36.0
+    } else {
+        coach_x - 10.0
+    };
     if let Some(r) = m.rounds.first() {
         let total_enemies = r.enemies.len();
         let mut shown_enemies = 0usize;
@@ -602,6 +627,26 @@ fn row(
             ui.interact(badge_rect, row_id.with("enemy-more"), Sense::hover())
                 .on_hover_text(format!("{prefix}{all_names}"));
         }
+    }
+
+    if let Some((player_name, file_name)) = matched_replay {
+        let replay_r = Rect::from_min_size(pos2(coach_x - 28.0, y - 11.0), vec2(22.0, 22.0));
+        p.rect_filled(replay_r, 4.0, WELL);
+        p.rect_stroke(
+            replay_r,
+            4.0,
+            Stroke::new(1.0, INFO.gamma_multiply(0.55)),
+            StrokeKind::Inside,
+        );
+        let c = replay_r.center();
+        let tri = vec![
+            pos2(c.x - 3.0, c.y - 4.5),
+            pos2(c.x - 3.0, c.y + 4.5),
+            pos2(c.x + 4.5, c.y),
+        ];
+        p.add(egui::Shape::convex_polygon(tri, INFO, Stroke::NONE));
+        ui.interact(replay_r, row_id.with("replay-badge"), Sense::hover())
+            .on_hover_text(format!("Local replay ({player_name}): {file_name}"));
     }
 
     let n = mistake_count;
@@ -862,5 +907,177 @@ mod tests {
             "scrolling m-2 off-screen must never attach its menu to m-5: {:?}",
             f5.open_menus
         );
+    }
+
+    #[test]
+    fn t04_matches_has_replay_filter_cache_invalidation_and_badge_non_overlap() {
+        let base = std::env::temp_dir().join(format!("mc-t04-matches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let rdir = base.join("replays");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&rdir).unwrap();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let args = crate::Args {
+            no_detect: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&cc, args, data.clone(), std::time::Instant::now());
+
+        let mk_spec = |id, class: &str, name: &str| engine::Spec {
+            id,
+            class: class.into(),
+            name: name.into(),
+        };
+        let m_linked = Match {
+            id: "m-linked".into(),
+            date: "12/14/2026 15:13:20.450-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map: "Nagrand Arena".into(),
+            own: mk_spec(254, "Hunter", "Marksmanship"),
+            duration_ms: 120_000,
+            complete: true,
+            result: Outcome::Win,
+            rounds: vec![engine::Round {
+                id: "r1".into(),
+                date: "12/14/2026 15:13:20.450-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map: "Nagrand Arena".into(),
+                map_id: 1505,
+                duration_ms: 120_000,
+                complete: true,
+                result: Outcome::Win,
+                own: mk_spec(254, "Hunter", "Marksmanship"),
+                enemies: vec![
+                    mk_spec(63, "Mage", "Fire"),
+                    mk_spec(261, "Rogue", "Subtlety"),
+                    mk_spec(256, "Priest", "Discipline"),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let m_plain = Match {
+            id: "m-plain".into(),
+            date: "12/14/2026 17:00:00.000-8".into(),
+            bracket: engine::Bracket::Arena3v3,
+            map: "Blade's Edge Arena".into(),
+            own: mk_spec(254, "Hunter", "Marksmanship"),
+            duration_ms: 95_000,
+            complete: true,
+            result: Outcome::Loss,
+            rounds: vec![engine::Round {
+                id: "r2".into(),
+                date: "12/14/2026 17:00:00.000-8".into(),
+                bracket: engine::Bracket::Arena3v3,
+                map: "Blade's Edge Arena".into(),
+                map_id: 1672,
+                duration_ms: 95_000,
+                complete: true,
+                result: Outcome::Loss,
+                own: mk_spec(254, "Hunter", "Marksmanship"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.report.matches = vec![m_linked.into(), m_plain.into()];
+        app.caches.bump_report();
+
+        let render_matches =
+            |app: &mut App, size: egui::Vec2| -> (String, Vec<(String, Rect)>, Vec<Rect>) {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(BG))
+                        .show(ui, |ui| show(app, ui));
+                });
+                out.textures_delta.clear();
+                let mut text = String::new();
+                let mut text_rects = Vec::new();
+                let mut play_badges = Vec::new();
+                fn walk(
+                    shape: &egui::Shape,
+                    text: &mut String,
+                    rects: &mut Vec<(String, Rect)>,
+                    badges: &mut Vec<Rect>,
+                ) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            let s = t.galley.text().to_string();
+                            let r = Rect::from_min_size(t.pos, t.galley.size());
+                            text.push_str(&s);
+                            text.push('\n');
+                            rects.push((s, r));
+                        }
+                        egui::Shape::Path(path) if path.fill == INFO && path.points.len() == 3 => {
+                            let bounds = Rect::from_points(&path.points);
+                            badges.push(Rect::from_center_size(bounds.center(), vec2(22.0, 22.0)));
+                        }
+                        egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, text, rects, badges)),
+                        _ => {}
+                    }
+                }
+                out.shapes
+                    .iter()
+                    .for_each(|s| walk(&s.shape, &mut text, &mut text_rects, &mut play_badges));
+                (text, text_rects, play_badges)
+            };
+
+        // 1. Unconfigured folder & 0 indexed -> "Has Replay" chip hidden.
+        let (txt_none, _, badges_none) = render_matches(&mut app, vec2(1180.0, 720.0));
+        assert!(
+            !txt_none.contains("Has Replay"),
+            "Has Replay chip must stay hidden when unconfigured and 0 indexed"
+        );
+        assert!(badges_none.is_empty());
+
+        // 2. Add matching sidecar + mp4 and set replay folder -> chip appears, cache invalidates.
+        std::fs::write(rdir.join("2026-12-14_15-13-20_-_3v3.mp4"), b"mp4").unwrap();
+        std::fs::write(
+            rdir.join("2026-12-14_15-13-20_-_3v3.json"),
+            r#"{"category":"3v3","zoneID":1505,"start":1797290000000,"duration":123.0}"#,
+        )
+        .unwrap();
+        let gen_before = app.replays.replay_gen();
+        app.set_replays_folder(Some(rdir.clone()));
+        let start = std::time::Instant::now();
+        while !app.replays.is_scan_idle() {
+            app.poll(1.0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll(1.0);
+        assert!(app.replays.replay_gen() > gen_before);
+        assert_eq!(app.visible().len(), 2);
+
+        app.filters.has_replay = true;
+        assert_eq!(app.visible(), vec![0]);
+        assert_eq!(app.ensure_matches_cache().visible, vec![0]);
+        app.filters.has_replay = false;
+
+        // 3. Verify "Has Replay" chip and vector play badge non-overlap at both 1180x720 and 1440x900.
+        for size in [vec2(1180.0, 720.0), vec2(1440.0, 900.0)] {
+            let (txt, rects, badges) = render_matches(&mut app, size);
+            assert!(txt.contains("Has Replay"), "missing Has Replay at {size:?}");
+            assert_eq!(badges.len(), 1, "expected 1 replay play badge at {size:?}");
+            let badge_box = badges[0];
+            for (label, r) in &rects {
+                // Check same row vertically.
+                if (r.center().y - badge_box.center().y).abs() < 20.0 {
+                    assert!(
+                        !badge_box.intersects(*r),
+                        "replay badge {badge_box:?} overlapped text {label:?} ({r:?}) at {size:?}"
+                    );
+                }
+            }
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

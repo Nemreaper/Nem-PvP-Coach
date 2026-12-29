@@ -81,6 +81,17 @@ fn cli_import_and_load_preserve_warnings_and_typed_wire_contract() {
     assert_eq!(loaded.matches.len(), 1);
     assert_eq!(loaded.warnings.len(), parsed.warnings.len());
     assert_eq!(loaded.typed_warnings.len(), parsed.typed_warnings.len());
+    assert_eq!(
+        loaded.matches[0].rounds[0].rules,
+        (engine::RULE_VERSION, engine::DATA_REVISION)
+    );
+    // Verify additive Kick.target_participant round-trips cleanly across CLI JSON wire.
+    assert!(
+        loaded.matches[0].rounds[0].kicks[0]
+            .target_participant
+            .is_some(),
+        "roster kick must populate additive target_participant in CLI JSON wire"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

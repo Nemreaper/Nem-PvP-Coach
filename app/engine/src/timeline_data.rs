@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn rule_version_is_9_and_legacy_v7_round_deserializes_with_timeline_none() {
-        assert_eq!(RULE_VERSION, 9);
+        assert_eq!(RULE_VERSION, 10);
         assert_eq!(DATA_REVISION, 5);
         let legacy_json = r#"{
             "id": "1764550800000-1505-3v3",
