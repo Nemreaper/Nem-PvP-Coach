@@ -566,7 +566,7 @@ pub struct Settings {
     /// Built-in local recording opt-in toggle (`false` on first launch, `D3`).
     #[serde(default)]
     pub recording_enabled: bool,
-    /// Optional explicit folder for native recordings (`None` = `<OS Videos>\Nem PvP Coach` when not under `--no-detect`).
+    /// Optional explicit folder for native recordings (`None` = `<OS Videos>\Nem-PvP-Coach` when not under `--no-detect`).
     #[serde(default)]
     pub recording_dir: Option<PathBuf>,
     #[serde(default)]

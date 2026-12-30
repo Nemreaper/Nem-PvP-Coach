@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use std::sync::atomic::Ordering;
 
-pub const TOP_H: f32 = 54.0;
+pub const TOP_H: f32 = 52.0;
 const TABS: [(Page, &str); 4] = [
     (Page::Matches, "Matches"),
     (Page::Review, "Review"),
@@ -170,17 +170,40 @@ impl App {
         p.rect_filled(bar, 0.0, RAIL);
         p.hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, BORDER));
         let y = bar.center().y;
-        hex_logo(&p, pos2(bar.left() + 39.0, y), 28.0);
-        let mut x = bar.left() + 65.0;
-        for (word, color) in [("NEM ", INK), ("PVP ", ORANGE), ("COACH", INK)] {
-            let g = p.layout_job(job(word, display(16.0), color, 1.3));
+        let icon_rect = Rect::from_min_size(pos2(bar.left() + 16.0, y - 14.0), vec2(28.0, 28.0));
+        p.image(
+            self.brand_icon.id(),
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        let mut x = icon_rect.right() + 10.0;
+        for (word, color) in [("Nem ", INK), ("PvP Coach", ORANGE)] {
+            let g = p.layout_job(job(word, display(16.0), color, 0.3));
             let w = g.size().x;
             p.galley(pos2(x, y - g.size().y / 2.0), g, color);
             x += w;
         }
-        // Four tabs, centred.
-        let w = 97.0;
-        let left = bar.center().x - w * 2.0;
+        // Four tabs in a recessed #090909 pill container, centred.
+        let tab_w = 92.0;
+        let tab_gap = 4.0;
+        let tab_pad = 3.0;
+        let tab_h = 32.0;
+        let tabs_w = tab_w * TABS.len() as f32
+            + tab_gap * (TABS.len().saturating_sub(1)) as f32
+            + tab_pad * 2.0;
+        let left = bar.center().x - tabs_w / 2.0;
+        let tabs_well = Rect::from_min_size(
+            pos2(left, y - (tab_h + tab_pad * 2.0) / 2.0),
+            vec2(tabs_w, tab_h + tab_pad * 2.0),
+        );
+        p.rect_filled(tabs_well, 8.0, WELL);
+        p.rect_stroke(
+            tabs_well,
+            8.0,
+            Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Inside,
+        );
 
         // Quiet built-in recording pill (`ARMED` or `REC MM:SS`) strictly when actively armed or
         // recording, placed in the open left lane between brand (`x`) and centered tabs (`left`)
@@ -200,12 +223,7 @@ impl App {
                         .as_secs();
                     let mins = secs / 60;
                     let rem = secs % 60;
-                    Some((
-                        format!("REC {mins:02}:{rem:02}"),
-                        LOSS,
-                        egui::Color32::from_rgb(0x2A, 0x18, 0x1D),
-                        LOSS,
-                    ))
+                    Some((format!("REC {mins:02}:{rem:02}"), LOSS, LOSS_BG, LOSS))
                 }
                 _ => None,
             }
@@ -253,52 +271,67 @@ impl App {
             }
         }
         for (i, (page, name)) in TABS.into_iter().enumerate() {
-            let r =
-                Rect::from_min_size(pos2(left + w * i as f32, bar.top()), vec2(w, bar.height()));
+            let r = Rect::from_min_size(
+                pos2(
+                    tabs_well.left() + tab_pad + (tab_w + tab_gap) * i as f32,
+                    tabs_well.top() + tab_pad,
+                ),
+                vec2(tab_w, tab_h),
+            );
             let resp = ui
                 .interact(r, ui.scope_id().with(("tab", i)), egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let on = self.page == page;
             if on {
+                p.rect_filled(r, 6.0, ORANGE_BG);
                 p.rect_filled(
                     Rect::from_min_max(
-                        pos2(r.left() + 2.0, r.bottom() - 2.0),
-                        pos2(r.right() - 2.0, r.bottom()),
+                        pos2(r.left() + 6.0, r.bottom() - 2.0),
+                        pos2(r.right() - 6.0, r.bottom()),
                     ),
-                    0.0,
+                    1.0,
                     ORANGE,
                 );
+            } else if resp.hovered() {
+                p.rect_filled(r, 6.0, SURFACE2);
             }
             if resp.has_focus() {
                 p.rect_stroke(
-                    r.shrink2(vec2(3.0, 6.0)),
-                    4.0,
+                    r.shrink(1.0),
+                    6.0,
                     Stroke::new(1.5, ORANGE_HI),
                     egui::StrokeKind::Inside,
                 );
             }
-            let color = if on || resp.hovered() { INK } else { INK2 };
+            let color = if on || resp.hovered() { INK } else { MUTED };
             p.text(r.center(), Align2::CENTER_CENTER, name, semi(14.0), color);
             if resp.clicked() {
                 self.page = page;
             }
         }
-        // Refresh, then the watch state to its left.
+        // Quiet ghost utility controls: Refresh, then the watch state to its left.
         let button = Rect::from_min_max(
-            pos2(bar.right() - 92.0, y - 14.0),
-            pos2(bar.right() - 24.0, y + 14.0),
+            pos2(bar.right() - 88.0, y - 14.0),
+            pos2(bar.right() - 16.0, y + 14.0),
         );
         let resp = ui
             .interact(button, ui.scope_id().with("refresh"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let fill = if resp.hovered() { SURFACE2 } else { SURFACE };
-        p.rect_filled(button, 5.0, fill);
+        if resp.hovered() {
+            p.rect_filled(button, 6.0, SURFACE_HI);
+        }
         p.rect_stroke(
             button,
-            5.0,
+            6.0,
             Stroke::new(
                 if resp.has_focus() { 1.5 } else { 1.0 },
-                if resp.has_focus() { ORANGE_HI } else { BORDER },
+                if resp.has_focus() {
+                    ORANGE_HI
+                } else if resp.hovered() {
+                    BORDER_HI
+                } else {
+                    BORDER
+                },
             ),
             egui::StrokeKind::Inside,
         );
@@ -307,7 +340,7 @@ impl App {
             Align2::CENTER_CENTER,
             "Refresh",
             body(13.0),
-            INK,
+            if resp.hovered() { INK } else { INK2 },
         );
         if resp.clicked() {
             self.refresh();
@@ -320,18 +353,18 @@ impl App {
         };
         let g = p.layout_no_wrap(text, body(13.0), INK2);
         let pill = Rect::from_min_max(
-            pos2(button.left() - 14.0 - g.size().x - 34.0, y - 14.0),
-            pos2(button.left() - 14.0, y + 14.0),
+            pos2(button.left() - 10.0 - g.size().x - 32.0, y - 14.0),
+            pos2(button.left() - 10.0, y + 14.0),
         );
-        p.rect_filled(pill, 5.0, SURFACE);
+        p.rect_filled(pill, 6.0, WELL);
         p.rect_stroke(
             pill,
-            5.0,
+            6.0,
             Stroke::new(1.0, BORDER),
             egui::StrokeKind::Inside,
         );
-        p.circle_filled(pos2(pill.left() + 15.0, y), 4.0, dot);
-        p.galley(pos2(pill.left() + 25.0, y - g.size().y / 2.0), g, INK2);
+        p.circle_filled(pos2(pill.left() + 14.0, y), 4.0, dot);
+        p.galley(pos2(pill.left() + 24.0, y - g.size().y / 2.0), g, INK2);
         ui.interact(pill, ui.scope_id().with("status"), egui::Sense::hover())
             .on_hover_text(&self.status);
 
@@ -339,13 +372,7 @@ impl App {
         if let Some(upd_text) = self.updater.pill_text() {
             let is_err = matches!(self.updater.status, UpdateStatus::Error { .. });
             let (dot_col, fg, bg, border_idle, border_hi) = if is_err {
-                (
-                    LOSS,
-                    LOSS,
-                    egui::Color32::from_rgb(0x2A, 0x18, 0x1D),
-                    LOSS,
-                    LOSS,
-                )
+                (LOSS, LOSS, LOSS_BG, LOSS, LOSS)
             } else {
                 (ORANGE, ORANGE_HI, ORANGE_BG, ORANGE, ORANGE_HI)
             };
@@ -395,9 +422,8 @@ impl App {
             return;
         }
 
-        let err_fill = egui::Color32::from_rgb(0x2A, 0x18, 0x1D);
         let (fill, border) = match &status {
-            UpdateStatus::Error { .. } => (err_fill, LOSS),
+            UpdateStatus::Error { .. } => (LOSS_BG, LOSS),
             _ => (SURFACE2, BORDER_HI),
         };
 

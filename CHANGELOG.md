@@ -2,6 +2,17 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.4.1] - 2026-12-29
+
+### Nem-Obsidian Suite Panel Polish
+- Adopted the darker canonical Nem-Obsidian neutral surface ladder (`#090909`–`#262626`) and standardized `52px` top-bar chrome with a `28×28` machined obsidian icon and recessed `#090909` tab pill while preserving layout, typography, WoW class colors, W/L indicators, Blaze Orange Mistakes, and Review severity badges.
+
+### In-App mpv Download Fix
+- Configured `rustls::crypto::ring::default_provider()` in `mpv_installer.rs` to fix the stuck `0.0 MB` download panic, and added two-layer dead-thread recovery so failed downloads transition cleanly to an Error state with Retry.
+
+### Default Recordings Folder (`Videos\Nem-PvP-Coach`)
+- Pre-filled the OS `<Videos>\Nem-PvP-Coach` default recordings folder for new users (editable), preserved legacy v1.4.0 `"Nem PvP Coach"` recordings via multi-root scanning without silently moving or deleting videos, and added shared WarcraftRecorder folder deduplication plus native-only storage-cap pruning.
+
 ## [1.4.0] - 2026-12-29
 
 ### Built-In Local Gameplay Recording (Windows)

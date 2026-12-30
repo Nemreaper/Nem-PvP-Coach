@@ -93,43 +93,6 @@ pub fn pill(
     p.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
 }
 
-/// The six-bar hex mark from L3, drawn with the painter. No game art.
-pub fn hex_logo(p: &Painter, center: Pos2, size: f32) {
-    let s = size / 64.0;
-    let at = |x: f32, y: f32| pos2(center.x + (x - 32.0) * s, center.y + (y - 32.0) * s);
-    p.add(Shape::convex_polygon(
-        [
-            (18., 6.),
-            (46., 6.),
-            (58., 32.),
-            (46., 58.),
-            (18., 58.),
-            (6., 32.),
-        ]
-        .iter()
-        .map(|&(x, y)| at(x, y))
-        .collect(),
-        WELL,
-        Stroke::NONE,
-    ));
-    let bar = Stroke::new(5.5 * s, ORANGE);
-    for (a, b) in [
-        ((21., 8.), (43., 8.)),
-        ((48., 12.), (57., 29.)),
-        ((57., 35.), (48., 52.)),
-        ((43., 56.), (21., 56.)),
-        ((16., 52.), (7., 35.)),
-        ((7., 29.), (16., 12.)),
-    ] {
-        p.line_segment([at(a.0, a.1), at(b.0, b.1)], bar);
-    }
-    // "N": two posts and a diagonal.
-    p.rect_filled(Rect::from_two_pos(at(20., 20.), at(26., 44.)), 0.0, INK);
-    p.rect_filled(Rect::from_two_pos(at(38., 20.), at(44., 44.)), 0.0, INK);
-    p.line_segment([at(23., 21.), at(41., 43.)], Stroke::new(6.0 * s, INK));
-    p.line_segment([at(25., 20.), at(39., 44.)], Stroke::new(2.5 * s, ORANGE));
-}
-
 /// A card: the primary surface with its hairline border.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()

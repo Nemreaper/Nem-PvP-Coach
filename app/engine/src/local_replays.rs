@@ -674,63 +674,72 @@ fn canonical_dedup_key(path: &Path) -> String {
     }
 }
 
-/// Scan both the optional native recordings folder and optional WarcraftRecorder folder with
-/// per-root error isolation (`F3`).
-///
-/// - `io::ErrorKind::NotFound` on either root yields an empty list with `None` error.
-/// - Any other I/O error records only that root's error without erasing the other root's library.
-/// - Overlapping paths are deduplicated by canonical `.mp4` path while preserving true file-level
-///   `ReplaySource` parsed from each sidecar JSON.
-pub fn scan_dirs(native_dir: Option<&Path>, wr_dir: Option<&Path>) -> DualScanResult {
-    // Check whether both configured paths point to the exact same existing directory so
-    // diagnostics are not double-counted.
-    let same_dir = match (native_dir, wr_dir) {
-        (Some(a), Some(b)) => match (fs::canonicalize(a), fs::canonicalize(b)) {
-            (Ok(ca), Ok(cb)) => canonical_dedup_key(&ca) == canonical_dedup_key(&cb),
-            _ => a == b,
-        },
-        _ => false,
-    };
-
-    let scan_one = |dir: Option<&Path>| -> (Option<ReplayIndex>, Option<String>) {
-        let Some(d) = dir else {
-            return (None, None);
-        };
-        match scan_dir(d) {
-            Ok(idx) => (Some(idx), None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
-            Err(e) => (None, Some(e.to_string())),
-        }
-    };
-
-    if same_dir {
-        let (idx, err) = scan_one(native_dir);
-        return DualScanResult {
-            index: idx.unwrap_or_default(),
-            native_error: err.clone(),
-            wr_error: err,
-        };
+fn canonical_dir_key(dir: &Path) -> String {
+    match fs::canonicalize(dir) {
+        Ok(c) => canonical_dedup_key(&c),
+        Err(_) => canonical_dedup_key(dir),
     }
+}
 
-    let (native_idx, native_error) = scan_one(native_dir);
-    let (wr_idx, wr_error) = scan_one(wr_dir);
-
-    let mut seen: HashSet<String> = HashSet::new();
+/// Scan one or more optional native recording folders plus an optional WarcraftRecorder folder
+/// with per-root error isolation (`F3`).
+///
+/// - `io::ErrorKind::NotFound` on any root yields an empty list with `None` error.
+/// - Any other I/O error records only that root's error without erasing other roots' libraries.
+/// - Overlapping/shared directories (e.g., `replays_dir == recording_dir`) are scanned strictly
+///   once so diagnostics are never double-counted, and replays are deduplicated by canonical `.mp4`
+///   path while preserving true file-level `ReplaySource` parsed from each sidecar JSON.
+pub fn scan_dirs_multi(native_dirs: &[&Path], wr_dir: Option<&Path>) -> DualScanResult {
+    let mut scanned_dir_keys: HashSet<String> = HashSet::new();
+    let mut seen_videos: HashSet<String> = HashSet::new();
     let mut replays: Vec<LocalReplay> = Vec::new();
     let mut diagnostics = ReplayScanDiagnostics::default();
+    let mut native_error: Option<String> = None;
+    let mut wr_error: Option<String> = None;
 
-    for idx in [native_idx, wr_idx].into_iter().flatten() {
+    let mut merge_index = |idx: ReplayIndex| {
         diagnostics.skipped_missing_mp4 += idx.diagnostics.skipped_missing_mp4;
         diagnostics.skipped_non_pvp_or_clip += idx.diagnostics.skipped_non_pvp_or_clip;
         diagnostics.skipped_deleted += idx.diagnostics.skipped_deleted;
         diagnostics.skipped_missing_start += idx.diagnostics.skipped_missing_start;
         diagnostics.skipped_invalid += idx.diagnostics.skipped_invalid;
         diagnostics.entry_cap_reached |= idx.diagnostics.entry_cap_reached;
-
         for replay in idx.replays {
             let key = canonical_dedup_key(&replay.video_path);
-            if seen.insert(key) {
+            if seen_videos.insert(key) {
                 replays.push(replay);
+            }
+        }
+    };
+
+    let wr_key = wr_dir.map(canonical_dir_key);
+    for &dir in native_dirs {
+        let dir_key = canonical_dir_key(dir);
+        if !scanned_dir_keys.insert(dir_key.clone()) {
+            continue;
+        }
+        match scan_dir(dir) {
+            Ok(idx) => merge_index(idx),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = e.to_string();
+                if wr_key.as_deref() == Some(dir_key.as_str()) && wr_error.is_none() {
+                    wr_error = Some(msg.clone());
+                }
+                if native_error.is_none() {
+                    native_error = Some(msg);
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = wr_dir {
+        let dir_key = wr_key.unwrap_or_else(|| canonical_dir_key(dir));
+        if scanned_dir_keys.insert(dir_key) {
+            match scan_dir(dir) {
+                Ok(idx) => merge_index(idx),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => wr_error = Some(e.to_string()),
             }
         }
     }
@@ -745,6 +754,20 @@ pub fn scan_dirs(native_dir: Option<&Path>, wr_dir: Option<&Path>) -> DualScanRe
         },
         native_error,
         wr_error,
+    }
+}
+
+/// Scan both the optional native recordings folder and optional WarcraftRecorder folder with
+/// per-root error isolation (`F3`).
+///
+/// - `io::ErrorKind::NotFound` on either root yields an empty list with `None` error.
+/// - Any other I/O error records only that root's error without erasing the other root's library.
+/// - Overlapping paths are deduplicated by canonical `.mp4` path while preserving true file-level
+///   `ReplaySource` parsed from each sidecar JSON.
+pub fn scan_dirs(native_dir: Option<&Path>, wr_dir: Option<&Path>) -> DualScanResult {
+    match native_dir {
+        Some(dir) => scan_dirs_multi(&[dir], wr_dir),
+        None => scan_dirs_multi(&[], wr_dir),
     }
 }
 
@@ -818,35 +841,51 @@ pub fn set_native_sidecar_pinned(sidecar_path: &Path, pinned: bool) -> io::Resul
     Ok(pinned)
 }
 
-/// Enforce `cap_bytes` strictly on native `Nem-PvP-Coach` recordings inside `dir`, deleting the
-/// oldest unpinned, non-active native pairs first (`.mp4` deleted before `.json` so partial
-/// failures never leave unindexed orphan `.mp4` files).
+/// Enforce `cap_bytes` strictly on native `Nem-PvP-Coach` recordings across one or more
+/// directories (e.g. default `<Videos>\Nem-PvP-Coach` plus legacy v1.4.0 `<Videos>\Nem PvP Coach`),
+/// deleting the oldest unpinned, non-active native pairs first (`.mp4` deleted before `.json` so
+/// partial failures never leave unindexed orphan `.mp4` files).
 ///
-/// - Treats `io::ErrorKind::NotFound` on `dir` as zero usage (`Ok(PruneOutcome::default())`).
+/// - Treats `io::ErrorKind::NotFound` on any directory as zero usage.
 /// - Never deletes WarcraftRecorder pairs, pinned native pairs, or orphan `.mp4` files lacking
 ///   verified native sidecars, and respects `MAX_SCAN_ENTRIES`.
 /// - `active_video_path` explicitly protects live `mpv` IPC playback sessions; non-IPC players
 ///   (`ffplay`, `VLC`, `OS Default`) do not expose their active file path and rely on OS file
 ///   locks plus per-file error continuation (`delete_errors`).
-pub fn prune_native_recordings(
-    dir: &Path,
+pub fn prune_native_recordings_in_dirs(
+    dirs: &[&Path],
     cap_bytes: u64,
     extra_pinned_stems: &BTreeSet<String>,
     active_video_path: Option<&Path>,
 ) -> io::Result<PruneOutcome> {
-    let index = match scan_dir(dir) {
-        Ok(idx) => idx,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PruneOutcome::default()),
-        Err(e) => return Err(e),
-    };
+    let mut scanned_dir_keys: HashSet<String> = HashSet::new();
+    let mut seen_videos: HashSet<String> = HashSet::new();
+    let mut native_replays: Vec<LocalReplay> = Vec::new();
+    let mut entry_cap_reached = false;
+
+    for &dir in dirs {
+        let dir_key = canonical_dir_key(dir);
+        if !scanned_dir_keys.insert(dir_key) {
+            continue;
+        }
+        let index = match scan_dir(dir) {
+            Ok(idx) => idx,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        entry_cap_reached |= index.diagnostics.entry_cap_reached;
+        for replay in index.replays {
+            if replay.source != ReplaySource::NemPvPCoach {
+                continue;
+            }
+            let key = canonical_dedup_key(&replay.video_path);
+            if seen_videos.insert(key) {
+                native_replays.push(replay);
+            }
+        }
+    }
 
     let active_key = active_video_path.map(canonical_dedup_key);
-
-    let mut native_replays: Vec<LocalReplay> = index
-        .replays
-        .into_iter()
-        .filter(|r| r.source == ReplaySource::NemPvPCoach)
-        .collect();
 
     let mut bytes_before = 0u64;
     let mut pinned_bytes = 0u64;
@@ -939,8 +978,18 @@ pub fn prune_native_recordings(
         skipped_active,
         delete_errors,
         cap_exceeded_by_pinned,
-        entry_cap_reached: index.diagnostics.entry_cap_reached,
+        entry_cap_reached,
     })
+}
+
+/// Enforce `cap_bytes` strictly on native `Nem-PvP-Coach` recordings inside `dir`.
+pub fn prune_native_recordings(
+    dir: &Path,
+    cap_bytes: u64,
+    extra_pinned_stems: &BTreeSet<String>,
+    active_video_path: Option<&Path>,
+) -> io::Result<PruneOutcome> {
+    prune_native_recordings_in_dirs(&[dir], cap_bytes, extra_pinned_stems, active_video_path)
 }
 
 enum SidecarOutcome {

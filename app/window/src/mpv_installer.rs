@@ -261,9 +261,14 @@ impl MpvHttpClient for UreqMpvHttpClient {
         url: &str,
         per_read_timeout: Duration,
     ) -> Result<MpvHopResponse, MpvInstallError> {
+        // Pure-Rust TLS via ring (matches `self_update.rs` and `updater.rs`; `ureq` is built
+        // with `rustls-no-provider` so omitting this panics with "No CryptoProvider for Rustls").
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .root_certs(RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(provider)
             .build();
         let cfg = ureq::Agent::config_builder()
             .tls_config(tls)
@@ -943,6 +948,50 @@ fn now_utc_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected worker panic".to_string()
+    }
+}
+
+struct TerminalStatusGuard<W: Fn()> {
+    tx: Sender<MpvInstallStatus>,
+    wake_ui: W,
+    sent_terminal: bool,
+}
+
+impl<W: Fn()> TerminalStatusGuard<W> {
+    fn send_progress(&self, status: MpvInstallStatus) {
+        let _ = self.tx.send(status);
+        (self.wake_ui)();
+    }
+
+    fn send_terminal(&mut self, status: MpvInstallStatus) {
+        self.sent_terminal = true;
+        let _ = self.tx.send(status);
+        (self.wake_ui)();
+    }
+
+    fn mark_terminal_sent(&mut self) {
+        self.sent_terminal = true;
+    }
+}
+
+impl<W: Fn()> Drop for TerminalStatusGuard<W> {
+    fn drop(&mut self) {
+        if !self.sent_terminal {
+            let _ = self.tx.send(MpvInstallStatus::Error(
+                "mpv download stopped unexpectedly. Please retry.".to_string(),
+            ));
+            (self.wake_ui)();
+        }
+    }
+}
+
 /// Async worker wrapping a user-triggered managed `mpv` installation with live progress and cancel.
 pub struct MpvInstallerWorker {
     cancel: Arc<AtomicBool>,
@@ -958,6 +1007,22 @@ impl MpvInstallerWorker {
         if !matches!(mpv_install_capability(), MpvInstallCapability::Supported) {
             return Err(MpvInstallError::UnsupportedPlatform);
         }
+        Self::spawn_with(
+            data_dir,
+            MpvInstallSpec::default(),
+            Box::new(UreqMpvHttpClient),
+            Box::new(OsMpvSmokeRunner),
+            wake_ui,
+        )
+    }
+
+    pub(crate) fn spawn_with(
+        data_dir: PathBuf,
+        spec: MpvInstallSpec,
+        http: Box<dyn MpvHttpClient>,
+        smoke: Box<dyn MpvSmokeRunner>,
+        wake_ui: impl Fn() + Send + 'static,
+    ) -> Result<Self, MpvInstallError> {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (status_tx, status_rx): (Sender<MpvInstallStatus>, Receiver<MpvInstallStatus>) =
@@ -966,22 +1031,42 @@ impl MpvInstallerWorker {
         let join = thread::Builder::new()
             .name("mpv-install".to_string())
             .spawn(move || {
-                let spec = MpvInstallSpec::default();
-                let http = UreqMpvHttpClient;
-                let smoke = OsMpvSmokeRunner;
-                let res =
-                    install_mpv_with(&data_dir, &spec, &http, &smoke, &cancel_worker, |status| {
-                        let _ = status_tx.send(status);
-                        wake_ui();
-                    });
-                if let Err(err) = res {
-                    let final_status = if matches!(err, MpvInstallError::Cancelled) {
-                        MpvInstallStatus::Idle
-                    } else {
-                        MpvInstallStatus::Error(err.to_string())
-                    };
-                    let _ = status_tx.send(final_status);
-                    wake_ui();
+                let mut guard = TerminalStatusGuard {
+                    tx: status_tx,
+                    wake_ui,
+                    sent_terminal: false,
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    install_mpv_with(
+                        &data_dir,
+                        &spec,
+                        http.as_ref(),
+                        smoke.as_ref(),
+                        &cancel_worker,
+                        |status| {
+                            guard.send_progress(status);
+                        },
+                    )
+                }));
+                match outcome {
+                    Ok(Ok(_installed)) => {
+                        // `install_mpv_with` already emitted `MpvInstallStatus::Installed`.
+                        guard.mark_terminal_sent();
+                    }
+                    Ok(Err(err)) => {
+                        let final_status = if matches!(err, MpvInstallError::Cancelled) {
+                            MpvInstallStatus::Idle
+                        } else {
+                            MpvInstallStatus::Error(err.to_string())
+                        };
+                        guard.send_terminal(final_status);
+                    }
+                    Err(panic_payload) => {
+                        let detail = panic_payload_message(panic_payload.as_ref());
+                        guard.send_terminal(MpvInstallStatus::Error(format!(
+                            "mpv download failed unexpectedly ({detail}). Please retry."
+                        )));
+                    }
                 }
             })
             .map_err(|e| MpvInstallError::Io(format!("spawn mpv-install thread: {e}")))?;
@@ -993,12 +1078,24 @@ impl MpvInstallerWorker {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        status_rx: Receiver<MpvInstallStatus>,
+        join: Option<JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            status_rx,
+            join,
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    pub fn try_recv_status(&self) -> Option<MpvInstallStatus> {
-        self.status_rx.try_recv().ok()
+    pub fn poll_status(&self) -> Result<MpvInstallStatus, mpsc::TryRecvError> {
+        self.status_rx.try_recv()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1701,6 +1798,90 @@ mod tests {
             "F2: test must actually exercise the >2 s per-read timeout retry path"
         );
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn ureq_mpv_http_client_configures_ring_rustls_provider_for_https() {
+        use std::net::TcpListener;
+
+        // Bind an ephemeral loopback listener that accepts and immediately closes.
+        // Without the ring CryptoProvider configured on `TlsConfig`, `ureq` panics
+        // inside `src/tls/rustls.rs` with `"No CryptoProvider for Rustls"` before
+        // returning a network error.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let url = format!("https://{addr}/mpv.zip");
+        let result = UreqMpvHttpClient.get_hop(&url, Duration::from_secs(2));
+        let _ = server.join();
+        assert!(
+            matches!(result, Err(MpvInstallError::Network(_))),
+            "expected clean TLS/network error against non-TLS loopback listener, got: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn mpv_installer_worker_converts_thread_panic_into_error_status_and_wakes_ui() {
+        struct PanickingHttp;
+        impl MpvHttpClient for PanickingHttp {
+            fn get_hop(
+                &self,
+                _url: &str,
+                _per_read_timeout: Duration,
+            ) -> Result<MpvHopResponse, MpvInstallError> {
+                panic!("simulated tls crypto provider panic");
+            }
+        }
+
+        let data_dir = TempDirGuard(temp_dir("worker_panic"));
+        let wake_count = Arc::new(AtomicU64::new(0));
+        let wake_ref = Arc::clone(&wake_count);
+        let mut worker = MpvInstallerWorker::spawn_with(
+            data_dir.0.clone(),
+            MpvInstallSpec::default(),
+            Box::new(PanickingHttp),
+            Box::new(FixedSmoke(SmokeCheckResult::Ok)),
+            move || {
+                wake_ref.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("spawn_with succeeds");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let msg = loop {
+            match worker.poll_status() {
+                Ok(MpvInstallStatus::Error(msg)) => break msg,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for error status after worker panic"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("worker disconnected without sending Error status after panic");
+                }
+            }
+        };
+        worker.cancel_and_join();
+
+        assert!(
+            msg.contains("simulated tls crypto provider panic"),
+            "error must surface panic reason, got: {msg}"
+        );
+        assert!(
+            msg.contains("retry") || msg.contains("Retry"),
+            "error must invite retry, got: {msg}"
+        );
+        assert!(
+            wake_count.load(Ordering::SeqCst) >= 1,
+            "UI wake callback must fire on worker panic"
+        );
     }
 
     #[cfg(windows)]

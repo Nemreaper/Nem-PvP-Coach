@@ -78,7 +78,14 @@ fn every_tab_draws_and_enter_opens_review() {
         // Two frames: the first one only lays fonts and sizes out.
         frame(&mut app, &ctx, size);
         let seen = frame(&mut app, &ctx, size);
-        for word in ["NEM ", "Matches", "Review", "Trends", "Settings"] {
+        for word in [
+            "Nem ",
+            "PvP Coach",
+            "Matches",
+            "Review",
+            "Trends",
+            "Settings",
+        ] {
             assert!(seen.contains(word), "{word} at {size:?}: {seen}");
         }
         assert!(

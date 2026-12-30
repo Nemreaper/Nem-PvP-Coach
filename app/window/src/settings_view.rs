@@ -911,7 +911,7 @@ fn local_replays(app: &mut App, ui: &mut Ui, now: f64) {
                     format!("{} (CLI --recording-dir override)", p.display())
                 }
                 Some(p) => p.display().to_string(),
-                None => "Default (<OS Videos>\\Nem PvP Coach on first recording)".into(),
+                None => "Default (<OS Videos>\\Nem-PvP-Coach)".into(),
             };
             path_box(ui, &rec_dir_display);
             ui.horizontal_wrapped(|ui| {

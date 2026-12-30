@@ -639,7 +639,7 @@ pub(crate) struct NativePruneCompletion {
 
 struct PruneNativeJob {
     gen_id: u64,
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
     cap_bytes: u64,
     pinned_stems: BTreeSet<String>,
     active_video: Option<PathBuf>,
@@ -651,6 +651,7 @@ enum ReplayWorkerReq {
     SetDirs {
         gen_id: u64,
         native_dir: Option<PathBuf>,
+        legacy_native_dir: Option<PathBuf>,
         wr_dir: Option<PathBuf>,
     },
     Rescan {
@@ -714,6 +715,7 @@ struct PendingLaunch {
 /// external player control (`ADR-0004`/`ADR-0005`/`ADR-0007`/`ADR-0008`).
 pub(crate) struct ReplayCoordinator {
     native_dir: Option<PathBuf>,
+    legacy_native_dir: Option<PathBuf>,
     wr_dir: Option<PathBuf>,
     index: Arc<ReplayIndex>,
     matched: HashMap<String, MatchedReplay>,
@@ -792,220 +794,259 @@ impl ReplayCoordinator {
         #[cfg(test)]
         let prune_threads_worker = Arc::clone(&prune_threads);
 
-        let handle = std::thread::Builder::new()
-            .name("replays".into())
-            .spawn(move || {
-                let mut active_native: Option<PathBuf> = None;
-                let mut active_wr: Option<PathBuf> = None;
-                let mut last_mtimes: (Option<SystemTime>, Option<SystemTime>) = (None, None);
-                let mut last_check = Instant::now();
-                let mut auto_gen: u64 = 0;
+        let handle =
+            std::thread::Builder::new()
+                .name("replays".into())
+                .spawn(move || {
+                    let mut active_native: Option<PathBuf> = None;
+                    let mut active_legacy_native: Option<PathBuf> = None;
+                    let mut active_wr: Option<PathBuf> = None;
+                    let mut last_mtimes: (
+                        Option<SystemTime>,
+                        Option<SystemTime>,
+                        Option<SystemTime>,
+                    ) = (None, None, None);
+                    let mut last_check = Instant::now();
+                    let mut auto_gen: u64 = 0;
 
-                while !stop_worker.load(Ordering::Acquire) {
-                    let mut pending_set: Option<(u64, Option<PathBuf>, Option<PathBuf>)> = None;
-                    let mut pending_rescan: Option<u64> = None;
-                    let mut pending_player: Option<(u64, ReplayPlayerKind, Option<String>)> = None;
-                    let mut pending_prunes: Vec<PruneNativeJob> = Vec::new();
-                    let mut ingest = |req: ReplayWorkerReq| match req {
-                        ReplayWorkerReq::SetDirs {
-                            gen_id,
-                            native_dir,
-                            wr_dir,
-                        } => {
-                            pending_set = Some((gen_id, native_dir, wr_dir));
-                            pending_rescan = None;
+                    type PendingDirsSet = (u64, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+                    while !stop_worker.load(Ordering::Acquire) {
+                        let mut pending_set: Option<PendingDirsSet> = None;
+                        let mut pending_rescan: Option<u64> = None;
+                        let mut pending_player: Option<(u64, ReplayPlayerKind, Option<String>)> =
+                            None;
+                        let mut pending_prunes: Vec<PruneNativeJob> = Vec::new();
+                        let mut ingest = |req: ReplayWorkerReq| match req {
+                            ReplayWorkerReq::SetDirs {
+                                gen_id,
+                                native_dir,
+                                legacy_native_dir,
+                                wr_dir,
+                            } => {
+                                pending_set = Some((gen_id, native_dir, legacy_native_dir, wr_dir));
+                                pending_rescan = None;
+                            }
+                            ReplayWorkerReq::Rescan { gen_id } => {
+                                if let Some((ref mut g, _, _, _)) = pending_set {
+                                    *g = (*g).max(gen_id);
+                                } else {
+                                    pending_rescan = Some(gen_id);
+                                }
+                            }
+                            ReplayWorkerReq::ResolvePlayer {
+                                gen_id,
+                                kind,
+                                custom_exe,
+                            } => {
+                                pending_player = Some((gen_id, kind, custom_exe));
+                            }
+                            ReplayWorkerReq::PruneNative(job) => {
+                                pending_prunes.push(job);
+                            }
+                        };
+
+                        match req_rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(first) => {
+                                ingest(first);
+                                while let Ok(next) = req_rx.try_recv() {
+                                    ingest(next);
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
-                        ReplayWorkerReq::Rescan { gen_id } => {
-                            if let Some((ref mut g, _, _)) = pending_set {
-                                *g = (*g).max(gen_id);
+
+                        if stop_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        if let Some((gen_id, kind, custom_exe)) = pending_player {
+                            #[cfg(test)]
+                            {
+                                resolve_count_worker.fetch_add(1, Ordering::AcqRel);
+                                resolve_threads_worker
+                                    .lock()
+                                    .unwrap()
+                                    .push(std::thread::current().id());
+                            }
+                            let result = replay_bridge::resolve_player_backend_with_data_dir(
+                                kind,
+                                custom_exe.as_deref(),
+                                &data_dir,
+                            );
+                            if res_tx
+                                .send(ReplayWorkerRes::PlayerResolved { gen_id, result })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            ctx_worker.request_repaint();
+                        }
+
+                        if stop_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        // F4: Execute queued native FIFO prune requests off the UI thread BEFORE any
+                        // coalesced scan so the subsequent scan observes post-prune disk state.
+                        for job in pending_prunes {
+                            #[cfg(test)]
+                            {
+                                prune_threads_worker
+                                    .lock()
+                                    .unwrap()
+                                    .push(std::thread::current().id());
+                            }
+                            let dir_refs: Vec<&Path> =
+                                job.dirs.iter().map(PathBuf::as_path).collect();
+                            let prune_res =
+                                match engine::local_replays::prune_native_recordings_in_dirs(
+                                    &dir_refs,
+                                    job.cap_bytes,
+                                    &job.pinned_stems,
+                                    job.active_video.as_deref(),
+                                ) {
+                                    Ok(o) => Ok(o),
+                                    // C2: Treat NotFound as zero usage before first recording creates folder.
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                        Ok(engine::local_replays::PruneOutcome::default())
+                                    }
+                                    Err(e) => Err(e.to_string()),
+                                };
+                            let completion = NativePruneCompletion {
+                                cap_bytes: job.cap_bytes,
+                                result: prune_res,
+                                truncated_by_safety_cap: job.truncated_by_safety_cap,
+                                announce_if_clean: job.announce_if_clean,
+                            };
+                            if res_tx
+                                .send(ReplayWorkerRes::PrunedNative {
+                                    gen_id: job.gen_id,
+                                    completion,
+                                })
+                                .is_err()
+                            {
+                                stop_worker.store(true, Ordering::Release);
+                                break;
+                            }
+                            ctx_worker.request_repaint();
+                        }
+
+                        if stop_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let scan_current =
+                            |native: Option<&Path>, legacy: Option<&Path>, wr: Option<&Path>| {
+                                let mut native_roots: Vec<&Path> = Vec::with_capacity(2);
+                                if let Some(d) = native {
+                                    native_roots.push(d);
+                                }
+                                if let Some(d) = legacy {
+                                    native_roots.push(d);
+                                }
+                                engine::local_replays::scan_dirs_multi(&native_roots, wr)
+                            };
+
+                        if let Some((gen_id, new_native, new_legacy, new_wr)) = pending_set {
+                            active_native = new_native;
+                            active_legacy_native = new_legacy;
+                            active_wr = new_wr;
+                            last_check = Instant::now();
+                            if active_native.is_none()
+                                && active_legacy_native.is_none()
+                                && active_wr.is_none()
+                            {
+                                last_mtimes = (None, None, None);
+                                if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
+                                    break;
+                                }
+                                ctx_worker.request_repaint();
                             } else {
-                                pending_rescan = Some(gen_id);
+                                last_mtimes = (
+                                    active_native.as_deref().and_then(dir_modified_time),
+                                    active_legacy_native.as_deref().and_then(dir_modified_time),
+                                    active_wr.as_deref().and_then(dir_modified_time),
+                                );
+                                let result = scan_current(
+                                    active_native.as_deref(),
+                                    active_legacy_native.as_deref(),
+                                    active_wr.as_deref(),
+                                );
+                                if res_tx
+                                    .send(ReplayWorkerRes::Scanned { gen_id, result })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                ctx_worker.request_repaint();
                             }
+                            continue;
                         }
-                        ReplayWorkerReq::ResolvePlayer {
-                            gen_id,
-                            kind,
-                            custom_exe,
-                        } => {
-                            pending_player = Some((gen_id, kind, custom_exe));
-                        }
-                        ReplayWorkerReq::PruneNative(job) => {
-                            pending_prunes.push(job);
-                        }
-                    };
 
-                    match req_rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(first) => {
-                            ingest(first);
-                            while let Ok(next) = req_rx.try_recv() {
-                                ingest(next);
+                        if let Some(gen_id) = pending_rescan {
+                            last_check = Instant::now();
+                            if active_native.is_none()
+                                && active_legacy_native.is_none()
+                                && active_wr.is_none()
+                            {
+                                if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
+                                    break;
+                                }
+                            } else {
+                                last_mtimes = (
+                                    active_native.as_deref().and_then(dir_modified_time),
+                                    active_legacy_native.as_deref().and_then(dir_modified_time),
+                                    active_wr.as_deref().and_then(dir_modified_time),
+                                );
+                                let result = scan_current(
+                                    active_native.as_deref(),
+                                    active_legacy_native.as_deref(),
+                                    active_wr.as_deref(),
+                                );
+                                if res_tx
+                                    .send(ReplayWorkerRes::Scanned { gen_id, result })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                ctx_worker.request_repaint();
                             }
+                            continue;
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
 
-                    if stop_worker.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    if let Some((gen_id, kind, custom_exe)) = pending_player {
-                        #[cfg(test)]
+                        if watch_mtime
+                            && last_check.elapsed() >= REPLAY_MTIME_POLL_INTERVAL
+                            && (active_native.is_some()
+                                || active_legacy_native.is_some()
+                                || active_wr.is_some())
                         {
-                            resolve_count_worker.fetch_add(1, Ordering::AcqRel);
-                            resolve_threads_worker
-                                .lock()
-                                .unwrap()
-                                .push(std::thread::current().id());
-                        }
-                        let result = replay_bridge::resolve_player_backend_with_data_dir(
-                            kind,
-                            custom_exe.as_deref(),
-                            &data_dir,
-                        );
-                        if res_tx
-                            .send(ReplayWorkerRes::PlayerResolved { gen_id, result })
-                            .is_err()
-                        {
-                            break;
-                        }
-                        ctx_worker.request_repaint();
-                    }
-
-                    if stop_worker.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    // F4: Execute queued native FIFO prune requests off the UI thread BEFORE any
-                    // coalesced scan so the subsequent scan observes post-prune disk state.
-                    for job in pending_prunes {
-                        #[cfg(test)]
-                        {
-                            prune_threads_worker
-                                .lock()
-                                .unwrap()
-                                .push(std::thread::current().id());
-                        }
-                        let prune_res = match engine::local_replays::prune_native_recordings(
-                            &job.dir,
-                            job.cap_bytes,
-                            &job.pinned_stems,
-                            job.active_video.as_deref(),
-                        ) {
-                            Ok(o) => Ok(o),
-                            // C2: Treat NotFound as zero usage before first recording creates folder.
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                Ok(engine::local_replays::PruneOutcome::default())
-                            }
-                            Err(e) => Err(e.to_string()),
-                        };
-                        let completion = NativePruneCompletion {
-                            cap_bytes: job.cap_bytes,
-                            result: prune_res,
-                            truncated_by_safety_cap: job.truncated_by_safety_cap,
-                            announce_if_clean: job.announce_if_clean,
-                        };
-                        if res_tx
-                            .send(ReplayWorkerRes::PrunedNative {
-                                gen_id: job.gen_id,
-                                completion,
-                            })
-                            .is_err()
-                        {
-                            stop_worker.store(true, Ordering::Release);
-                            break;
-                        }
-                        ctx_worker.request_repaint();
-                    }
-
-                    if stop_worker.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    if let Some((gen_id, new_native, new_wr)) = pending_set {
-                        active_native = new_native;
-                        active_wr = new_wr;
-                        last_check = Instant::now();
-                        if active_native.is_none() && active_wr.is_none() {
-                            last_mtimes = (None, None);
-                            if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
-                                break;
-                            }
-                            ctx_worker.request_repaint();
-                        } else {
-                            last_mtimes = (
+                            last_check = Instant::now();
+                            let cur_mtimes = (
                                 active_native.as_deref().and_then(dir_modified_time),
+                                active_legacy_native.as_deref().and_then(dir_modified_time),
                                 active_wr.as_deref().and_then(dir_modified_time),
                             );
-                            let result = engine::local_replays::scan_dirs(
-                                active_native.as_deref(),
-                                active_wr.as_deref(),
-                            );
-                            if res_tx
-                                .send(ReplayWorkerRes::Scanned { gen_id, result })
-                                .is_err()
-                            {
-                                break;
+                            if cur_mtimes != last_mtimes {
+                                last_mtimes = cur_mtimes;
+                                let result = scan_current(
+                                    active_native.as_deref(),
+                                    active_legacy_native.as_deref(),
+                                    active_wr.as_deref(),
+                                );
+                                auto_gen = auto_gen.wrapping_add(1);
+                                if res_tx
+                                    .send(ReplayWorkerRes::Scanned { gen_id: 0, result })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                ctx_worker.request_repaint();
                             }
-                            ctx_worker.request_repaint();
-                        }
-                        continue;
-                    }
-
-                    if let Some(gen_id) = pending_rescan {
-                        last_check = Instant::now();
-                        if active_native.is_none() && active_wr.is_none() {
-                            if res_tx.send(ReplayWorkerRes::Cleared { gen_id }).is_err() {
-                                break;
-                            }
-                        } else {
-                            last_mtimes = (
-                                active_native.as_deref().and_then(dir_modified_time),
-                                active_wr.as_deref().and_then(dir_modified_time),
-                            );
-                            let result = engine::local_replays::scan_dirs(
-                                active_native.as_deref(),
-                                active_wr.as_deref(),
-                            );
-                            if res_tx
-                                .send(ReplayWorkerRes::Scanned { gen_id, result })
-                                .is_err()
-                            {
-                                break;
-                            }
-                            ctx_worker.request_repaint();
-                        }
-                        continue;
-                    }
-
-                    if watch_mtime
-                        && last_check.elapsed() >= REPLAY_MTIME_POLL_INTERVAL
-                        && (active_native.is_some() || active_wr.is_some())
-                    {
-                        last_check = Instant::now();
-                        let cur_mtimes = (
-                            active_native.as_deref().and_then(dir_modified_time),
-                            active_wr.as_deref().and_then(dir_modified_time),
-                        );
-                        if cur_mtimes != last_mtimes {
-                            last_mtimes = cur_mtimes;
-                            let result = engine::local_replays::scan_dirs(
-                                active_native.as_deref(),
-                                active_wr.as_deref(),
-                            );
-                            auto_gen = auto_gen.wrapping_add(1);
-                            if res_tx
-                                .send(ReplayWorkerRes::Scanned { gen_id: 0, result })
-                                .is_err()
-                            {
-                                break;
-                            }
-                            ctx_worker.request_repaint();
                         }
                     }
-                }
-            })
-            .ok();
+                })
+                .ok();
 
         let on_ipc_event: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             ctx.request_repaint();
@@ -1013,6 +1054,7 @@ impl ReplayCoordinator {
 
         let mut coord = Self {
             native_dir: None,
+            legacy_native_dir: None,
             wr_dir: None,
             index: Arc::new(ReplayIndex::default()),
             matched: HashMap::new(),
@@ -1094,12 +1136,23 @@ impl ReplayCoordinator {
     }
 
     pub(crate) fn set_dirs(&mut self, native_dir: Option<PathBuf>, wr_dir: Option<PathBuf>) {
+        let legacy = self.legacy_native_dir.clone();
+        self.set_dirs_with_legacy(native_dir, legacy, wr_dir);
+    }
+
+    pub(crate) fn set_dirs_with_legacy(
+        &mut self,
+        native_dir: Option<PathBuf>,
+        legacy_native_dir: Option<PathBuf>,
+        wr_dir: Option<PathBuf>,
+    ) {
         self.native_dir = native_dir.clone();
+        self.legacy_native_dir = legacy_native_dir.clone();
         self.wr_dir = wr_dir.clone();
         self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
         let gen_id = self.next_scan_gen;
         self.pending_scan_gen = gen_id;
-        if native_dir.is_none() && wr_dir.is_none() {
+        if native_dir.is_none() && legacy_native_dir.is_none() && wr_dir.is_none() {
             self.index = Arc::new(ReplayIndex::default());
             self.matched.clear();
             self.diagnostics = ReplayScanDiagnostics::default();
@@ -1113,24 +1166,30 @@ impl ReplayCoordinator {
             let _ = tx.send(ReplayWorkerReq::SetDirs {
                 gen_id,
                 native_dir,
+                legacy_native_dir,
                 wr_dir,
             });
         }
     }
 
-    pub(crate) fn set_native_dir(&mut self, native_dir: Option<PathBuf>) {
+    pub(crate) fn set_native_and_legacy_dirs(
+        &mut self,
+        native_dir: Option<PathBuf>,
+        legacy_native_dir: Option<PathBuf>,
+    ) {
         let wr_dir = self.wr_dir.clone();
-        self.set_dirs(native_dir, wr_dir);
+        self.set_dirs_with_legacy(native_dir, legacy_native_dir, wr_dir);
     }
 
     pub(crate) fn set_dir(&mut self, wr_dir: Option<PathBuf>) {
         let native_dir = self.native_dir.clone();
-        self.set_dirs(native_dir, wr_dir);
+        let legacy_native_dir = self.legacy_native_dir.clone();
+        self.set_dirs_with_legacy(native_dir, legacy_native_dir, wr_dir);
     }
 
     pub(crate) fn request_rescan(&mut self) {
         self.request_resolve_player(self.player_kind, self.player_custom_exe.clone());
-        if self.native_dir.is_none() && self.wr_dir.is_none() {
+        if self.native_dir.is_none() && self.legacy_native_dir.is_none() && self.wr_dir.is_none() {
             return;
         }
         self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
@@ -1144,7 +1203,7 @@ impl ReplayCoordinator {
     /// Schedule an off-UI-thread native FIFO storage-cap prune on the `"replays"` worker (`F4`).
     pub(crate) fn request_prune_native(
         &mut self,
-        dir: PathBuf,
+        dirs: Vec<PathBuf>,
         cap_bytes: u64,
         pinned_stems: BTreeSet<String>,
         active_video: Option<PathBuf>,
@@ -1157,7 +1216,7 @@ impl ReplayCoordinator {
         if let Some(tx) = &self.req_tx {
             let _ = tx.send(ReplayWorkerReq::PruneNative(PruneNativeJob {
                 gen_id,
-                dir,
+                dirs,
                 cap_bytes,
                 pinned_stems,
                 active_video,
@@ -1815,15 +1874,35 @@ impl RecorderCoordinator {
             }
         }
 
+        let mut mpv_disconnected = false;
+        let mut mpv_finished = false;
         if let Some(w) = &self.mpv_worker {
-            while let Some(st) = w.try_recv_status() {
-                if let MpvInstallStatus::Installed(ref info) = st {
-                    out.mpv_just_installed = Some(info.clone());
+            loop {
+                match w.poll_status() {
+                    Ok(st) => {
+                        if let MpvInstallStatus::Installed(ref info) = st {
+                            out.mpv_just_installed = Some(info.clone());
+                        }
+                        self.mpv_status = st;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        mpv_disconnected = true;
+                        break;
+                    }
                 }
-                self.mpv_status = st;
             }
-            if w.is_finished() {
-                self.mpv_worker = None;
+            mpv_finished = w.is_finished();
+        }
+        if mpv_disconnected || mpv_finished {
+            self.mpv_worker = None;
+            if matches!(
+                self.mpv_status,
+                MpvInstallStatus::Downloading { .. } | MpvInstallStatus::Verifying
+            ) {
+                self.mpv_status = MpvInstallStatus::Error(
+                    "mpv download stopped unexpectedly. Please retry.".to_string(),
+                );
             }
         }
 
@@ -2313,6 +2392,71 @@ mod tests {
         assert!(
             threads.iter().all(|&tid| tid != ui_thread),
             "B2: ZERO resolve_player_backend invocations may occur on the UI thread"
+        );
+
+        coord.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recorder_coordinator_transitions_disconnected_mpv_worker_to_error_with_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "nem_pvp_coach_mpv_disconnect_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut coord = RecorderCoordinator::spawn(
+            egui::Context::default(),
+            dir.clone(),
+            RecorderConfig::default(),
+            None,
+            50 * 1024 * 1024 * 1024,
+            false,
+        );
+
+        // Simulate a worker that exited abruptly without sending any terminal Installed/Idle/Error status
+        // while the coordinator was in Downloading (0.0 / 27.4 MB).
+        let (tx, rx) = std::sync::mpsc::channel::<MpvInstallStatus>();
+        drop(tx);
+        let finished_thread = std::thread::spawn(|| {});
+        let _ = finished_thread.join();
+
+        coord.mpv_worker = Some(MpvInstallerWorker::from_parts_for_test(rx, None));
+        coord.mpv_status = MpvInstallStatus::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: Some(mpv_installer::PINNED_MPV_SIZE_BYTES),
+        };
+
+        let _ = coord.poll();
+
+        assert!(
+            coord.mpv_worker.is_none(),
+            "disconnected mpv worker handle must be cleared"
+        );
+        match coord.mpv_status() {
+            MpvInstallStatus::Error(msg) => {
+                assert!(
+                    msg.contains("retry") || msg.contains("Retry"),
+                    "disconnect error must direct user to retry, got: {msg}"
+                );
+            }
+            other => {
+                panic!("disconnected worker must transition Downloading -> Error, got: {other:?}")
+            }
+        }
+
+        // Also verify Verifying -> Error on unexpected disconnect.
+        let (tx2, rx2) = std::sync::mpsc::channel::<MpvInstallStatus>();
+        drop(tx2);
+        coord.mpv_worker = Some(MpvInstallerWorker::from_parts_for_test(rx2, None));
+        coord.mpv_status = MpvInstallStatus::Verifying;
+        let _ = coord.poll();
+        assert!(
+            matches!(coord.mpv_status(), MpvInstallStatus::Error(_)),
+            "disconnected worker during Verifying must transition to Error, got: {:?}",
+            coord.mpv_status()
         );
 
         coord.shutdown();

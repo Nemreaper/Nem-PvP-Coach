@@ -7,8 +7,9 @@ use engine::{
         NativeSidecarShuffleSegment, NativeSidecarVideo, OutsideReason, ReplayCategory,
         ReplayDeathMarker, ReplayIndex, ReplaySource, ReplayTimelineSegment, RoundReplayCoverage,
         SyncWarning, forward_seek_ms, inverse_map_video_ms, match_replay_for_match,
-        probe_mp4_duration_ms, prune_native_recordings, resolve_moment_video, round_coverage,
-        scan_dir, scan_dirs, set_native_sidecar_pinned, write_native_sidecar,
+        probe_mp4_duration_ms, prune_native_recordings, prune_native_recordings_in_dirs,
+        resolve_moment_video, round_coverage, scan_dir, scan_dirs, scan_dirs_multi,
+        set_native_sidecar_pinned, write_native_sidecar,
     },
 };
 use std::{
@@ -1988,4 +1989,190 @@ fn gv15_source_scoped_fifo_pruner_pin_protection_and_error_continuation() {
     assert_eq!(empty.bytes_before, 0);
     assert_eq!(empty.bytes_after, 0);
     assert_eq!(empty.deleted_count, 0);
+}
+
+#[test]
+fn v141_legacy_nem_pvp_coach_folder_and_shared_wr_folder_coexistence_and_safe_prune() {
+    // Scenario (c): Existing v1.4.0 default user has native recordings in legacy
+    // `<Videos>\Nem PvP Coach` while v1.4.1 defaults new recordings to `<Videos>\Nem-PvP-Coach`.
+    // Scenario (d): Shared folder where `replays_dir == recordings_dir` (`Nem-PvP-Coach`) holds
+    // both WarcraftRecorder and native `Nem-PvP-Coach` recordings.
+    let base = TempDirGuard(temp_dir("v141_legacy_and_shared"));
+    let new_dir = base.0.join("Nem-PvP-Coach");
+    let legacy_dir = base.0.join("Nem PvP Coach");
+    fs::create_dir_all(&new_dir).unwrap();
+    fs::create_dir_all(&legacy_dir).unwrap();
+
+    let write_native = |dir: &Path, stem: &str, start_ms: i64, mp4_bytes: usize| {
+        let sidecar = NativeSidecar {
+            category: "3v3".into(),
+            flavour: "Retail".into(),
+            zone_id: Some(1505),
+            zone_name: Some("Nagrand Arena".into()),
+            start: start_ms,
+            duration: 120.0,
+            overrun: 3.0,
+            player: Some(NativeSidecarPlayer { spec_id: 256 }),
+            solo_shuffle_timeline: Vec::new(),
+            deaths: Vec::new(),
+            source: NATIVE_SIDECAR_SOURCE.into(),
+            schema_version: NATIVE_SIDECAR_SCHEMA_VERSION,
+            frame0_utc_ms: start_ms,
+            match_start_utc_ms: Some(start_ms),
+            first_round_offset_s: Some(0.0),
+            anchor_method: NATIVE_ANCHOR_FRAME0_QPC.into(),
+            video: NativeSidecarVideo {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: "h264".into(),
+                encoder: "hardware".into(),
+                audio: "game".into(),
+            },
+            pinned: false,
+            truncated_by_safety_cap: false,
+        };
+        write_native_sidecar(&dir.join(format!("{stem}.json")), &sidecar).unwrap();
+        fs::write(dir.join(format!("{stem}.mp4")), vec![0xAA; mp4_bytes]).unwrap();
+    };
+
+    let d_legacy = "12/14/2026 16:19:45.000-8";
+    let d_new = "12/14/2026 16:29:45.000-8";
+    let d_wr = "12/14/2026 16:39:45.000-8";
+    let t_legacy: i64 = 1_797_293_985_000;
+    let t_new: i64 = t_legacy + 600_000;
+    let t_wr: i64 = t_legacy + 1_200_000;
+
+    // 1. Legacy v1.4.0 native recording in `Nem PvP Coach` (oldest).
+    write_native(&legacy_dir, "legacy_v140_match", t_legacy, 4_000);
+    // 2. New v1.4.1 native recording in `Nem-PvP-Coach` (newer).
+    write_native(&new_dir, "new_v141_match", t_new, 4_000);
+    // 3. WarcraftRecorder recording in the SAME `Nem-PvP-Coach` folder.
+    fs::write(new_dir.join("wr_shared_match.mp4"), vec![0xBB; 9_000]).unwrap();
+    fs::write(
+        new_dir.join("wr_shared_match.json"),
+        format!(
+            r#"{{"category":"2v2","zoneID":1505,"start":{t_wr},"duration":140.0,"overrun":3.0,"player":{{"_specID":256}}}}"#
+        ),
+    )
+    .unwrap();
+
+    // Scan with native_dirs = [new_dir, legacy_dir] and wr_dir = Some(new_dir) (shared folder!).
+    let dual = scan_dirs_multi(&[new_dir.as_path(), legacy_dir.as_path()], Some(&new_dir));
+    assert_eq!(dual.native_error, None);
+    assert_eq!(dual.wr_error, None);
+    // Zero duplicates and zero skipped matches: all 3 recordings indexed cleanly.
+    assert_eq!(dual.index.replays.len(), 3);
+    assert_eq!(dual.index.diagnostics.indexed, 3);
+    assert_eq!(dual.index.diagnostics.total_skipped(), 0);
+
+    let legacy_rec = dual
+        .index
+        .replays
+        .iter()
+        .find(|r| r.stem_key == "legacy_v140_match")
+        .expect("legacy v1.4.0 recording must stay indexed");
+    assert_eq!(legacy_rec.source, ReplaySource::NemPvPCoach);
+    assert_eq!(
+        legacy_rec.video_path,
+        legacy_dir.join("legacy_v140_match.mp4")
+    );
+
+    let new_rec = dual
+        .index
+        .replays
+        .iter()
+        .find(|r| r.stem_key == "new_v141_match")
+        .expect("new v1.4.1 native recording must be indexed");
+    assert_eq!(new_rec.source, ReplaySource::NemPvPCoach);
+
+    let wr_rec = dual
+        .index
+        .replays
+        .iter()
+        .find(|r| r.stem_key == "wr_shared_match")
+        .expect("WarcraftRecorder recording in shared folder must be indexed");
+    assert_eq!(wr_rec.source, ReplaySource::WarcraftRecorder);
+
+    // Match linking: all 3 matches link cleanly without duplicates or skips.
+    let m_legacy = make_match(
+        Bracket::Arena3v3,
+        vec![make_round(d_legacy, Bracket::Arena3v3, 1505, 110_000, 256)],
+        110_000,
+        256,
+    );
+    let m_new = make_match(
+        Bracket::Arena3v3,
+        vec![make_round(d_new, Bracket::Arena3v3, 1505, 110_000, 256)],
+        110_000,
+        256,
+    );
+    let m_wr = make_match(
+        Bracket::Arena2v2,
+        vec![make_round(d_wr, Bracket::Arena2v2, 1505, 130_000, 256)],
+        130_000,
+        256,
+    );
+    assert_eq!(
+        match_replay_for_match(&dual.index, &m_legacy)
+            .expect("legacy match links")
+            .replay
+            .stem_key,
+        "legacy_v140_match"
+    );
+    assert_eq!(
+        match_replay_for_match(&dual.index, &m_new)
+            .expect("new native match links")
+            .replay
+            .stem_key,
+        "new_v141_match"
+    );
+    assert_eq!(
+        match_replay_for_match(&dual.index, &m_wr)
+            .expect("WR match in shared folder links")
+            .replay
+            .stem_key,
+        "wr_shared_match"
+    );
+
+    // Under a generous cap, NOTHING is moved or deleted (legacy + new + WR all intact).
+    let no_prune = prune_native_recordings_in_dirs(
+        &[new_dir.as_path(), legacy_dir.as_path()],
+        50_000,
+        &BTreeSet::new(),
+        None,
+    )
+    .expect("prune under cap succeeds");
+    assert_eq!(no_prune.deleted_count, 0);
+    // Storage cap counts BOTH native dirs (legacy + new) and EXCLUDES the 9 KB WR recording!
+    let expected_native_bytes = legacy_rec.file_size_bytes + new_rec.file_size_bytes;
+    assert_eq!(no_prune.bytes_before, expected_native_bytes);
+    assert!(legacy_dir.join("legacy_v140_match.mp4").is_file());
+    assert!(new_dir.join("new_v141_match.mp4").is_file());
+    assert!(new_dir.join("wr_shared_match.mp4").is_file());
+
+    // Under a tight cap (only enough for 1 native recording, ~5_500 bytes):
+    // - Prunes ONLY the oldest native recording (`legacy_v140_match`).
+    // - Keeps `new_v141_match`.
+    // - NEVER deletes WarcraftRecorder's `wr_shared_match.mp4` or `.json`!
+    let pruned = prune_native_recordings_in_dirs(
+        &[new_dir.as_path(), legacy_dir.as_path()],
+        5_500,
+        &BTreeSet::new(),
+        None,
+    )
+    .expect("prune over cap succeeds");
+    assert_eq!(pruned.deleted_count, 1);
+    assert!(!legacy_dir.join("legacy_v140_match.mp4").exists());
+    assert!(!legacy_dir.join("legacy_v140_match.json").exists());
+    assert!(new_dir.join("new_v141_match.mp4").is_file());
+    assert!(new_dir.join("new_v141_match.json").is_file());
+    assert!(
+        new_dir.join("wr_shared_match.mp4").is_file(),
+        "WarcraftRecorder .mp4 in shared folder must NEVER be deleted by storage-cap prune"
+    );
+    assert!(
+        new_dir.join("wr_shared_match.json").is_file(),
+        "WarcraftRecorder .json in shared folder must NEVER be deleted by storage-cap prune"
+    );
 }

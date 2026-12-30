@@ -37,7 +37,7 @@ use engine::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
@@ -350,6 +350,7 @@ pub struct App {
     pub(crate) replays_dir_cli_override: bool,
     pub recording_enabled: bool,
     pub recording_dir: Option<PathBuf>,
+    pub(crate) legacy_recording_dir: Option<PathBuf>,
     pub(crate) recording_dir_cli_override: bool,
     pub recording_preset: RecordingPreset,
     pub recording_audio_mode: RecordingAudioMode,
@@ -424,6 +425,7 @@ pub struct App {
     /// When the owner last clicked or pressed a key.
     pub(crate) last_input: f64,
     pub(crate) news: Option<News>,
+    pub(crate) brand_icon: egui::TextureHandle,
 }
 
 pub(crate) struct Shot {
@@ -516,6 +518,11 @@ impl App {
             settings.recording_dir.clone(),
             args.no_detect,
         );
+        let legacy_recording_dir = resolve_legacy_native_recording_dir(
+            args.recording_dir.as_deref(),
+            settings.recording_dir.as_deref(),
+            args.no_detect,
+        );
         let recording_preset = settings.recording_preset;
         let recording_audio_mode = settings.recording_audio_mode;
         let recording_max_duration_mins =
@@ -543,7 +550,7 @@ impl App {
             args.shot.is_none(),
         );
         let timelines = TimelineLoader::spawn(cc.egui_ctx.clone());
-        let replays = ReplayCoordinator::spawn(
+        let mut replays = ReplayCoordinator::spawn(
             cc.egui_ctx.clone(),
             recording_dir.clone(),
             replays_dir.clone(),
@@ -552,6 +559,9 @@ impl App {
             replay_player,
             replay_custom_exe.clone(),
         );
+        if legacy_recording_dir.is_some() {
+            replays.set_native_and_legacy_dirs(recording_dir.clone(), legacy_recording_dir.clone());
+        }
         let initial_rec_cfg = RecorderConfig {
             enabled: recording_enabled,
             recording_dir: recording_dir.clone(),
@@ -587,6 +597,17 @@ impl App {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
             (a, b) => a.or(b),
         };
+        let brand_icon = cc.egui_ctx.load_texture(
+            "nem_pvp_coach_brand_icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [
+                    crate::WINDOW_ICON_SIZE as usize,
+                    crate::WINDOW_ICON_SIZE as usize,
+                ],
+                crate::WINDOW_ICON_RGBA,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
             data,
             cli_data_dir: args.data_dir.clone(),
@@ -636,6 +657,7 @@ impl App {
             replays_dir_cli_override,
             recording_enabled,
             recording_dir,
+            legacy_recording_dir,
             recording_dir_cli_override,
             recording_preset,
             recording_audio_mode,
@@ -713,6 +735,7 @@ impl App {
             manual_refresh: false,
             last_input: f64::NEG_INFINITY,
             news: None,
+            brand_icon,
             report: UiReport::default(),
         };
         app.sel = app.visible().first().copied();
@@ -2171,7 +2194,14 @@ impl App {
         announce_if_clean: bool,
     ) {
         let cap_bytes = self.recording_storage_cap_bytes();
-        let Some(dir) = self.recording_dir.clone() else {
+        let mut prune_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(dir) = self.recording_dir.clone() {
+            prune_dirs.push(dir);
+        }
+        if let Some(legacy) = self.legacy_recording_dir.clone() {
+            prune_dirs.push(legacy);
+        }
+        if prune_dirs.is_empty() {
             self.recorder.set_storage_stats(RecordingStorageStats {
                 cap_bytes,
                 ..RecordingStorageStats::default()
@@ -2180,10 +2210,10 @@ impl App {
                 self.toast = Some(Toast::info("No built-in recording folder configured.", now));
             }
             return;
-        };
+        }
         let active_video = self.replays.active_video_path().map(PathBuf::from);
         self.replays.request_prune_native(
-            dir,
+            prune_dirs,
             cap_bytes,
             self.pinned_replays.clone(),
             active_video,
@@ -2289,9 +2319,11 @@ impl App {
         let _ = self.update_settings(|s| {
             s.recording_dir = saved;
         });
+        let legacy = resolve_legacy_native_recording_dir(None, dir.as_deref(), false);
         let effective = resolve_native_recording_dir(None, dir, false);
         self.recording_dir = effective.clone();
-        self.replays.set_native_dir(effective);
+        self.legacy_recording_dir = legacy.clone();
+        self.replays.set_native_and_legacy_dirs(effective, legacy);
         let cfg = self.current_recorder_config();
         self.recorder.update_config(cfg);
         self.refresh_cached_storage_stats();
@@ -3191,10 +3223,14 @@ impl App {
     }
 }
 
-fn resolve_native_recording_dir(
+pub(crate) const DEFAULT_RECORDINGS_FOLDER_NAME: &str = "Nem-PvP-Coach";
+pub(crate) const LEGACY_RECORDINGS_FOLDER_NAME: &str = "Nem PvP Coach";
+
+fn resolve_native_recording_dir_with(
     cli_dir: Option<PathBuf>,
     settings_dir: Option<PathBuf>,
     no_detect: bool,
+    videos_base: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(d) = cli_dir {
         return Some(d);
@@ -3202,26 +3238,64 @@ fn resolve_native_recording_dir(
     if let Some(d) = settings_dir {
         return Some(d);
     }
-    if no_detect || cfg!(test) {
+    if no_detect {
         return None;
     }
-    default_videos_recordings_dir()
+    videos_base.map(|v| v.join(DEFAULT_RECORDINGS_FOLDER_NAME))
 }
 
-fn default_videos_recordings_dir() -> Option<PathBuf> {
+fn resolve_legacy_native_recording_dir_with(
+    cli_dir: Option<&Path>,
+    settings_dir: Option<&Path>,
+    no_detect: bool,
+    videos_base: Option<&Path>,
+) -> Option<PathBuf> {
+    if cli_dir.is_some() || settings_dir.is_some() || no_detect {
+        return None;
+    }
+    let legacy = videos_base?.join(LEGACY_RECORDINGS_FOLDER_NAME);
+    legacy.is_dir().then_some(legacy)
+}
+
+fn resolve_native_recording_dir(
+    cli_dir: Option<PathBuf>,
+    settings_dir: Option<PathBuf>,
+    no_detect: bool,
+) -> Option<PathBuf> {
+    resolve_native_recording_dir_with(
+        cli_dir,
+        settings_dir,
+        no_detect || cfg!(test),
+        default_videos_base_dir().as_deref(),
+    )
+}
+
+fn resolve_legacy_native_recording_dir(
+    cli_dir: Option<&Path>,
+    settings_dir: Option<&Path>,
+    no_detect: bool,
+) -> Option<PathBuf> {
+    resolve_legacy_native_recording_dir_with(
+        cli_dir,
+        settings_dir,
+        no_detect || cfg!(test),
+        default_videos_base_dir().as_deref(),
+    )
+}
+
+fn default_videos_base_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         crate::recorder_win::videos_folder()
             .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Videos")))
-            .map(|v| v.join(crate::APP_NAME))
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Movies").join(crate::APP_NAME))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Movies"))
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Videos").join(crate::APP_NAME))
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Videos"))
     }
 }
 
@@ -4923,6 +4997,89 @@ mod replay_lifecycle_tests {
         );
 
         app.release_background_workers();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v141_default_recordings_folder_resolution_new_custom_and_legacy_users() {
+        let base =
+            std::env::temp_dir().join(format!("mc-app-v141-rec-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let videos_base = base.join("Videos");
+        std::fs::create_dir_all(&videos_base).unwrap();
+
+        // Scenario (a): New user gets `<OS Videos>\Nem-PvP-Coach` (with dashes) pre-filled
+        // BEFORE the folder exists on disk / before first recording.
+        let resolved_new = resolve_native_recording_dir_with(None, None, false, Some(&videos_base));
+        assert_eq!(
+            resolved_new,
+            Some(videos_base.join(DEFAULT_RECORDINGS_FOLDER_NAME))
+        );
+        assert_eq!(
+            resolved_new
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("Nem-PvP-Coach")
+        );
+        assert!(
+            !videos_base.join("Nem-PvP-Coach").exists(),
+            "resolved path is shown before first recording creates the folder"
+        );
+        assert_eq!(
+            resolve_legacy_native_recording_dir_with(None, None, false, Some(&videos_base)),
+            None
+        );
+
+        // Scenario (b): User with an explicit custom folder is NEVER overridden.
+        let custom_dir = base.join("CustomRecordings");
+        let resolved_custom = resolve_native_recording_dir_with(
+            None,
+            Some(custom_dir.clone()),
+            false,
+            Some(&videos_base),
+        );
+        assert_eq!(resolved_custom, Some(custom_dir.clone()));
+
+        // Scenario (c): Existing v1.4.0 default user with legacy `<Videos>\Nem PvP Coach` folder
+        // gets `<Videos>\Nem-PvP-Coach` as active default AND preserves legacy `<Videos>\Nem PvP Coach`
+        // as a read/scan/cap-managed legacy native root (without moving or deleting it).
+        let legacy_dir = videos_base.join(LEGACY_RECORDINGS_FOLDER_NAME);
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        assert_eq!(
+            resolve_native_recording_dir_with(None, None, false, Some(&videos_base)),
+            Some(videos_base.join("Nem-PvP-Coach"))
+        );
+        assert_eq!(
+            resolve_legacy_native_recording_dir_with(None, None, false, Some(&videos_base)),
+            Some(legacy_dir)
+        );
+        // Custom folder still suppresses legacy root so user choice stays isolated.
+        assert_eq!(
+            resolve_legacy_native_recording_dir_with(
+                None,
+                Some(&custom_dir),
+                false,
+                Some(&videos_base)
+            ),
+            None
+        );
+        // `--no-detect` suppresses both default and legacy roots.
+        assert_eq!(
+            resolve_native_recording_dir_with(None, None, true, Some(&videos_base)),
+            None
+        );
+        assert_eq!(
+            resolve_legacy_native_recording_dir_with(None, None, true, Some(&videos_base)),
+            None
+        );
+
+        // OS Videos API resolution succeeds on host OS (SHGetKnownFolderPath FOLDERID_Videos on Windows).
+        assert!(
+            default_videos_base_dir().is_some(),
+            "OS Videos base directory must resolve via platform API"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

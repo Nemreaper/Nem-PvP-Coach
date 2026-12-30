@@ -34,8 +34,8 @@ pub const APP_NAME: &str = "Nem PvP Coach";
 /// The data folder of the earlier name. Its contents are copied over on first start.
 pub const OLD_DATA_NAME: &str = "MatchCoach";
 
-const WINDOW_ICON_SIZE: u32 = 64;
-const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
+pub(crate) const WINDOW_ICON_SIZE: u32 = 64;
+pub(crate) const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon_64.rgba");
 
 /// Window and taskbar icon (64x64 RGBA).
 fn window_icon() -> eframe::egui::IconData {
@@ -134,6 +134,24 @@ fn main() -> eframe::Result {
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::write(&crash, format!("{info}\n"));
     }));
+    if args.data_dir.is_some() && std::env::var_os("NEM_PVP_COACH_VERIFY_MPV_INSTALL").is_some() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let res = mpv_installer::install_mpv_with(
+            &data,
+            &mpv_installer::MpvInstallSpec::default(),
+            &mpv_installer::UreqMpvHttpClient,
+            &mpv_installer::OsMpvSmokeRunner,
+            &cancel,
+            |_| {},
+        );
+        match res {
+            Ok(_) => std::process::exit(0),
+            Err(err) => {
+                let _ = std::fs::write(data.join("mpv_verify_error.txt"), format!("{err}\n"));
+                std::process::exit(1);
+            }
+        }
+    }
     if !cfg!(test) && args.shot.is_none() {
         self_update::spawn_startup_cleanup(updater::pvp_coach_self_update_config(
             data.clone(),
