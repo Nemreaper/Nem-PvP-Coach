@@ -1455,8 +1455,10 @@ fn data(app: &mut App, ui: &mut Ui) {
             .color(INK2),
         );
         let busy = app.updater.is_busy();
+        let block_reason = app.install_block_reason();
         let mut check_clicked = false;
-        let mut open_drawer = false;
+        let mut start_download_info = None;
+        let mut install_now = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if chip(ui, "Open data folder", false) {
@@ -1497,18 +1499,20 @@ fn data(app: &mut App, ui: &mut Ui) {
                     );
                 }
                 UpdateStatus::Available(info) => {
-                    let link = egui::Button::new(
-                        RichText::new(updater::label_version_available(&info.version))
+                    let cta = egui::Button::new(
+                        RichText::new(updater::label_pill_update(&info.version))
                             .font(semi(13.0))
-                            .color(ORANGE_HI),
+                            .color(BG),
                     )
-                    .frame(false);
+                    .fill(ORANGE)
+                    .corner_radius(5);
                     if ui
-                        .add(link)
+                        .add(cta)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Download and install v{} in place", info.version))
                         .clicked()
                     {
-                        open_drawer = true;
+                        start_download_info = Some(info.clone());
                     }
                 }
                 UpdateStatus::Downloading { info, progress } => {
@@ -1530,18 +1534,24 @@ fn data(app: &mut App, ui: &mut Ui) {
                     );
                 }
                 UpdateStatus::ReadyToInstall { info, .. } => {
-                    let link = egui::Button::new(
-                        RichText::new(format!("Ready to install v{}", info.version))
+                    let can_install = block_reason.is_none();
+                    let cta = egui::Button::new(
+                        RichText::new(updater::label_pill_install(&info.version))
                             .font(semi(13.0))
-                            .color(ORANGE_HI),
+                            .color(if can_install { BG } else { MUTED }),
                     )
-                    .frame(false);
-                    if ui
-                        .add(link)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        open_drawer = true;
+                    .fill(if can_install { ORANGE } else { SURFACE })
+                    .corner_radius(5);
+                    let mut resp = ui.add_enabled(can_install, cta);
+                    if let Some(reason) = block_reason {
+                        resp = resp.on_disabled_hover_text(reason);
+                    } else {
+                        resp = resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Install v{} and restart", info.version));
+                    }
+                    if resp.clicked() {
+                        install_now = true;
                     }
                 }
                 UpdateStatus::Installing { .. } => {
@@ -1551,7 +1561,42 @@ fn data(app: &mut App, ui: &mut Ui) {
                             .color(ORANGE_HI),
                     );
                 }
-                UpdateStatus::Idle | UpdateStatus::Error { .. } => {
+                UpdateStatus::Error {
+                    message,
+                    retry_info,
+                    can_retry,
+                } => {
+                    if *can_retry {
+                        let retry_btn = egui::Button::new(
+                            RichText::new(updater::BTN_RETRY_UPDATE)
+                                .font(semi(13.0))
+                                .color(LOSS),
+                        )
+                        .fill(LOSS_BG)
+                        .stroke(Stroke::new(1.0, LOSS))
+                        .corner_radius(5);
+                        if ui
+                            .add(retry_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(message)
+                            .clicked()
+                        {
+                            if let Some(info) = retry_info {
+                                start_download_info = Some(info.clone());
+                            } else {
+                                check_clicked = true;
+                            }
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(updater::LABEL_UPDATE_FAILED)
+                                .font(semi(13.0))
+                                .color(LOSS),
+                        )
+                        .on_hover_text(message);
+                    }
+                }
+                UpdateStatus::Idle => {
                     ui.label(
                         RichText::new(format!("v{}", updater::CURRENT_VERSION))
                             .font(mono(12.5))
@@ -1560,11 +1605,14 @@ fn data(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
-        if check_clicked {
+        if install_now {
+            let ctx = ui.ctx().clone();
+            app.request_install_update(&ctx);
+        } else if let Some(info) = start_download_info {
+            let cfg = app.self_update_config();
+            app.updater.start_download(info, cfg);
+        } else if check_clicked {
             app.updater.start_check(true);
-        } else if open_drawer {
-            app.updater.snoozed_version = None;
-            app.updater.drawer_open = true;
         }
         egui::CollapsingHeader::new(format!("Notes from the logs ({})", notes.len()))
             .id_salt("notes")
@@ -1758,10 +1806,9 @@ mod tests {
         }
         app.settings_tab = SettingsTab::Data;
         let txt_data = render_settings(&mut app, &ctx, size, 1.15);
-        assert!(
-            txt_data.contains("Version v1.2.0 is available."),
-            "{txt_data}"
-        );
+        assert!(txt_data.contains("Update v1.2.0"), "{txt_data}");
+        assert!(!txt_data.contains("Download on GitHub"), "{txt_data}");
+        assert!(!txt_data.contains("Open GitHub"), "{txt_data}");
 
         // 2. UpdateAvailable + Checking status.
         app.logger.status = AddonStatus::UpdateAvailable {
@@ -1784,7 +1831,6 @@ mod tests {
         app.logger.status = AddonStatus::Skipped;
         app.updater.status = UpdateStatus::Error {
             message: updater::ERR_OFFLINE_CHECK.into(),
-            release_url: updater::RELEASES_PAGE_URL.into(),
             retry_info: None,
             can_retry: true,
         };

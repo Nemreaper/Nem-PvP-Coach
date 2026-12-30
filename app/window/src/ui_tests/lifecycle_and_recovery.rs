@@ -131,7 +131,7 @@ fn auto_updater_ui_states_and_verbatim_microcopy() {
     );
     assert!(!s_ok.contains("Update v"), "{s_ok}");
 
-    // Available: pill shows Update v0.5.0; snoozing hides pill and drawer.
+    // Available: stationary top-bar button shows Update v0.5.0 with no dropdown and no GitHub link.
     let info = updater::ReleaseInfo {
         version: "0.5.0".into(),
         tag: "v0.5.0".into(),
@@ -141,36 +141,29 @@ fn auto_updater_ui_states_and_verbatim_microcopy() {
     };
     app.page = Page::Matches;
     app.updater.status = UpdateStatus::Available(info.clone());
-    app.updater.drawer_open = true;
     let avail = frame(&mut app, &ctx, size);
-    for expected in [
-        "Update v0.5.0",
-        "Version v0.5.0 is available.",
-        "Release notes",
+    assert!(avail.contains("Update v0.5.0"), "{avail}");
+    for forbidden in [
         "Download on GitHub",
+        "Open GitHub Release",
+        "Release notes",
+        "Version v0.5.0 is available.",
     ] {
-        assert!(avail.contains(expected), "missing {expected}: {avail}");
+        assert!(
+            !avail.contains(forbidden),
+            "forbidden dropdown/GitHub label {forbidden:?} in: {avail}"
+        );
     }
 
-    // Snoozing hides pill and drawer.
-    app.updater.snooze_current();
-    let snoozed = frame(&mut app, &ctx, size);
-    assert!(!snoozed.contains("Update v0.5.0"), "{snoozed}");
-    assert!(!snoozed.contains("Download on GitHub"), "{snoozed}");
-
-    // Error state.
-    app.updater.snoozed_version = None;
-    app.updater.drawer_open = true;
+    // Error state: stationary top-bar button shows Retry update without any GitHub link.
     app.updater.status = UpdateStatus::Error {
         message: updater::ERR_OFFLINE_CHECK.into(),
-        release_url: updater::RELEASES_PAGE_URL.into(),
         retry_info: None,
         can_retry: true,
     };
     let err = frame(&mut app, &ctx, size);
-    assert!(err.contains(updater::ERR_OFFLINE_CHECK), "{err}");
-    assert!(err.contains("Retry"), "{err}");
-    assert!(err.contains("Open GitHub Release"), "{err}");
+    assert!(err.contains(updater::BTN_RETRY_UPDATE), "{err}");
+    assert!(!err.contains("GitHub"), "{err}");
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -211,14 +204,6 @@ fn banner_and_drawer_layout_heights_stay_compact() {
         height
     };
 
-    let info = updater::ReleaseInfo {
-        version: "0.5.0".into(),
-        tag: "v0.5.0".into(),
-        release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.5.0".into(),
-        summary: "Faster combat log review.".into(),
-        assets: Vec::new(),
-    };
-
     for size in [egui::vec2(1280.0, 800.0), egui::vec2(960.0, 620.0)] {
         app.page = Page::Matches;
         app.logger.status = AddonStatus::NotInstalled;
@@ -227,26 +212,12 @@ fn banner_and_drawer_layout_heights_stay_compact() {
         app.logger.addons_dir = None;
         let h_onb_none = measure(&ctx, size, &mut |ui| app.onboarding_banner(ui, 1.0));
 
-        app.updater.drawer_open = true;
-        app.updater.status = UpdateStatus::Available(info.clone());
-        let h_avail = measure(&ctx, size, &mut |ui| app.update_drawer(ui));
-
-        app.updater.status = UpdateStatus::Error {
-            message: updater::ERR_OFFLINE_CHECK.into(),
-            release_url: updater::RELEASES_PAGE_URL.into(),
-            retry_info: None,
-            can_retry: true,
-        };
-        let h_err = measure(&ctx, size, &mut |ui| app.update_drawer(ui));
-
         app.error = Some("Test error message".into());
         let h_err_banner = measure(&ctx, size, &mut |ui| app.error_banner(ui));
 
         for (name, h) in [
             ("onboarding_some", h_onb_some),
             ("onboarding_none", h_onb_none),
-            ("update_available", h_avail),
-            ("update_error", h_err),
             ("error_banner", h_err_banner),
         ] {
             assert!(
@@ -1119,23 +1090,32 @@ fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
         companions_to_swap: Vec::new(),
     };
 
-    // 2. Drawer renders Supported vs ReadOnly/Unsupported Available, Downloading, Verifying,
-    //    ReadyToInstall, Installing, and RollbackFailed Error phases cleanly.
+    // 2. Stationary top-bar button renders Available, Downloading, Verifying, ReadyToInstall,
+    //    Installing, and Error phases cleanly without any dropdown or GitHub link.
     app.updater
         .set_test_capability(InstallCapability::Supported);
     app.updater.status = UpdateStatus::Available(info.clone());
-    app.updater.drawer_open = true;
     let t_sup = frame(&mut app, &ctx, size);
-    assert!(t_sup.contains(updater::BTN_DOWNLOAD_UPDATE), "{t_sup}");
-    assert!(t_sup.contains(updater::BTN_DOWNLOAD_ON_GITHUB), "{t_sup}");
+    assert!(t_sup.contains("Update v0.9.6"), "{t_sup}");
+    assert!(!t_sup.contains("GitHub"), "{t_sup}");
 
+    // Read-only install capability transitions to non-retryable Error when start_download is called.
     app.updater.set_test_capability(InstallCapability::ReadOnly(
         "Install folder is read-only.".into(),
     ));
+    let cfg = app.self_update_config();
+    app.updater.start_download(info.clone(), cfg);
+    assert!(matches!(
+        app.updater.status,
+        UpdateStatus::Error {
+            can_retry: false,
+            retry_info: None,
+            ..
+        }
+    ));
     let t_ro = frame(&mut app, &ctx, size);
-    assert!(!t_ro.contains(updater::BTN_DOWNLOAD_UPDATE), "{t_ro}");
-    assert!(t_ro.contains("Install folder is read-only."), "{t_ro}");
-    assert!(t_ro.contains(updater::BTN_DOWNLOAD_ON_GITHUB), "{t_ro}");
+    assert!(t_ro.contains(updater::LABEL_UPDATE_FAILED), "{t_ro}");
+    assert!(!t_ro.contains("GitHub"), "{t_ro}");
 
     app.updater
         .set_test_capability(InstallCapability::Supported);
@@ -1147,33 +1127,22 @@ fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
         },
     };
     let t_dl = frame(&mut app, &ctx, size);
-    assert!(t_dl.contains("Downloading v0.9.6"), "{t_dl}");
-    assert!(t_dl.contains("2.0 / 4.0 MB"), "{t_dl}");
-    assert!(t_dl.contains(updater::BTN_CANCEL), "{t_dl}");
+    assert!(t_dl.contains(updater::STATUS_UPDATING), "{t_dl}");
 
     app.updater.status = UpdateStatus::Verifying { info: info.clone() };
     let t_ver = frame(&mut app, &ctx, size);
-    assert!(t_ver.contains(updater::STATUS_VERIFYING), "{t_ver}");
+    assert!(t_ver.contains(updater::STATUS_VERIFYING_SHORT), "{t_ver}");
 
-    // 3. ReadyToInstall + Later defers drawer while keeping pill and staged update intact.
+    // 3. ReadyToInstall shows stationary Install v0.9.6 button without any dropdown.
     app.updater.status = UpdateStatus::ReadyToInstall {
         info: info.clone(),
         staged: staged.clone(),
     };
-    app.updater.drawer_open = true;
     let t_ready = frame(&mut app, &ctx, size);
-    assert!(
-        t_ready.contains(updater::BTN_CLOSE_AND_INSTALL_NOW),
-        "{t_ready}"
-    );
-    assert!(t_ready.contains(updater::BTN_LATER), "{t_ready}");
-    app.updater.defer_install();
-    assert!(!app.updater.drawer_open);
-    assert_eq!(app.updater.pill_text().as_deref(), Some("Update v0.9.6"));
-    assert!(matches!(
-        app.updater.status,
-        UpdateStatus::ReadyToInstall { .. }
-    ));
+    assert!(t_ready.contains("Install v0.9.6"), "{t_ready}");
+    assert!(!t_ready.contains("Later"), "{t_ready}");
+    assert!(!t_ready.contains("GitHub"), "{t_ready}");
+    assert_eq!(app.updater.pill_text().as_deref(), Some("Install v0.9.6"));
 
     // Wait for initial test worker sync to finish so worker.is_busy() is false.
     let start = std::time::Instant::now();
@@ -1191,12 +1160,6 @@ fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
 
     app.exports.insert_test_active("match-1");
     assert!(app.install_block_reason().is_some());
-    app.updater.drawer_open = true;
-    let t_blocked = frame(&mut app, &ctx, size);
-    assert!(
-        t_blocked.contains("Wait for match export to finish"),
-        "{t_blocked}"
-    );
     assert!(!app.apply_update_with(&ctx, |_, _| panic!("must not run while exporting")));
     app.exports.clear_test_active();
     assert!(app.install_block_reason().is_none());
@@ -1241,7 +1204,6 @@ fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
         app.updater.is_check_worker_alive(),
         "updater worker must restart cleanly after rollback"
     );
-    assert!(app.updater.drawer_open);
     assert!(matches!(
         app.updater.status,
         UpdateStatus::Error {
@@ -1251,16 +1213,16 @@ fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
         }
     ));
     let t_rb = frame(&mut app, &ctx, size);
-    assert!(t_rb.contains("NemPvPCoach.exe.old"), "{t_rb}");
+    assert!(t_rb.contains(updater::LABEL_UPDATE_FAILED), "{t_rb}");
     assert!(
-        !t_rb.contains(updater::BTN_RETRY),
-        "RollbackFailed must suppress Retry button: {t_rb}"
+        t_rb.contains("NemPvPCoach.exe.old"),
+        "RollbackFailed manual-restore instructions must be persistently visible without hover: {t_rb}"
     );
     assert!(
-        !t_rb.to_ascii_lowercase().contains("intact"),
-        "RollbackFailed must not claim previous version is intact: {t_rb}"
+        !t_rb.contains(updater::BTN_RETRY_UPDATE),
+        "RollbackFailed must suppress Retry update label: {t_rb}"
     );
-    assert!(t_rb.contains(updater::BTN_DOWNLOAD_ON_GITHUB), "{t_rb}");
+    assert!(!t_rb.contains("GitHub"), "{t_rb}");
 
     // 6. Locked order on simulated success: workers released before swap, latch stays true so poll()
     //    does not emit a spurious "Import thread stopped" error while closing.
@@ -1284,6 +1246,243 @@ fn self_updater_drawer_phases_relaunch_args_and_d3_worker_lifecycle() {
         "poll() must not flash disconnect error while closing after install: {:?}",
         app.error
     );
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stationary_update_button_triggers_in_place_update_without_dropdown_or_github() {
+    let dir = std::env::temp_dir().join(format!("mc-stationary-upd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    let size = egui::vec2(1280.0, 800.0);
+
+    let info = updater::ReleaseInfo {
+        version: "0.9.6".into(),
+        tag: "v0.9.6".into(),
+        release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.9.6".into(),
+        summary: "In-place update.".into(),
+        assets: Vec::new(),
+    };
+    // Use ReadOnly capability so start_download deterministically transitions without network I/O.
+    app.updater
+        .set_test_capability(crate::self_update::InstallCapability::ReadOnly(
+            "Install folder is read-only.".into(),
+        ));
+    app.updater.status = UpdateStatus::Available(info);
+
+    let run_bar =
+        |events: Vec<egui::Event>, target: &str, app: &mut App| -> (Option<egui::Rect>, String) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Default::default(), size)),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(BG))
+                    .show(ui, |ui| {
+                        app.top_bar(ui);
+                    });
+            });
+            out.textures_delta.clear();
+            let mut found = None;
+            let mut text = String::new();
+            fn walk(
+                shape: &egui::epaint::Shape,
+                target: &str,
+                found: &mut Option<egui::Rect>,
+                text: &mut String,
+            ) {
+                match shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let s = t.galley.text();
+                        text.push_str(s);
+                        text.push('\n');
+                        if s == target {
+                            *found = Some(t.visual_bounding_rect());
+                        }
+                    }
+                    egui::epaint::Shape::Vec(v) => {
+                        for child in v {
+                            walk(child, target, found, text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for s in &out.shapes {
+                walk(&s.shape, target, &mut found, &mut text);
+            }
+            (found, text)
+        };
+
+    let (btn_rect, before_txt) = run_bar(vec![], "Update v0.9.6", &mut app);
+    assert!(!before_txt.contains("GitHub"), "{before_txt}");
+    let pos = btn_rect
+        .expect("stationary Update v0.9.6 button must render in top bar")
+        .center();
+
+    // Primary click on the stationary button directly invokes start_download (no dropdown).
+    let _ = run_bar(
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        "Update v0.9.6",
+        &mut app,
+    );
+    let _ = run_bar(
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        "Update v0.9.6",
+        &mut app,
+    );
+
+    assert!(
+        matches!(
+            app.updater.status,
+            UpdateStatus::Error {
+                can_retry: false,
+                retry_info: None,
+                ..
+            }
+        ),
+        "clicking stationary Update button must immediately invoke start_download: {:?}",
+        app.updater.status
+    );
+    let (_, after_txt) = run_bar(vec![], updater::LABEL_UPDATE_FAILED, &mut app);
+    assert!(
+        after_txt.contains(updater::LABEL_UPDATE_FAILED),
+        "{after_txt}"
+    );
+    assert!(!after_txt.contains("GitHub"), "{after_txt}");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_install_blocks_during_active_recording_and_defers_swap_one_frame_to_paint_installing() {
+    use crate::recorder::{CaptureCapability, RecorderStatus};
+    use crate::self_update::StagedUpdate;
+
+    let dir = std::env::temp_dir().join(format!("mc-rec-defer-upd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let args = crate::Args {
+        no_detect: true,
+        ..Default::default()
+    };
+    let mut app = App::new(&cc, args, dir.clone(), std::time::Instant::now());
+    let size = egui::vec2(1280.0, 800.0);
+
+    // Wait for initial test worker sync so only the recorder blocks installation.
+    let start = std::time::Instant::now();
+    while app.worker.is_busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let info = updater::ReleaseInfo {
+        version: "0.9.7".into(),
+        tag: "v0.9.7".into(),
+        release_url: "https://github.com/Nemreaper/Nem-PvP-Coach/releases/tag/v0.9.7".into(),
+        summary: "Deferred install test.".into(),
+        assets: Vec::new(),
+    };
+    let staged = StagedUpdate {
+        version: "0.9.7".into(),
+        sha256_hex: "0".repeat(64),
+        zip_path: dir.join("update.zip"),
+        staging_dir: dir.join("staging"),
+        install_target: dir.join("NemPvPCoach.exe"),
+        companions_to_swap: Vec::new(),
+    };
+
+    app.updater.status = UpdateStatus::ReadyToInstall {
+        info: info.clone(),
+        staged: staged.clone(),
+    };
+    app.updater.arm_auto_install_for_test();
+
+    // 1. Active recording MUST block auto-install and manual request_install_update.
+    app.set_recorder_status_for_test(RecorderStatus::Recording {
+        started_at: std::time::Instant::now(),
+        bracket: engine::Bracket::Shuffle,
+        map_id: 1505,
+        round_count: 1,
+        encoder: "Hardware".into(),
+    });
+    assert_eq!(
+        app.install_block_reason(),
+        Some("Recording active — finish match before installing.")
+    );
+    let txt_rec = frame(&mut app, &ctx, size);
+    assert!(txt_rec.contains("Install v0.9.7"), "{txt_rec}");
+    assert!(
+        matches!(app.updater.status, UpdateStatus::ReadyToInstall { .. }),
+        "auto-install must stay deferred while recording is active"
+    );
+    assert!(!app.updater.install_in_progress());
+    assert!(!app.request_install_update(&ctx));
+
+    // 2. Once recording finishes (Idle), auto-install arms `Installing…` and waits 1 painted frame
+    //    before `is_deferred_install_ready()` becomes true.
+    app.set_recorder_status_for_test(RecorderStatus::Idle {
+        capability: CaptureCapability::Hardware {
+            adapter: "Test GPU".into(),
+        },
+    });
+    assert!(app.install_block_reason().is_none());
+
+    // Frame 1 after recording stops: auto-install arms Installing…, top_bar paints Installing…,
+    // and marks the frame painted so the next frame can execute the synchronous swap.
+    let txt_installing = frame(&mut app, &ctx, size);
+    assert!(
+        txt_installing.contains(updater::STATUS_INSTALLING_SHORT),
+        "Installing… must visibly paint before synchronous swap: {txt_installing}"
+    );
+    assert!(app.updater.install_in_progress());
+    assert!(
+        app.updater.is_deferred_install_ready(),
+        "deferred install should be ready immediately after Installing… painted"
+    );
+
+    // Execute the deferred swap via testable seam and confirm it runs cleanly.
+    let mut ran_swap = false;
+    let ok = app.run_deferred_install_with(&ctx, |_a, got_staged| {
+        ran_swap = true;
+        assert_eq!(got_staged.version, "0.9.7");
+        Ok(())
+    });
+    assert!(ok);
+    assert!(ran_swap);
+    assert!(!app.updater.is_deferred_install_ready());
 
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);

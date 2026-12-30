@@ -1505,6 +1505,14 @@ impl App {
         if self.updater.install_in_progress() {
             return Some("Update install is already in progress.");
         }
+        if self.recorder_status().is_active()
+            || matches!(
+                self.recorder_status(),
+                crate::recorder::RecorderStatus::Finalizing
+            )
+        {
+            return Some("Recording active — finish match before installing.");
+        }
         if self.importing.is_some() || self.pending_reset || self.worker.is_busy() {
             return Some("Wait for combat log import to finish before installing.");
         }
@@ -1552,17 +1560,30 @@ impl App {
         self.updater.restart_check_worker();
     }
 
-    /// Executes Close & Install Now synchronously on the UI thread in locked order:
-    /// guard + latch -> release & join import/timeline/updater workers -> re-hash + swap + spawn -> close.
-    pub fn apply_update_now(&mut self, ctx: &egui::Context) -> bool {
+    /// Arms a 1-frame deferred in-place update install so `Installing…` visibly paints before the
+    /// synchronous binary swap blocks the UI thread.
+    pub fn request_install_update(&mut self, ctx: &egui::Context) -> bool {
+        if self.install_block_reason().is_some() {
+            return false;
+        }
+        if self.updater.arm_deferred_install() {
+            ctx.request_repaint();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes a previously armed deferred install after `Installing…` has painted one frame.
+    pub fn run_deferred_install(&mut self, ctx: &egui::Context) -> bool {
         let config = self.self_update_config();
         let platform = crate::self_update::TargetPlatform::current();
         let pid = std::process::id();
         let cwd = std::env::current_dir().ok();
-        self.apply_update_with(ctx, |_app, staged| {
+        self.run_deferred_install_with(ctx, |_app, staged| {
             let files = crate::self_update::RealFileOps;
             let extractor = crate::self_update::RealExtractor;
-            let launcher = crate::self_update::RealLauncher;
+            let launcher = crate::updater::DesktopLauncher;
             crate::self_update::apply_staged_update_with(
                 &config,
                 platform,
@@ -1577,6 +1598,20 @@ impl App {
         })
     }
 
+    pub(crate) fn run_deferred_install_with<F>(&mut self, ctx: &egui::Context, apply_fn: F) -> bool
+    where
+        F: FnOnce(
+            &Self,
+            &crate::self_update::StagedUpdate,
+        ) -> Result<(), crate::self_update::SelfUpdateError>,
+    {
+        let Some((info, staged)) = self.updater.take_deferred_install() else {
+            return false;
+        };
+        self.execute_staged_install(ctx, info, staged, apply_fn)
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_update_with<F>(&mut self, ctx: &egui::Context, apply_fn: F) -> bool
     where
         F: FnOnce(
@@ -1590,6 +1625,22 @@ impl App {
         let Some((info, staged)) = self.updater.begin_install() else {
             return false;
         };
+        self.execute_staged_install(ctx, info, staged, apply_fn)
+    }
+
+    fn execute_staged_install<F>(
+        &mut self,
+        ctx: &egui::Context,
+        info: crate::updater::ReleaseInfo,
+        staged: crate::self_update::StagedUpdate,
+        apply_fn: F,
+    ) -> bool
+    where
+        F: FnOnce(
+            &Self,
+            &crate::self_update::StagedUpdate,
+        ) -> Result<(), crate::self_update::SelfUpdateError>,
+    {
         self.release_background_workers();
         match apply_fn(self, &staged) {
             Ok(()) => {

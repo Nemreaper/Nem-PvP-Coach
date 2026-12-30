@@ -2,6 +2,14 @@
 
 All notable changes to Nem PvP Coach are documented in this file.
 
+## [1.4.2] - 2026-12-30
+
+### Stationary 1-Click In-Place Updater
+- Replaced the top-bar update drawer and GitHub download options with a single stationary Update/Install button that downloads, verifies, paints a visible `Installing...` frame, and swaps in place with no dropdowns.
+
+### Automatic Windows Icon-Cache Refresh & Safety Guards
+- Fires Win32 `SHChangeNotify` right after an in-place Windows `.exe` swap so Desktop/Start Menu/Taskbar icons refresh automatically, blocks auto-install during active or finalizing arena recordings, and displays persistent manual-restore instructions if a rollback ever fails.
+
 ## [1.4.1] - 2026-12-29
 
 ### Nem-Obsidian Suite Panel Polish
